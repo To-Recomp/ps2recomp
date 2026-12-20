@@ -316,6 +316,83 @@ static void test_sdk_rpc_bind() {
   CHECK(find(0x1000A0) && find(0x1000A0)->library == "cdvd" && find(0x1000A0)->name.empty());
 }
 
+static void test_sdk_rpc_call() {
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  std::vector<std::uint32_t> w(0x200, 0);
+  auto lui = [](unsigned rt, std::uint32_t v) { return 0x3c000000u | (rt << 16) | (v >> 16); };
+  auto addiu = [](unsigned rt, unsigned rs, std::int32_t v) { return 0x24000000u | (rs << 21) | (rt << 16) | (static_cast<std::uint32_t>(v) & 0xFFFF); };
+  auto ori = [](unsigned rt, unsigned rs, std::uint32_t v) { return 0x34000000u | (rs << 21) | (rt << 16) | (v & 0xFFFF); };
+  auto daddu = [](unsigned rd, unsigned rs, unsigned rt) { return (rs << 21) | (rt << 16) | (rd << 11) | 0x2d; };
+  auto branch = [](std::uint32_t op, unsigned rs, unsigned rt, int words_ahead) {
+    return (op << 26) | (rs << 21) | (rt << 16) | (static_cast<std::uint32_t>(words_ahead) & 0xFFFF);
+  };
+  const unsigned a0 = 4, a1 = 5, a2 = 6, v0 = 2, s0 = 16;
+  const std::uint32_t kBind = 0x100100, kCall = 0x100110;
+  const std::uint32_t kMc = 0x200000, kPad = 0x200040, kCd = 0x200080;
+  w[at(kBind)] = JR_RA; w[at(kCall)] = JR_RA;
+  // bind(client, id, 0)
+  auto binder = [&](std::uint32_t entry, std::uint32_t client, std::uint32_t id) {
+    std::uint32_t k = at(entry);
+    w[k++] = lui(a0, client); w[k++] = addiu(a0, a0, client & 0xFFFF); w[k++] = lui(a1, id); w[k++] = ori(a1, a1, id);
+    w[k++] = daddu(a2, 0, 0); w[k++] = JAL(kBind); w[k++] = 0; w[k++] = JR_RA; w[k++] = 0;
+  };
+  // call(client, number, 0), plus extra constants the function builds
+  auto sender = [&](std::uint32_t entry, std::uint32_t client, int number, std::initializer_list<int> extra) {
+    std::uint32_t k = at(entry);
+    for (int e : extra) w[k++] = addiu(v0, 0, e);
+    w[k++] = lui(a0, client); w[k++] = addiu(a0, a0, client & 0xFFFF); w[k++] = addiu(a1, 0, number);
+    w[k++] = daddu(a2, 0, 0); w[k++] = JAL(kCall); w[k++] = 0; w[k++] = JR_RA; w[k++] = 0;
+  };
+  binder(0x100140, kMc, 0x80000400);
+  binder(0x100170, kPad, 0x80000100);
+  binder(0x1001A0, kCd, 0x80000597);
+  sender(0x100200, kMc, 2, {});            // sceMcOpen
+  sender(0x100240, kMc, 3, {});            // sceMcClose
+  sender(0x100280, kMc, 5, {});            // 5 is sent by two functions: neither is named
+  sender(0x1002C0, kMc, 5, {});
+  sender(0x100300, kPad, 1, {14});         // one pad command constant, used by no other function
+  sender(0x100340, kPad, 1, {6, 15});      // two commands: not named, and 6 stays free
+  // A loop rewrites s0 before the call: the client is no longer known.
+  {
+    std::uint32_t k = at(0x100380);
+    w[k++] = lui(s0, kMc); w[k++] = addiu(s0, s0, kMc & 0xFFFF);
+    w[k++] = addiu(s0, s0, 0x40); w[k++] = branch(5, s0, 0, -2); w[k++] = 0;  // bne s0,zero,back
+    w[k++] = daddu(a0, s0, 0); w[k++] = addiu(a1, 0, 4); w[k++] = daddu(a2, 0, 0); w[k++] = JAL(kCall); w[k++] = 0; w[k++] = JR_RA; w[k++] = 0;
+  }
+  // A forward branch joins two paths that agree on s0: the client survives.
+  {
+    std::uint32_t k = at(0x1003C0);
+    w[k++] = lui(s0, kMc); w[k++] = addiu(s0, s0, kMc & 0xFFFF);
+    w[k++] = branch(4, v0, 0, 1); w[k++] = 0;  // beq v0,zero,+1
+    w[k++] = addiu(v0, 0, 7);
+    w[k++] = daddu(a0, s0, 0); w[k++] = addiu(a1, 0, 6); w[k++] = daddu(a2, 0, 0); w[k++] = JAL(kCall); w[k++] = 0; w[k++] = JR_RA; w[k++] = 0;
+  }
+  {
+    std::uint32_t k = 0;
+    for (std::uint32_t f : {0x100140u, 0x100170u, 0x1001A0u, 0x100200u, 0x100240u, 0x100280u, 0x1002C0u, 0x100300u, 0x100340u, 0x100380u, 0x1003C0u}) {
+      w[k++] = JAL(f); w[k++] = 0;
+    }
+    w[k++] = J(0x100000 + 4 * k);
+  }
+  const Bytes data = words(w);
+  const Elf e = Elf::parse(make_elf(0x100000, {{0x100000, static_cast<std::uint32_t>(data.size()), static_cast<std::uint32_t>(data.size()), 5, data}}));
+  const auto fns = identify_sdk(e, analyze(e));
+  auto find = [&](std::uint32_t addr) -> const SdkFunction* {
+    for (const auto& f : fns) if (f.address == addr) return &f;
+    return nullptr;
+  };
+  CHECK(find(kBind) && find(kBind)->name == "sceSifBindRpc");
+  CHECK(find(kCall) && find(kCall)->name == "sceSifCallRpc");
+  CHECK(find(0x100200) && find(0x100200)->name == "sceMcOpen" && find(0x100200)->library == "mc");
+  CHECK(find(0x100240) && find(0x100240)->name == "sceMcClose");
+  CHECK(find(0x100280) && find(0x100280)->name.empty() && find(0x100280)->library == "mc");
+  CHECK(find(0x1002C0) && find(0x1002C0)->name.empty());
+  CHECK(find(0x100300) && find(0x100300)->name == "scePadPortClose" && find(0x100300)->library == "pad");
+  CHECK(find(0x100340) && find(0x100340)->name.empty() && find(0x100340)->library == "pad");
+  CHECK(!find(0x100380));  // the loop changed s0
+  CHECK(find(0x1003C0) && find(0x1003C0)->name == "sceMcWrite");
+}
+
 int main() {
   test_decode_text();
   test_flow();
@@ -325,6 +402,7 @@ int main() {
   test_analysis_jump_table();
   test_sdk_identification();
   test_sdk_rpc_bind();
+  test_sdk_rpc_call();
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

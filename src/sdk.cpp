@@ -21,6 +21,20 @@ const SyscallEntry kSyscalls[] = {
 #include "syscall_table.inc"
 };
 
+struct RpcCommand {
+  std::uint32_t server;
+  std::uint32_t number;
+  const char* name;
+};
+struct PadCommand {
+  std::uint32_t number;
+  const char* name;
+};
+#include "rpc_table.inc"
+
+// libpad checks the alignment of the buffer it is given in padPortOpen and nowhere else (ps2sdk libpad.c).
+const char kPortOpenString[] = "libpad: buffer addr is not 64 byte align";
+
 bool printable(std::uint8_t c) { return (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\t' || c == '\r'; }
 
 // The ASCII string that starts exactly at `addr` (the byte before is NUL), 4 to 255 characters.
@@ -136,6 +150,20 @@ const CdvdBinder kCdvdBinders[] = {{0x80000592, "sceCdInit"}, {0x80000597, "sceC
 class Constants {
 public:
   void clear() { known_.clear(); }
+  void erase(unsigned reg) { known_.erase(reg); }
+  std::size_t size() const { return known_.size(); }
+  void clear_caller_saved() {  // after a call: v, a, t registers and ra are gone; s, gp, sp, fp stay
+    for (unsigned r = 1; r < 32; ++r) {
+      if ((r >= 2 && r <= 15) || r == 24 || r == 25 || r == 31) known_.erase(r);
+    }
+  }
+  // Keeps only the registers that hold the same constant in both.
+  void intersect(const Constants& o) {
+    for (auto it = known_.begin(); it != known_.end();) {
+      auto jt = o.known_.find(it->first);
+      it = (jt != o.known_.end() && jt->second == it->second) ? std::next(it) : known_.erase(it);
+    }
+  }
   bool get(unsigned reg, std::uint32_t& v) const {
     if (reg == 0) { v = 0; return true; }
     auto it = known_.find(reg);
@@ -260,6 +288,10 @@ std::vector<SdkFunction> identify_sdk(const Elf& elf, const Analysis& a) {
       } else if (e.reason.empty()) {
         e.reason = named ? quoted + " (shared by " + std::to_string(ref.functions.size()) + " functions)" : quoted;
       }
+      if (ref.functions.size() == 1 && e.name.empty() && ref.text.compare(0, sizeof kPortOpenString - 1, kPortOpenString) == 0) {
+        e.name = "scePadPortOpen";
+        e.reason = quoted + " (the alignment check of padPortOpen)";
+      }
       if (lib && e.library.empty()) e.library = lib;
       if (named && e.library.empty()) {
         const char* l = library_of_name(name);
@@ -271,39 +303,124 @@ std::vector<SdkFunction> identify_sdk(const Elf& elf, const Analysis& a) {
   //    and 0 in a2. The functions that call it with a known id belong to that server's library.
   struct BindSite {
     std::uint32_t function, id;
+    bool has_client;
+    std::uint32_t client;  // the address passed as the client structure
+  };
+  struct ClientCall {  // a call whose a0 is a known address: a candidate `sceSifCallRpc(&client, number, mode, ...)`
+    std::uint32_t function, client;
+    bool has_number;
+    std::uint32_t number;
   };
   std::map<std::uint32_t, std::vector<BindSite>> by_target;
-  for (std::uint32_t k = 0; k < words; ++k) {
-    if (a.owner[k] == 0) continue;
-    std::uint32_t w;
-    if (!elf.word(a.code_lo + 4 * k, w)) continue;
-    const r5900::Insn call = r5900::decode(w, a.code_lo + 4 * k);
-    if (!call.valid() || std::strcmp(call.name, "jal") != 0) continue;
-    Constants c;
-    const std::uint32_t first = k > 16 ? k - 16 : 0;
-    for (std::uint32_t j = first; j <= k + 1 && j < words; ++j) {
-      if (a.owner[j] != a.owner[k]) {
-        c.clear();
-        continue;
-      }
-      std::uint32_t wj;
-      if (!elf.word(a.code_lo + 4 * j, wj)) break;
-      const r5900::Insn n = r5900::decode(wj, a.code_lo + 4 * j);
-      if (!n.valid()) {
-        c.clear();
-        continue;
-      }
-      if (j == k) continue;  // the call itself; its delay slot (j == k + 1) still runs before the callee
-      if (j < k && n.flow != r5900::Flow::Next) {
-        c.clear();
-        continue;
-      }
-      c.apply(n);
+  std::map<std::uint32_t, std::vector<ClientCall>> client_calls;  // by callee
+  // One forward pass per function with constants tracked across branches: a value survives a join only when every
+  // forward path agrees on it, and a loop head loses what the loop body writes. Calls clear the caller-saved registers.
+  for (std::uint32_t k0 = 0; k0 < words;) {
+    if (a.owner[k0] == 0) {
+      ++k0;
+      continue;
     }
-    std::uint32_t id = 0, mode = 1;
-    if (c.get(5, id) && c.get(6, mode) && mode == 0 && id >= 0x80000000u && id <= 0x8000ffffu) {
-      by_target[call.target].push_back({a.owner[k], id});
+    std::uint32_t k1 = k0;
+    while (k1 < words && a.owner[k1] == a.owner[k0]) ++k1;
+    const std::uint32_t fn = a.owner[k0];
+    std::vector<r5900::Insn> insn(k1 - k0);
+    for (std::uint32_t k = k0; k < k1; ++k) {
+      std::uint32_t w = 0;
+      if (elf.word(a.code_lo + 4 * k, w)) insn[k - k0] = r5900::decode(w, a.code_lo + 4 * k);
     }
+    auto in_run = [&](std::uint32_t pc) { return pc >= a.code_lo + 4 * k0 && pc < a.code_lo + 4 * k1; };
+    auto unconditional = [](const r5900::Insn& n) {
+      return n.flow == r5900::Flow::Jump || n.flow == r5900::Flow::JumpReg || n.flow == r5900::Flow::Return ||
+             (n.flow == r5900::Flow::Branch && std::strcmp(n.name, "beq") == 0 && n.rs() == n.rt());
+    };
+    // States the back edges carry to their loop heads. Optimistic at first, then lowered until it stops changing.
+    std::map<std::uint32_t, Constants> back_state;
+    std::vector<std::pair<std::uint32_t, BindSite>> binds;
+    std::vector<std::pair<std::uint32_t, ClientCall>> clients;
+    bool converged = false;
+    for (int round = 0; round < 16 && !converged; ++round) {
+      binds.clear();
+      clients.clear();
+      std::map<std::uint32_t, Constants> back_new;
+      Constants c;
+      std::map<std::uint32_t, Constants> at_label;  // state recorded by forward branches
+      bool live = true;
+      enum class After { None, Fall, Stop, Call } pending = After::None;  // what the delay slot completes
+      std::uint32_t pending_target = 0, pending_pc = 0;
+      bool pending_has_target = false, pending_likely = false;
+      for (std::uint32_t k = k0; k < k1; ++k) {
+        const r5900::Insn& n = insn[k - k0];
+        const std::uint32_t pc = a.code_lo + 4 * k;
+        if (auto it = at_label.find(pc); it != at_label.end()) {
+          if (live) c.intersect(it->second); else c = it->second;
+          live = true;
+        }
+        if (!live) continue;  // after an unconditional jump: no known way in, so no state (and no call sites) until a branch lands
+        if (auto it = back_state.find(pc); it != back_state.end()) c.intersect(it->second);
+        if (!n.valid()) {
+          c.clear();
+          continue;
+        }
+        if (n.flow == r5900::Flow::Call && k + 1 < k1) {
+          Constants d = c;
+          if (insn[k + 1 - k0].valid()) d.apply(insn[k + 1 - k0]);  // the delay slot runs before the callee
+          std::uint32_t id = 0, mode = 1, client = 0, number = 0;
+          const bool has_client = d.get(4, client) && client >= 0x100000u && client < 0x4000000u;
+          if (d.get(5, id) && d.get(6, mode) && mode == 0 && id >= 0x80000000u && id <= 0x8000ffffu) {
+            binds.push_back({n.target, {fn, id, has_client, client}});
+          } else if (has_client) {
+            clients.push_back({n.target, {fn, client, d.get(5, number) && number < 0x10000u, number}});
+          }
+        }
+        // A delay slot belongs to the branch before it.
+        if (pending != After::None) {
+          c.apply(n);
+          if (pending_has_target && in_run(pending_target)) {
+            if (pending_target > pending_pc) {
+              auto [it, fresh] = at_label.emplace(pending_target, c);
+              if (!fresh) it->second.intersect(c);
+            } else {
+              auto [it, fresh] = back_new.emplace(pending_target, c);
+              if (!fresh) it->second.intersect(c);
+            }
+          }
+          if (pending_likely) {  // the slot only ran on the taken path
+            for (unsigned r = 1; r < 32; ++r) {
+              if (writes_reg(n, r)) c.erase(r);
+            }
+          }
+          if (pending == After::Stop) live = false;
+          if (pending == After::Call) c.clear_caller_saved();
+          pending = After::None;
+          continue;
+        }
+        if (n.has_delay_slot()) {
+          pending = unconditional(n) ? After::Stop : (n.flow == r5900::Flow::Call || n.flow == r5900::Flow::CallReg ? After::Call : After::Fall);
+          pending_has_target = n.has_target() && n.flow != r5900::Flow::Call;
+          pending_target = n.target;
+          pending_pc = pc;
+          pending_likely = n.flow == r5900::Flow::BranchLikely;
+          continue;
+        }
+        c.apply(n);
+      }
+      converged = true;
+      for (auto& [head, st] : back_new) {
+        auto [it, fresh] = back_state.emplace(head, st);
+        if (fresh) {
+          converged = false;
+        } else {
+          const std::size_t before = it->second.size();
+          it->second.intersect(st);
+          if (it->second.size() != before) converged = false;
+        }
+      }
+    }
+    if (converged) {  // a function whose loops never settle contributes nothing rather than something wrong
+      for (const auto& [target, site] : binds) by_target[target].push_back(site);
+      for (const auto& [target, call] : clients) client_calls[target].push_back(call);
+    }
+    k0 = k1;
   }
   std::uint32_t bind_fn = 0;
   std::size_t best = 2;  // at least three call sites
@@ -337,6 +454,103 @@ std::vector<SdkFunction> identify_sdk(const Elf& elf, const Analysis& a) {
         }
       }
       if (f.reason.find("binds SIF RPC") == std::string::npos) f.reason = f.reason.empty() ? note : f.reason + "; " + note;
+    }
+  }
+  // 5. sceSifCallRpc(&client, number, mode, ...): the function reached most often with the address of a client bound in
+  //    step 4 in a0 and a small number in a1. A function that calls it on such a client belongs to that server's library.
+  std::map<std::uint32_t, std::uint32_t> client_server;  // client address -> server id
+  std::uint32_t call_fn_found = 0;
+  if (bind_fn) {
+    for (const BindSite& site : by_target[bind_fn]) {
+      if (site.has_client) client_server.emplace(site.client, site.id);
+    }
+    std::uint32_t call_fn = 0;
+    std::size_t most = 2;  // at least three calls on bound clients
+    for (const auto& [target, calls] : client_calls) {
+      if (target == bind_fn) continue;
+      std::size_t n = 0;
+      for (const ClientCall& c : calls) n += client_server.count(c.client) && c.has_number;
+      if (n > most) {
+        most = n;
+        call_fn = target;
+      }
+    }
+    call_fn_found = call_fn;
+    if (call_fn) {
+      const std::string why = std::to_string(most) + " call sites pass a bound SIF RPC client in a0 and a small number in a1";
+      Evidence& e = by_function[call_fn];
+      if (e.name.empty()) e.name = "sceSifCallRpc";
+      if (e.library.empty()) e.library = "sif";
+      e.reason = e.reason.empty() ? why : e.reason + "; " + why;
+      for (const ClientCall& c : client_calls[call_fn]) {
+        auto it = client_server.find(c.client);
+        if (it == client_server.end() || !c.has_number) continue;
+        const RpcServer* server = nullptr;
+        for (const auto& r : kRpcServers) {
+          if (it->second >= r.lo && it->second <= r.hi) server = &r;
+        }
+        Evidence& f = by_function[c.function];
+        if (c.function == call_fn) continue;
+        if (server && (f.library.empty() || f.library == "rpc" || f.library == "sdk")) f.library = server->library;
+        if (!server && f.library.empty()) f.library = "rpc";
+        char buf[48];
+        std::snprintf(buf, sizeof buf, "calls RPC %u on the client bound to 0x%08x", c.number, it->second);
+        if (f.reason.find("calls RPC") == std::string::npos) f.reason = f.reason.empty() ? buf : f.reason + "; " + buf;
+      }
+    }
+  }
+  // 6. Name by the command sent. A function that sends exactly one (server, number) pair, where no other function sends
+  //    it and ps2sdk has exactly one function for it, is that function (tools/gen_rpc_table.py).
+  if (bind_fn && call_fn_found) {
+    std::map<std::uint32_t, std::set<std::pair<std::uint32_t, std::uint32_t>>> sends;  // function -> (server, number)
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::set<std::uint32_t>> senders;
+    for (const ClientCall& c : client_calls[call_fn_found]) {
+      auto it = client_server.find(c.client);
+      if (it == client_server.end() || !c.has_number || c.function == call_fn_found) continue;
+      sends[c.function].insert({it->second, c.number});
+      senders[{it->second, c.number}].insert(c.function);
+    }
+    for (const auto& [fn, pairs] : sends) {
+      Evidence& e = by_function[fn];
+      if (pairs.size() != 1 || !e.name.empty()) continue;
+      const auto key = *pairs.begin();
+      if (senders[key].size() != 1) continue;
+      for (const RpcCommand& r : kRpcCommands) {
+        if (r.server != key.first || r.number != key.second) continue;
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "sends RPC %u to 0x%08x (ps2sdk %s)", key.second, key.first, r.name);
+        e.name = r.name;
+        e.reason = e.reason.empty() ? buf : e.reason + "; " + buf;
+      }
+    }
+    // libpad: the command goes into the first word of the buffer as a constant, so the constants a pad function builds
+    // tell it apart. One command constant in the function, and in no other pad function, names it.
+    std::map<std::uint32_t, std::set<std::uint32_t>> commands;  // function -> pad command constants it builds
+    for (const auto& [fn, pairs] : sends) {
+      if (by_function[fn].library != "pad") continue;
+      for (std::uint32_t k = 0; k < words; ++k) {
+        if (a.owner[k] != fn) continue;
+        std::uint32_t w;
+        if (!elf.word(a.code_lo + 4 * k, w)) continue;
+        const r5900::Insn n = r5900::decode(w, a.code_lo + 4 * k);
+        if (!n.valid() || n.rs() != 0 || (std::strcmp(n.name, "addiu") != 0 && std::strcmp(n.name, "ori") != 0)) continue;
+        for (const PadCommand& p : kPadCommands) {
+          if (static_cast<std::int32_t>(p.number) == (n.name[0] == 'a' ? n.simm() : static_cast<std::int32_t>(n.uimm()))) commands[fn].insert(p.number);
+        }
+      }
+    }
+    std::map<std::uint32_t, unsigned> users;
+    for (const auto& [fn, set_] : commands) {
+      for (std::uint32_t c : set_) ++users[c];
+    }
+    for (const auto& [fn, set_] : commands) {
+      Evidence& e = by_function[fn];
+      if (set_.size() != 1 || !e.name.empty() || users[*set_.begin()] != 1) continue;
+      for (const PadCommand& p : kPadCommands) {
+        if (p.number != *set_.begin()) continue;
+        e.name = p.name;
+        e.reason = (e.reason.empty() ? std::string() : e.reason + "; ") + "builds the libpad command " + std::to_string(p.number) + " (ps2sdk " + p.name + ")";
+      }
     }
   }
   for (auto& [fn, e] : by_function) {
