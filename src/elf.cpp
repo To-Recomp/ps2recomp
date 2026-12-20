@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "ps2recomp/elf.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+
+namespace ps2recomp {
+
+namespace {
+
+std::uint32_t le32(const std::uint8_t* p) {
+  return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+}
+std::uint16_t le16(const std::uint8_t* p) { return static_cast<std::uint16_t>(p[0] | (p[1] << 8)); }
+
+constexpr std::uint32_t kMaxMem = 128u << 20;  // the EE has 32 MiB; refuse absurd sizes
+
+}  // namespace
+
+Elf Elf::parse(const std::vector<std::uint8_t>& b) {
+  if (b.size() < 52 || std::memcmp(b.data(), "\x7f" "ELF", 4) != 0) throw Error("not an ELF file");
+  if (b[4] != 1 || b[5] != 1) throw Error("not a 32-bit little-endian ELF");
+  if (le16(&b[16]) != 2) throw Error("not an executable ELF (e_type != ET_EXEC)");
+  if (le16(&b[18]) != 8) throw Error("not a MIPS ELF (e_machine != EM_MIPS)");
+  Elf e;
+  e.entry_ = le32(&b[24]);
+  e.flags_ = le32(&b[36]);
+  const std::uint32_t phoff = le32(&b[28]);
+  const std::uint16_t phentsize = le16(&b[42]);
+  const std::uint16_t phnum = le16(&b[44]);
+  if (phentsize < 32) throw Error("bad program header size");
+  if (std::uint64_t(phoff) + std::uint64_t(phnum) * phentsize > b.size()) throw Error("program headers out of range");
+
+  for (unsigned i = 0; i < phnum; ++i) {
+    const std::uint8_t* ph = &b[phoff + std::size_t(i) * phentsize];
+    if (le32(ph) != 1) continue;  // PT_LOAD
+    const std::uint32_t off = le32(ph + 4), vaddr = le32(ph + 8), filesz = le32(ph + 16), memsz = le32(ph + 20);
+    if (memsz == 0) continue;
+    if (filesz > memsz) throw Error("segment file size exceeds its memory size");
+    if (memsz > kMaxMem) throw Error("segment too large");
+    if (std::uint64_t(off) + filesz > b.size()) throw Error("segment data out of range");
+    if (std::uint64_t(vaddr) + memsz > 0x100000000ull) throw Error("segment wraps the address space");
+    Segment s;
+    s.vaddr = vaddr;
+    s.mem_size = memsz;
+    s.file_size = filesz;
+    s.flags = le32(ph + 24);
+    s.data.assign(b.begin() + off, b.begin() + off + filesz);
+    s.data.resize(memsz, 0);
+    e.segments_.push_back(std::move(s));
+  }
+  std::sort(e.segments_.begin(), e.segments_.end(), [](const Segment& a, const Segment& c) { return a.vaddr < c.vaddr; });
+  for (std::size_t i = 1; i < e.segments_.size();) {
+    Segment& p = e.segments_[i - 1];
+    Segment& n = e.segments_[i];
+    const std::uint64_t p_end = std::uint64_t(p.vaddr) + p.mem_size;
+    if (p_end > n.vaddr) {
+      if (p.file_size != 0 || n.file_size != 0) throw Error("overlapping segments");
+      const std::uint64_t end = std::max<std::uint64_t>(p_end, std::uint64_t(n.vaddr) + n.mem_size);
+      p.mem_size = static_cast<std::uint32_t>(end - p.vaddr);
+      p.flags |= n.flags;
+      p.data.assign(p.mem_size, 0);
+      e.segments_.erase(e.segments_.begin() + static_cast<std::ptrdiff_t>(i));
+    } else {
+      ++i;
+    }
+  }
+  if (e.segments_.empty()) throw Error("no loadable segment");
+  return e;
+}
+
+Elf Elf::load(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw Error("cannot open " + path);
+  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return parse(bytes);
+}
+
+const Segment* Elf::find(std::uint32_t addr) const {
+  for (const auto& s : segments_) {
+    if (addr >= s.vaddr && addr - s.vaddr < s.mem_size) return &s;
+  }
+  return nullptr;
+}
+
+bool Elf::word(std::uint32_t addr, std::uint32_t& out) const {
+  const Segment* s = find(addr);
+  if (!s || (addr & 3) || addr - s->vaddr + 4 > s->mem_size) return false;
+  out = le32(&s->data[addr - s->vaddr]);
+  return true;
+}
+
+bool Elf::code_range(std::uint32_t& lo, std::uint32_t& hi) const {
+  bool any = false;
+  for (const auto& s : segments_) {
+    if (!(s.flags & 1) || s.file_size == 0) continue;
+    if (!any || s.vaddr < lo) lo = s.vaddr;
+    if (!any || s.vaddr + s.file_size > hi) hi = s.vaddr + s.file_size;
+    any = true;
+  }
+  return any;
+}
+
+}  // namespace ps2recomp

@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Synthetic executables and instruction words only; no game data.
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "ps2recomp/analysis.hpp"
+#include "ps2recomp/elf.hpp"
+#include "ps2recomp/r5900.hpp"
+
+using namespace ps2recomp;
+
+static int g_failures = 0;
+#define CHECK(cond)                                                                    \
+  do {                                                                                 \
+    if (!(cond)) {                                                                     \
+      std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond);    \
+      ++g_failures;                                                                    \
+    }                                                                                  \
+  } while (0)
+#define CHECK_THROWS(expr)                                                             \
+  do {                                                                                 \
+    bool threw_ = false;                                                               \
+    try { expr; } catch (const Error&) { threw_ = true; }                              \
+    if (!threw_) { std::fprintf(stderr, "%s:%d: expected Error from %s\n", __FILE__, __LINE__, #expr); ++g_failures; } \
+  } while (0)
+
+using Bytes = std::vector<std::uint8_t>;
+
+static std::string dis(std::uint32_t raw, std::uint32_t pc = 0x100000) { return r5900::disassemble(r5900::decode(raw, pc)); }
+
+static void test_decode_text() {
+  // Words taken from a real PS2 executable's start-up code and function prologues.
+  CHECK(dis(0x70000c28) == "padduw at,zero,zero");
+  CHECK(dis(0x27bdff80) == "addiu sp,sp,-128");
+  CHECK(dis(0xffbf0060) == "sd ra,96(sp)");
+  CHECK(dis(0x7fb40050) == "sq s4,80(sp)");
+  CHECK(dis(0x0080a02d) == "daddu s4,a0,zero");
+  CHECK(dis(0x03e00008) == "jr ra");
+  CHECK(dis(0x3c03003f) == "lui v1,0x3f");
+  CHECK(dis(0x0003143c) == "dsll32 v0,v1,16");
+  CHECK(dis(0x7ba500d0) == "lq a1,208(sp)");
+  CHECK(dis(0x00000000) == "sll zero,zero,0");
+  // R5900-only: mult with a destination, MMI, three-operand madd, lqc2/sqc2, VU0 macro, mfsa.
+  CHECK(dis(0x00430818) == "mult at,v0,v1");
+  CHECK(dis(0x70622c28) == "padduw a1,v1,v0");  // MMI1
+  CHECK(dis(0xd8a20010) == "lqc2 $vf2,16(a1)");
+  CHECK(dis(0xf8a20010) == "sqc2 $vf2,16(a1)");
+  CHECK(dis(0x4be31040) == "vaddx.xyzw $vf1,$vf2,$vf3");  // COP2 macro (VU0)
+  // Opcodes the R5900 does not have stay invalid: ll, ddiv, ldc1.
+  CHECK(!r5900::decode(0xc0220000, 0).valid());
+  CHECK(!r5900::decode(0x0043001e, 0).valid());
+  CHECK(!r5900::decode(0xd4220000, 0).valid());
+  CHECK(dis(0xc0220000) == ".word 0xc0220000");
+}
+
+static void test_flow() {
+  using r5900::Flow;
+  const auto jal = r5900::decode(0x0c040000 | 0x10, 0x00100000);  // jal 0x100040
+  CHECK(jal.flow == Flow::Call && jal.target == 0x00100040 && jal.has_delay_slot() && jal.falls_through());
+  const auto j = r5900::decode(0x08040010, 0x00100000);
+  CHECK(j.flow == Flow::Jump && j.target == 0x00100040 && !j.falls_through());
+  // Target region comes from the delay slot's address: a jump at the last word of a 256 MiB region.
+  CHECK(r5900::decode(0x08000001, 0x0FFFFFFC).target == 0x10000004);
+  const auto beq = r5900::decode(0x1040fffe, 0x00100010);  // beq v0,zero,-2 words -> pc+4-8
+  CHECK(beq.flow == Flow::Branch && beq.target == 0x0010000C);
+  const auto beql = r5900::decode(0x5040ffff, 0x00100010);
+  CHECK(beql.flow == Flow::BranchLikely && beql.target == 0x00100010);
+  CHECK(r5900::decode(0x03e00008, 0).flow == Flow::Return);
+  CHECK(r5900::decode(0x00400008, 0).flow == Flow::JumpReg);
+  CHECK(r5900::decode(0x0040f809, 0).flow == Flow::CallReg);
+  CHECK(r5900::decode(0x0000000c, 0).flow == Flow::Trap);
+  CHECK(r5900::decode(0x42000018, 0).flow == Flow::Eret);
+  CHECK(r5900::decode(0x04110003, 0x1000).flow == Flow::Call);  // bgezal
+  CHECK(r5900::decode(0x4500fffd, 0x1000).flow == Flow::Branch);  // bc1f
+}
+
+// ---- synthetic ELF -----------------------------------------------------------------------------
+
+struct Seg {
+  std::uint32_t vaddr, filesz, memsz, flags;
+  Bytes data;
+};
+
+static void put32(Bytes& b, std::size_t at, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i) b[at + i] = static_cast<std::uint8_t>(v >> (8 * i));
+}
+static void put16(Bytes& b, std::size_t at, std::uint16_t v) { b[at] = v & 255; b[at + 1] = v >> 8; }
+
+static Bytes make_elf(std::uint32_t entry, const std::vector<Seg>& segs, std::uint16_t machine = 8) {
+  Bytes b(52 + 32 * segs.size(), 0);
+  std::memcpy(b.data(), "\x7f" "ELF", 4);
+  b[4] = 1; b[5] = 1; b[6] = 1;
+  put16(b, 16, 2); put16(b, 18, machine);
+  put32(b, 20, 1); put32(b, 24, entry); put32(b, 28, 52); put32(b, 36, 0x20924000);
+  put16(b, 40, 52); put16(b, 42, 32); put16(b, 44, static_cast<std::uint16_t>(segs.size()));
+  std::uint32_t off = static_cast<std::uint32_t>(b.size());
+  for (std::size_t i = 0; i < segs.size(); ++i) {
+    const std::size_t ph = 52 + 32 * i;
+    put32(b, ph, 1); put32(b, ph + 4, off); put32(b, ph + 8, segs[i].vaddr); put32(b, ph + 12, segs[i].vaddr);
+    put32(b, ph + 16, segs[i].filesz); put32(b, ph + 20, segs[i].memsz); put32(b, ph + 24, segs[i].flags);
+    off += segs[i].filesz;
+  }
+  for (const auto& s : segs) b.insert(b.end(), s.data.begin(), s.data.end());
+  return b;
+}
+
+static Bytes words(const std::vector<std::uint32_t>& w) {
+  Bytes b(w.size() * 4);
+  for (std::size_t i = 0; i < w.size(); ++i) put32(b, i * 4, w[i]);
+  return b;
+}
+
+static void test_elf() {
+  const Bytes code = words({0x27bdfff0, 0x03e00008, 0x27bd0010});
+  Elf e = Elf::parse(make_elf(0x100000, {{0x100000, 12, 12, 5, code}}));
+  CHECK(e.entry() == 0x100000 && e.flags() == 0x20924000 && e.segments().size() == 1);
+  std::uint32_t w = 0;
+  CHECK(e.word(0x100004, w) && w == 0x03e00008);
+  CHECK(!e.word(0x100002, w) && !e.word(0x100010, w) && !e.word(0x50, w));
+  std::uint32_t lo = 0, hi = 0;
+  CHECK(e.code_range(lo, hi) && lo == 0x100000 && hi == 0x10000C);
+
+  // The linker's several overlapping .bss views become one segment; .bss never counts as code.
+  Elf b = Elf::parse(make_elf(0x100000, {{0x100000, 12, 12, 7, code}, {0x200000, 0, 0x100, 7, {}}, {0x200000, 0, 0x300, 7, {}},
+                                         {0x200080, 0, 0x40, 6, {}}}));
+  CHECK(b.segments().size() == 2 && b.segments()[1].mem_size == 0x300);
+  CHECK(b.word(0x2000FC, w) && w == 0);
+  CHECK(b.code_range(lo, hi) && hi == 0x10000C);
+
+  CHECK_THROWS(Elf::parse(Bytes(10, 0)));
+  CHECK_THROWS(Elf::parse(make_elf(0x100000, {{0x100000, 12, 12, 5, code}}, 3)));  // x86
+  Bytes bad = make_elf(0x100000, {{0x100000, 12, 12, 5, code}});
+  put32(bad, 52 + 4, 0x7FFFFFF0);  // data offset out of the file
+  CHECK_THROWS(Elf::parse(bad));
+  Bytes big = make_elf(0x100000, {{0x100000, 12, 0x7FFFFFFF, 5, code}});
+  CHECK_THROWS(Elf::parse(big));  // memory size beyond what the EE has
+  CHECK_THROWS(Elf::parse(make_elf(0x100000, {{0x100000, 12, 12, 5, code}, {0x100008, 12, 12, 5, code}})));  // overlap with data
+  CHECK_THROWS(Elf::parse(make_elf(0x100000, {{0x100000, 16, 8, 5, Bytes(16)}})));  // filesz > memsz
+}
+
+static std::uint32_t J(std::uint32_t t) { return 0x08000000u | ((t >> 2) & 0x3FFFFFF); }
+static std::uint32_t JAL(std::uint32_t t) { return 0x0C000000u | ((t >> 2) & 0x3FFFFFF); }
+static constexpr std::uint32_t NOP = 0, JR_RA = 0x03e00008, ADDIU_SP_M16 = 0x27bdfff0, ADDIU_SP_P16 = 0x27bd0010;
+
+static void test_analysis_discovers_functions() {
+  // 0x100000 entry: jal f; nop; jal g; nop; j 0x100000 area end (loop)
+  // f (0x100040): prologue, branch, return.  g (0x100080): leaf reached by a jal only.
+  // h (0x100060): prologue, referenced only by a data pointer.   k (0x100070): prologue, referenced by nothing.
+  std::vector<std::uint32_t> w(0x80, NOP);
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  w[at(0x100000)] = JAL(0x100040); w[at(0x100004)] = NOP;
+  w[at(0x100008)] = JAL(0x100080); w[at(0x10000C)] = NOP;
+  w[at(0x100010)] = J(0x100010);   w[at(0x100014)] = NOP;
+  w[at(0x100040)] = ADDIU_SP_M16;
+  w[at(0x100044)] = 0x10400002;  // beq v0,zero,+2
+  w[at(0x100048)] = NOP;
+  w[at(0x10004C)] = NOP;
+  w[at(0x100050)] = JR_RA; w[at(0x100054)] = ADDIU_SP_P16;
+  w[at(0x100080)] = JR_RA; w[at(0x100084)] = NOP;
+  w[at(0x100060)] = ADDIU_SP_M16; w[at(0x100064)] = JR_RA; w[at(0x100068)] = ADDIU_SP_P16;
+  w[at(0x100070)] = ADDIU_SP_M16; w[at(0x100074)] = JR_RA; w[at(0x100078)] = ADDIU_SP_P16;
+  // data table after the code holding h's address
+  std::vector<std::uint32_t> all = w;
+  all.push_back(0x100060);
+  const Elf e = Elf::parse(make_elf(0x100000, {{0x100000, static_cast<std::uint32_t>(all.size() * 4), static_cast<std::uint32_t>(all.size() * 4), 5, words(all)}}));
+  const Analysis a = analyze(e);
+  CHECK(a.functions.count(0x100000) && a.origins.at(0x100000) == Origin::EntryPoint);
+  CHECK(a.functions.count(0x100040) && a.origins.at(0x100040) == Origin::DirectCall);
+  CHECK(a.functions.count(0x100080) && a.origins.at(0x100080) == Origin::DirectCall);
+  CHECK(a.functions.count(0x100060) && a.origins.at(0x100060) == Origin::DataPointer);
+  CHECK(a.functions.count(0x100070) && a.origins.at(0x100070) == Origin::Sweep);
+  // f spans its delay slot and the branch is followed: 0x100040 .. 0x100058.
+  CHECK(a.functions.at(0x100040).end == 0x100058);
+  CHECK(a.functions.at(0x100000).calls.size() == 2);
+  CHECK(a.invalid_words == 0);
+}
+
+static void test_analysis_sweep_rejects_data() {
+  // A prologue-looking word followed by data that is not an instruction must not become a function.
+  std::vector<std::uint32_t> w(0x40, NOP);
+  w[0] = JR_RA; w[1] = NOP;
+  w[0x10] = ADDIU_SP_M16;
+  w[0x11] = 0xC0220000;  // ll: not on the R5900
+  const Elf e = Elf::parse(make_elf(0x100000, {{0x100000, 0x100, 0x100, 5, words(w)}}));
+  const Analysis a = analyze(e);
+  CHECK(a.functions.size() == 1);
+  CHECK(a.invalid_words == 0);
+}
+
+static void test_analysis_jump_table() {
+  // switch: sltiu v0,a0,3 ; beq v0,zero,default ; sll v0,a0,2 ; lui v1,0x10 ; addiu v1,v1,table ; addu v1,v1,v0 ; lw v0,0(v1) ; jr v0
+  std::vector<std::uint32_t> w(0x80, NOP);
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  const std::uint32_t table = 0x100100;
+  w[at(0x100000)] = ADDIU_SP_M16;
+  w[at(0x100004)] = 0x2c820003;                      // sltiu v0,a0,3
+  w[at(0x100008)] = 0x10400010;                      // beq v0,zero,+16 -> default at 0x10004c
+  w[at(0x10000C)] = 0x00041080;                      // sll v0,a0,2
+  w[at(0x100010)] = 0x3c030010;                      // lui v1,0x10
+  w[at(0x100014)] = 0x24630000 | (table & 0xFFFF);   // addiu v1,v1,0x100
+  w[at(0x100018)] = 0x00621821;                      // addu v1,v1,v0
+  w[at(0x10001C)] = 0x8c620000;                      // lw v0,0(v1)
+  w[at(0x100020)] = NOP;
+  w[at(0x100024)] = 0x00400008;                      // jr v0
+  w[at(0x100028)] = NOP;
+  for (std::uint32_t c : {0x100030u, 0x100038u, 0x100040u}) { w[at(c)] = 0x24020001; w[at(c) + 1] = J(0x100050); }
+  w[at(0x100050)] = JR_RA; w[at(0x100054)] = ADDIU_SP_P16;
+  w[at(0x10004C)] = NOP;
+  w[at(table)] = 0x100030; w[at(table) + 1] = 0x100038; w[at(table) + 2] = 0x100040;
+  // The entry stub sits in front, at 0x0FFFE0.
+  std::vector<std::uint32_t> img(8, NOP);
+  img[0] = JAL(0x100000); img[2] = J(0x0FFFE8);
+  img.insert(img.end(), w.begin(), w.end());
+  const Elf e = Elf::parse(make_elf(0x0FFFE0, {{0x0FFFE0, static_cast<std::uint32_t>(img.size() * 4), static_cast<std::uint32_t>(img.size() * 4), 5, words(img)}}));
+  const Analysis a = analyze(e);
+  const Function& f = a.functions.at(0x100000);
+  CHECK(f.jump_tables == 1 && f.indirect_jumps == 0);
+  CHECK(f.end >= 0x100058);  // the three case bodies and the join were reached through the table
+  CHECK(a.owner[(0x100038 - a.code_lo) / 4] == 0x100000 && a.owner[(0x100040 - a.code_lo) / 4] == 0x100000);
+}
+
+int main() {
+  test_decode_text();
+  test_flow();
+  test_elf();
+  test_analysis_discovers_functions();
+  test_analysis_sweep_rejects_data();
+  test_analysis_jump_table();
+  if (g_failures) {
+    std::fprintf(stderr, "%d check(s) failed\n", g_failures);
+    return 1;
+  }
+  std::puts("all tests passed");
+  return 0;
+}

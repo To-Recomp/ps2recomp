@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace ps2recomp {
+
+class Error : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
+struct Segment {
+  std::uint32_t vaddr = 0;
+  std::uint32_t mem_size = 0;
+  std::uint32_t file_size = 0;
+  std::uint32_t flags = 0;  // PF_X = 1, PF_W = 2, PF_R = 4
+  std::vector<std::uint8_t> data;  // file bytes, zero-extended to mem_size
+};
+
+// A PlayStation 2 executable: ELF32, little endian, MIPS (EE, R5900). Parsed with bounds checks; a
+// malformed file throws Error. Only PT_LOAD segments are kept; overlapping segments that carry no file
+// data (the linker's several views of .bss) are merged into one.
+class Elf {
+public:
+  static Elf parse(const std::vector<std::uint8_t>& bytes);
+  static Elf load(const std::string& path);
+
+  std::uint32_t entry() const { return entry_; }
+  std::uint32_t flags() const { return flags_; }  // e_flags; the R5900 sets 0x20924000 (MIPS III, "5900")
+  const std::vector<Segment>& segments() const { return segments_; }
+
+  // The segment containing `addr`, or nullptr.
+  const Segment* find(std::uint32_t addr) const;
+  // Little-endian word at `addr` (4-byte aligned, inside a segment); false when unmapped.
+  bool word(std::uint32_t addr, std::uint32_t& out) const;
+  // [lo, hi) of the lowest and highest address of executable, file-backed bytes (not .bss: it holds no code
+  // at load time).
+  bool code_range(std::uint32_t& lo, std::uint32_t& hi) const;
+
+private:
+  std::uint32_t entry_ = 0, flags_ = 0;
+  std::vector<Segment> segments_;
+};
+
+}  // namespace ps2recomp

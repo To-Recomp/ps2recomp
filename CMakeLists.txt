@@ -1,0 +1,27 @@
+cmake_minimum_required(VERSION 3.20)
+project(ps2recomp VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+add_library(ps2recomp STATIC src/elf.cpp src/r5900.cpp src/analysis.cpp)
+target_include_directories(ps2recomp PUBLIC include)
+if(MSVC)
+  target_compile_options(ps2recomp PRIVATE /W4)
+else()
+  target_compile_options(ps2recomp PRIVATE -Wall -Wextra)
+endif()
+
+add_executable(ps2-analyze tools/ps2_analyze.cpp)
+target_link_libraries(ps2-analyze PRIVATE ps2recomp)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(ps2recomp_tests tests/test_main.cpp)
+  target_link_libraries(ps2recomp_tests PRIVATE ps2recomp)
+  add_test(NAME ps2recomp_tests COMMAND ps2recomp_tests)
+endif()

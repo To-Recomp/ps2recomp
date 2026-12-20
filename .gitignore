@@ -1,0 +1,7 @@
+# Never commit game data. Players bring their own copy.
+*.iso
+*.chd
+*.elf
+*.bin
+*.img
+build/
