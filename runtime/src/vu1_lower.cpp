@@ -37,7 +37,12 @@ void Core::xgkick(unsigned is) {
       case 1: n = (nloop * nreg + 1) / 2; break;
       default: n = nloop; break;
     }
-    if (pkt.size() / 16 + 1 + n > 0x10000) throw Fault("VU1: XGKICK packet does not end (no EOP within 65536 quadwords)");
+    if (pkt.size() / 16 + 1 + n > 0x10000) {
+      // The GIF would go on reading VU memory for ever; the packet is dropped (the hardware path would hang).
+      std::fprintf(stderr, "[vu1] XGKICK at quadword 0x%x dropped: no end of packet within 65536 quadwords; its first tag is %08x %08x\n", start,
+                   *reinterpret_cast<const u32*>(data + (start & 0x3FF) * 16), *reinterpret_cast<const u32*>(data + (start & 0x3FF) * 16 + 4));
+      return;
+    }
     for (u32 k = 0; k < 1 + n; ++k) {
       const u8* src = data + ((qw + k) & 0x3FF) * 16;
       pkt.insert(pkt.end(), src, src + 16);

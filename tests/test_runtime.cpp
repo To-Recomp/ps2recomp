@@ -223,6 +223,22 @@ void test_memory_access() {
   CHECK(m.mem->unmapped_reads == 2 && m.mem->unmapped_writes == 1 && m.mem->last_unmapped == 0x10003000u);
 }
 
+// RAM answers at 0x00000000 (cached), 0x20000000 (uncached) and 0x30000000 (uncached accelerated): one store, one value.
+void test_ram_aliases() {
+  Memory m;
+  m.wr<u32>(0x30123450, 0xCAFEF00Du);
+  CHECK(m.rd<u32>(0x00123450) == 0xCAFEF00Du);
+  CHECK(m.rd<u32>(0x20123450) == 0xCAFEF00Du);
+  m.wr<u8>(0x20123451, 0x11);
+  CHECK(m.rd<u32>(0x30123450) == 0xCAFE110Du);
+  Reg128 v;
+  for (int i = 0; i < 4; ++i) v.w[i] = 0x100u + i;
+  m.wr128(0x30200010, v);
+  CHECK(m.rd128(0x00200010).w[3] == 0x103u);
+  CHECK(m.ptr(0x30200010, 16) == m.ptr(0x00200010, 16));
+  CHECK(m.rd<u32>(0x32000000) == 0);  // past the 32 MiB of RAM: nothing there
+}
+
 void test_mmi() {
   Machine m;
   Cpu& c = m.cpu;
@@ -595,6 +611,7 @@ int main() {
   test_alu();
   test_hilo();
   test_memory_access();
+  test_ram_aliases();
   test_mmi();
   test_fpu();
   test_vu0();

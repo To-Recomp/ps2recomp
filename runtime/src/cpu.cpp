@@ -35,12 +35,20 @@ Memory::Memory() : ram_(kRamSize, 0) {
   std::memset(vu0_data_, 0, sizeof vu0_data_);
 }
 
+// 0x30000000..0x31FFFFFF is RAM again, uncached and accelerated: the game writes its display lists through it.
+static bool is_accelerated_ram(u32 addr) { return (addr & 0xFE000000u) == 0x30000000u; }
+
 static bool in_vu0_data(u32 addr, unsigned bytes) {
   const u32 p = addr & 0x1FFFFFFFu;
   return p >= 0x11004000u && p + bytes <= 0x11005000u;
 }
 
 u64 Memory::slow_read(u32 addr, unsigned bytes) {
+  if (is_accelerated_ram(addr)) {
+    u64 v = 0;
+    std::memcpy(&v, ram_.data() + (addr & 0x01FFFFFFu), bytes);
+    return v;
+  }
   if (in_vu0_data(addr, bytes)) {
     u64 v = 0;
     std::memcpy(&v, vu0_data_ + (addr & 0xFFF), bytes);
@@ -61,6 +69,10 @@ u64 Memory::slow_read(u32 addr, unsigned bytes) {
 }
 
 void Memory::slow_write(u32 addr, unsigned bytes, u64 value) {
+  if (is_accelerated_ram(addr)) {
+    std::memcpy(ram_.data() + (addr & 0x01FFFFFFu), &value, bytes);
+    return;
+  }
   if (in_vu0_data(addr, bytes)) {
     std::memcpy(vu0_data_ + (addr & 0xFFF), &value, bytes);
     return;
@@ -80,6 +92,7 @@ void Memory::slow_write(u32 addr, unsigned bytes, u64 value) {
 
 Reg128 Memory::rd128(u32 addr) {
   addr &= ~15u;
+  if (is_accelerated_ram(addr)) addr &= 0x01FFFFFFu;
   const u32 p = addr & 0x1FFFFFFFu;
   Reg128 v;
   if (p <= kRamSize - 16) {
@@ -103,6 +116,7 @@ Reg128 Memory::rd128(u32 addr) {
 
 void Memory::wr128(u32 addr, const Reg128& v) {
   addr &= ~15u;
+  if (is_accelerated_ram(addr)) addr &= 0x01FFFFFFu;
   const u32 p = addr & 0x1FFFFFFFu;
   if (p <= kRamSize - 16) {
     std::memcpy(ram_.data() + p, &v, 16);
@@ -122,6 +136,7 @@ void Memory::wr128(u32 addr, const Reg128& v) {
 }
 
 u8* Memory::ptr(u32 addr, std::size_t len) {
+  if (is_accelerated_ram(addr)) addr &= 0x01FFFFFFu;
   const u32 p = addr & 0x1FFFFFFFu;
   if (len <= kRamSize && p <= kRamSize - len) return ram_.data() + p;
   if ((addr & 0xFFFFC000u) == 0x70000000u && len <= kScratchSize && (addr & (kScratchSize - 1)) <= kScratchSize - len) {
