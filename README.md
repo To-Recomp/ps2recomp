@@ -44,7 +44,13 @@ cmake -S . -B /var/tmp/ps2recomp-build -G Ninja && cmake --build /var/tmp/ps2rec
 
 The tests use synthetic executables and instruction words; no game data. `ps2rt_tests` checks instruction semantics against hand-worked values, `ps2rt_kernel_tests` the scheduler (on virtual time), and `ps2_e2e` builds a synthetic executable, translates it with `ps2-gen`, compiles the result against `ps2rt` and runs it.
 
+## Running a translated executable
+
+The generated project builds a `game_run` target (when `ps2recomp` is part of the same CMake build): `game_run <executable.elf> [--vblank HZ] [--timeout SECONDS] [--trace]`. `--timeout` stops the program and prints the state of its threads; with `--trace` it also prints the last calls (entry, return address, first arguments). On the reference executable it currently runs up to the first SIF call (kernel call 120), which needs the IOP layer that does not exist yet.
+
 ## Limits
+
+- Kernel patches that a program copies into kernel memory and installs with `SetSyscall` are not translated; the kernel's own implementation of that call number runs instead.
 
 - Not verified against hardware or a reference emulator: the MMI multiply-accumulate family (`pmaddh`, `phmadh`, `phmsbh`, `pmulth`, `pdivbw` ...), the VU0 flag registers, the FPU's rounding on additions with very different exponents, and the kernel error codes. Instruction semantics follow the EE manuals and PCSX2's behaviour as I know it.
 - `setjmp`/`longjmp` and any code that returns to an address other than its caller cannot work: a recompiled function returns to its C++ caller.
