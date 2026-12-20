@@ -8,6 +8,7 @@
 #include "ps2recomp/analysis.hpp"
 #include "ps2recomp/elf.hpp"
 #include "ps2recomp/r5900.hpp"
+#include "ps2recomp/sdk.hpp"
 
 using namespace ps2recomp;
 
@@ -221,6 +222,57 @@ static void test_analysis_jump_table() {
   CHECK(a.owner[(0x100038 - a.code_lo) / 4] == 0x100000 && a.owner[(0x100040 - a.code_lo) / 4] == 0x100000);
 }
 
+static void test_sdk_identification() {
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  std::vector<std::uint32_t> w(0x100, 0);
+  auto lui = [](unsigned rt, std::uint32_t v) { return 0x3c000000u | (rt << 16) | (v >> 16); };
+  auto addiu = [](unsigned rt, unsigned rs, std::uint32_t v) { return 0x24000000u | (rs << 21) | (rt << 16) | (v & 0xFFFF); };
+  auto func = [&](std::uint32_t entry, std::uint32_t str) {
+    w[at(entry)] = ADDIU_SP_M16;
+    w[at(entry + 4)] = lui(4, str);
+    w[at(entry + 8)] = addiu(4, 4, str);
+    w[at(entry + 12)] = JR_RA;
+    w[at(entry + 16)] = ADDIU_SP_P16;
+  };
+  w[at(0x100000)] = JAL(0x100040); w[at(0x100008)] = JAL(0x100080); w[at(0x100010)] = JAL(0x1000A0);
+  w[at(0x100018)] = JAL(0x1000C0); w[at(0x100020)] = J(0x100020);
+  func(0x100040, 0x100200);  // loads "sceFooBar: failed"
+  func(0x100080, 0x100220);  // loads "libpad: bad"
+  func(0x1000A0, 0x100240);  // loads "sceShared: x"
+  func(0x1000C0, 0x100240);  // loads it too
+  auto stub = [&](std::uint32_t a, int nr) {
+    w[at(a)] = 0x24030000u | (static_cast<std::uint32_t>(nr) & 0xFFFF); w[at(a + 4)] = 0x0000000C; w[at(a + 8)] = JR_RA; w[at(a + 12)] = 0;
+  };
+  stub(0x100100, 0x20);   // CreateThread
+  stub(0x100110, -0x34);  // iWakeupThread
+  stub(0x100120, 0x10);   // AddIntcHandler
+  stub(0x100130, 0x10);   // AddIntcHandler2: the second wrapper of the same syscall
+  stub(0x100140, 0x3f00 & 0xFF);  // 0x00: in no table position of its own, no name needed
+  Bytes data = words(w);
+  auto put_str = [&](std::uint32_t a, const char* s) { std::memcpy(data.data() + (a - 0x100000), s, std::strlen(s) + 1); };
+  put_str(0x100200, "sceFooBar: failed\n");
+  put_str(0x100220, "libpad: bad");
+  put_str(0x100240, "sceShared: x");
+  const Elf e = Elf::parse(make_elf(0x100000, {{0x100000, static_cast<std::uint32_t>(data.size()), static_cast<std::uint32_t>(data.size()), 5, data}}));
+  const auto fns = identify_sdk(e, analyze(e));
+  auto find = [&](std::uint32_t a) -> const SdkFunction* {
+    for (const auto& f : fns) if (f.address == a) return &f;
+    return nullptr;
+  };
+  CHECK(find(0x100100) && find(0x100100)->name == "CreateThread" && find(0x100100)->library == "kernel");
+  CHECK(find(0x100110) && find(0x100110)->name == "iWakeupThread");
+  CHECK(find(0x100120) && find(0x100120)->name == "AddIntcHandler");
+  CHECK(find(0x100130) && find(0x100130)->name == "AddIntcHandler2");
+  CHECK(find(0x100140) && find(0x100140)->name.empty());  // syscall 0: a wrapper without a name
+  CHECK(find(0x100040) && find(0x100040)->name == "sceFooBar" && find(0x100040)->library == "sdk");
+  CHECK(find(0x100040)->reason == "string \"sceFooBar: failed\"");  // the trailing newline is not part of it
+  CHECK(find(0x100080) && find(0x100080)->name.empty() && find(0x100080)->library == "pad");
+  // A message loaded by two functions names neither.
+  CHECK(find(0x1000A0) && find(0x1000A0)->name.empty() && find(0x1000C0) && find(0x1000C0)->name.empty());
+  CHECK(!find(0x100000));
+  CHECK(std::string(syscall_name(-0x34)) == "iWakeupThread" && syscall_name(0x7777) == nullptr);
+}
+
 int main() {
   test_decode_text();
   test_flow();
@@ -228,6 +280,7 @@ int main() {
   test_analysis_discovers_functions();
   test_analysis_sweep_rejects_data();
   test_analysis_jump_table();
+  test_sdk_identification();
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

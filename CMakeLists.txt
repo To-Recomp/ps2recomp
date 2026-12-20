@@ -8,7 +8,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_library(ps2recomp STATIC src/elf.cpp src/r5900.cpp src/analysis.cpp)
+add_library(ps2recomp STATIC src/elf.cpp src/r5900.cpp src/analysis.cpp src/sdk.cpp)
 target_include_directories(ps2recomp PUBLIC include)
 if(MSVC)
   target_compile_options(ps2recomp PRIVATE /W4)

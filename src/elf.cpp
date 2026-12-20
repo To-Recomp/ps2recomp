@@ -84,6 +84,14 @@ const Segment* Elf::find(std::uint32_t addr) const {
   return nullptr;
 }
 
+const std::uint8_t* Elf::span(std::uint32_t addr, std::size_t len) const {
+  const Segment* s = find(addr);
+  if (!s) return nullptr;
+  const std::uint64_t off = addr - s->vaddr;
+  if (off + len > s->file_size) return nullptr;
+  return s->data.data() + off;
+}
+
 bool Elf::word(std::uint32_t addr, std::uint32_t& out) const {
   const Segment* s = find(addr);
   if (!s || (addr & 3) || addr - s->vaddr + 4 > s->mem_size) return false;

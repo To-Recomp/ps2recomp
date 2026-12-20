@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,8 @@ public:
   const Segment* find(std::uint32_t addr) const;
   // Little-endian word at `addr` (4-byte aligned, inside a segment); false when unmapped.
   bool word(std::uint32_t addr, std::uint32_t& out) const;
+  // `len` bytes at `addr` when they lie inside one segment's file-backed bytes, else nullptr.
+  const std::uint8_t* span(std::uint32_t addr, std::size_t len) const;
   // [lo, hi) of the lowest and highest address of executable, file-backed bytes (not .bss: it holds no code
   // at load time).
   bool code_range(std::uint32_t& lo, std::uint32_t& hi) const;

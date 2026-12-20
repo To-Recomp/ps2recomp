@@ -3,16 +3,19 @@
 //   ps2-analyze info <elf>                      segments and entry point
 //   ps2-analyze disasm <elf> <start> [count]    R5900 disassembly
 //   ps2-analyze functions <elf> [--list]        function discovery statistics (and the list)
+//   ps2-analyze sdk <elf>                       SDK functions identified by syscall number and library strings
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "ps2recomp/analysis.hpp"
 #include "ps2recomp/elf.hpp"
 #include "ps2recomp/r5900.hpp"
+#include "ps2recomp/sdk.hpp"
 
 using namespace ps2recomp;
 
@@ -96,6 +99,20 @@ int main(int argc, char** argv) {
       }
       std::printf("invalid words reached by control flow: %u\n", a.invalid_words);
       for (std::uint32_t at : a.invalid_at) std::printf("  invalid at 0x%08x\n", at);
+      return 0;
+    }
+    if (cmd == "sdk") {
+      const Analysis a = analyze(elf);
+      const auto fns = identify_sdk(elf, a);
+      std::map<std::string, unsigned> named, unnamed;
+      for (const auto& f : fns) {
+        std::printf("%08x  %-6s %-28s %s\n", f.address, f.library.c_str(), f.name.empty() ? "-" : f.name.c_str(), f.reason.c_str());
+        ++(f.name.empty() ? unnamed : named)[f.library];
+      }
+      std::printf("\n%zu SDK functions\n", fns.size());
+      for (const char* lib : {"kernel", "sif", "stdio", "dma", "graph", "pad", "mtap", "mc", "cdvd", "vu0", "libc", "sdk"}) {
+        if (named[lib] || unnamed[lib]) std::printf("  %-7s %u named, %u library only\n", lib, named[lib], unnamed[lib]);
+      }
       return 0;
     }
     std::fputs("unknown command\n", stderr);

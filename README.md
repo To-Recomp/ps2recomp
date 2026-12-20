@@ -2,6 +2,8 @@
 
 Front end for statically recompiling PlayStation 2 games (Emotion Engine, R5900): an ELF loader, an R5900 instruction decoder and disassembler, and function discovery for executables that carry no symbols. It is used by `tos-recomp` for Tales of Symphonia (PS2) and is game-agnostic: per-game facts belong in the game repository.
 
+`identify_sdk` names the Sony SDK functions of an executable from two kinds of evidence (see `docs/adr/0001`): kernel syscall wrappers (`addiu v1,zero,N; syscall; jr ra; nop`, named from the public ps2sdk numbering, `src/syscall_table.inc`) and library strings (`sceMtapPortOpen: rpc error` names the function that prints it; `libpad: ...`, `SceStdioReadSema`, `Libcdvd ...` tag its library). Each result carries its reason. Library functions without such evidence stay unnamed.
+
 Status: front end only. There is no code generator, no runtime (EE kernel, SIF/IOP services, VU1, GS) yet.
 
 ## What it does
@@ -14,6 +16,7 @@ Status: front end only. There is no code generator, no runtime (EE kernel, SIF/I
 ps2-analyze info <elf>
 ps2-analyze disasm <elf> <start> [count]
 ps2-analyze functions <elf> [--list | --gaps]
+ps2-analyze sdk <elf>
 ```
 
 ## Build and test
@@ -28,6 +31,8 @@ The tests use synthetic executables and instruction words; no game data.
 
 - VU0 macro instructions and the `$vf` operand order are decoded structurally; they were not compared with a reference.
 - Only the integer/branch part of the decoder was cross-checked with another disassembler (LLVM, MIPS III): on a real executable the two agree on every instruction both decode, apart from alias names.
+- SDK identification is incomplete by design: only functions with a syscall or a self-naming/library string are found. `libpad`, `libmc`, `libcdvd`, `sif` and `libgraph` bodies without strings stay unnamed.
+- A function that loads a message printed by a game's own code (not the SDK) could be tagged wrongly if the message starts like an SDK one; a string loaded by several functions names none of them.
 - Function ends are the extent of the reached code, not a proven boundary; five `jr` through a register remain unresolved on the reference executable.
 
 License: GPL v3 (`LICENSE`).
