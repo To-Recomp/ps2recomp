@@ -11,6 +11,7 @@
 // standard library are used: the kernel behaves the same on Linux and Windows.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -84,6 +85,29 @@ public:
   // Raised by device emulation. INTC causes: 0 GS, 1 SBUS, 2 VBLANK start, 3 VBLANK end, 4 VIF0, 5 VIF1, 8 IPU, 9 TIMER0 ...
   void raise_intc(unsigned cause);
   void raise_dmac(unsigned channel);
+  // A device that lives on the kernel's timeline (the IOP). `tick` runs whenever the kernel looks at time, with the kernel's lock
+  // held: it must not call back into the Kernel; it appends the interrupts it raises (same pairs as raise_intc/raise_dmac: kind 0
+  // INTC, 1 DMAC) to `raised` and returns the time of its next event in ns (or UINT64_MAX for none).
+  using DeviceTick = std::function<u64(u64 now_ns, std::vector<std::pair<int, u32>>& raised)>;
+  void set_device(DeviceTick tick) {
+    std::lock_guard<std::mutex> g(mu_);
+    device_ = std::move(tick);
+  }
+  u64 now_ns() { return clock_->now_ns(); }
+  // The interrupt controller registers the program reads and writes directly (INTC_STAT, INTC_MASK) and the GS's CSR flags for the
+  // vertical blank.
+  u32 intc_stat() const { return intc_stat_; }
+  void intc_ack(u32 bits) { intc_stat_ &= ~bits; }
+  u32 intc_mask() {
+    std::lock_guard<std::mutex> g(mu_);
+    return intc_mask_;
+  }
+  void intc_toggle_mask(u32 bits) {
+    std::lock_guard<std::mutex> g(mu_);
+    intc_mask_ ^= bits;
+  }
+  u32 gs_csr() const { return gs_csr_; }
+  void gs_csr_ack(u32 bits) { gs_csr_ &= ~bits; }
   Memory& memory() { return mem_; }
   u32 heap_end() const { return heap_end_; }
 
@@ -169,9 +193,12 @@ private:
   std::map<s32, std::unique_ptr<Alarm>> alarms_;
   std::vector<std::unique_ptr<Handler>> handlers_;
   std::map<int, std::function<void(Cpu&)>> overrides_;
+  DeviceTick device_;
+  u64 device_due_ = ~0ull;
   std::vector<Pending> pending_;                 // interrupt handler calls queued by pump(), run by deliver()
   std::vector<std::pair<int, u32>> raised_;      // (kind, cause) raised by devices and not yet queued
-  u32 intc_mask_ = 0, dmac_mask_ = 0;
+  u32 intc_mask_ = 0, dmac_mask_ = 0, dmac_deferred_ = 0;
+  std::atomic<u32> intc_stat_{0}, gs_csr_{0};
   Cpu idle_cpu_;                                 // register file for handlers fired while every thread is waiting
   s32 current_ = 0;       // thread holding the baton; 0 nobody, -1 the idle loop
   s32 next_thread_ = 1, next_sema_ = 1, next_flag_ = 1, next_alarm_ = 1, next_handler_ = 1;

@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "ps2rt/iop.hpp"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+namespace ps2rt {
+
+namespace {
+
+constexpr u32 kCmdBuf = 0x0001F000;       // where the EE sends command packets (IOP address)
+constexpr u32 kHeapLo = 0x00080000, kHeapHi = 0x00100000;
+constexpr u32 kServerBuf = 0x00100000;    // 32 KiB per server: send buffer then the cbuf
+constexpr u32 kServerStride = 0x8000;
+constexpr u32 kSdBase = 0x0F000000;       // the "server data" pointers handed to the EE
+
+constexpr u32 kSifInit = 0x10000, kCmdInit = 0x20000, kBootEnd = 0x40000;
+constexpr u32 kDmaIntO = 0x4;
+
+constexpr u32 kCidChangeSaddr = 0x80000000, kCidSetSreg = 0x80000001, kCidInitCmd = 0x80000002, kCidResetCmd = 0x80000003,
+              kCidRpcEnd = 0x80000008, kCidRpcBind = 0x80000009, kCidRpcCall = 0x8000000A, kCidRpcRdata = 0x8000000C;
+constexpr unsigned kSif0 = 5;  // DMAC channel of IOP -> EE transfers
+
+u32 rd32(const u8* p, u32 off) {
+  u32 v;
+  std::memcpy(&v, p + off, 4);
+  return v;
+}
+void put32(std::vector<u8>& v, u32 off, u32 x) {
+  if (v.size() < off + 4) v.resize(off + 4);
+  std::memcpy(v.data() + off, &x, 4);
+}
+void ret(Cpu& c, s64 v) { c.r[2].sd[0] = v; }
+void put_zero(u8* p) { std::memset(p, 0, 4); }
+
+}  // namespace
+
+Iop::Iop(Memory& ee, Disc* disc) : ee_(ee), disc_(disc), ram_(kRamSize), heap_next_(kHeapLo) {
+  regs_[2] = kCmdBuf;
+  regs_[4] = kSifInit | kCmdInit | kBootEnd;
+  install_default_services(*this);
+}
+
+void Iop::log(const char* fmt, ...) {
+  if (!log_) return;
+  va_list ap;
+  va_start(ap, fmt);
+  std::fputs("[iop] ", stderr);
+  std::vfprintf(stderr, fmt, ap);
+  std::fputc('\n', stderr);
+  va_end(ap);
+}
+
+u8* Iop::ram(u32 addr, u32 len) {
+  addr &= kRamSize - 1;
+  if (static_cast<u64>(addr) + len > kRamSize) return nullptr;
+  return ram_.data() + addr;
+}
+
+u32 Iop::alloc(u32 size) {
+  size = (size + 63) & ~63u;
+  if (heap_next_ + size > kHeapHi) return 0;
+  const u32 a = heap_next_;
+  heap_next_ += size;
+  return a;
+}
+
+void Iop::add_service(u32 sid, Service service) {
+  std::lock_guard<std::mutex> g(mu_);
+  add_service_locked(sid, std::move(service));
+}
+
+void Iop::add_service_locked(u32 sid, Service service) {
+  for (auto& s : servers_) {
+    if (s.sid == sid) {
+      s.fn = std::move(service);
+      return;
+    }
+  }
+  const u32 idx = static_cast<u32>(servers_.size());
+  servers_.push_back({sid, std::move(service), kServerBuf + idx * kServerStride, kServerBuf + idx * kServerStride + 0x4000});
+}
+
+Iop::Server* Iop::find_server(u32 sid) {
+  for (auto& s : servers_) {
+    if (s.sid == sid) return &s;
+  }
+  return nullptr;
+}
+u32 Iop::sd_of(const Server& s) const { return kSdBase + static_cast<u32>(&s - servers_.data()) * 0x100; }
+Iop::Server* Iop::server_from_sd(u32 sd) {
+  if (sd < kSdBase) return nullptr;
+  const u32 i = (sd - kSdBase) / 0x100;
+  return i < servers_.size() ? &servers_[i] : nullptr;
+}
+
+void Iop::schedule(u64 delay_ns, std::function<void()> fn) {
+  events_.push_back({now_ns() + delay_ns, event_seq_++, std::move(fn)});
+}
+
+void Iop::post_command(u32 cid, const std::vector<u8>& payload, u32 opt) {
+  std::vector<u8> pkt(16 + payload.size());
+  std::memcpy(pkt.data() + 16, payload.data(), payload.size());
+  const u32 psize = cid == kCidRpcEnd ? 64 : static_cast<u32>(pkt.size());
+  if (pkt.size() < psize) pkt.resize(psize);
+  put32(pkt, 0, psize);
+  put32(pkt, 8, cid);
+  put32(pkt, 12, opt);
+  out_.push_back(std::move(pkt));
+}
+
+void Iop::attach(Kernel& k) {
+  kernel_ = &k;
+  for (int sign : {1, -1}) {
+    k.on_syscall(sign * 118, [this](Cpu& c) { ret(c, -1); });  // SifDmaStat: transfers complete at once
+    k.on_syscall(sign * 119, [this](Cpu& c) { sif_set_dma(c); });
+    k.on_syscall(sign * 120, [](Cpu& c) { ret(c, 0); });       // SifSetDChain
+  }
+  k.on_syscall(107, [](Cpu& c) { ret(c, 0); });  // SifStopDma
+  k.on_syscall(121, [this](Cpu& c) { sif_set_reg(c); });
+  k.on_syscall(122, [this](Cpu& c) { sif_get_reg(c); });
+  k.set_device([this](u64 now, std::vector<std::pair<int, u32>>& raised) {
+    std::lock_guard<std::mutex> g(mu_);
+    return tick(now, raised);
+  });
+}
+
+u32 Iop::sbus_read(u32 offset) {
+  std::lock_guard<std::mutex> g(mu_);
+  switch (offset) {
+    case 0x00: return regs_[1];
+    case 0x10: return regs_[2];
+    case 0x20: return regs_[3];
+    case 0x30: return regs_[4];
+    default: return 0;
+  }
+}
+
+void Iop::sbus_write(u32 offset, u32 value) {
+  std::lock_guard<std::mutex> g(mu_);
+  switch (offset) {
+    case 0x00: regs_[1] = value; break;
+    case 0x10: regs_[2] = value; break;
+    case 0x20: regs_[3] |= value; break;
+    case 0x30: regs_[4] &= ~value; break;
+    default: break;
+  }
+}
+
+void Iop::sif_set_reg(Cpu& c) {
+  const u32 reg = c.r[4].w[0], val = c.r[5].w[0];
+  std::lock_guard<std::mutex> g(mu_);
+  if (reg & 0x80000000u) {
+    sysregs_[reg & 31] = val;
+  } else if (reg == 4) {
+    regs_[4] &= ~val;  // the EE acknowledges flags the IOP raised
+  } else if (reg == 3) {
+    regs_[3] |= val;
+  } else if (reg >= 1 && reg <= 2) {
+    regs_[reg] = val;
+  }
+  ret(c, 0);
+}
+
+void Iop::sif_get_reg(Cpu& c) {
+  const u32 reg = c.r[4].w[0];
+  std::lock_guard<std::mutex> g(mu_);
+  u32 v = 0;
+  if (reg & 0x80000000u) v = sysregs_[reg & 31];
+  else if (reg >= 1 && reg <= 4) v = regs_[reg];
+  ret(c, static_cast<s32>(v));
+}
+
+void Iop::sif_set_dma(Cpu& c) {
+  const u32 list = c.r[4].w[0];
+  const s32 count = static_cast<s32>(c.r[5].w[0]);
+  std::lock_guard<std::mutex> g(mu_);
+  for (s32 i = 0; i < count; ++i) {
+    const u32 src = ee_.rd<u32>(list + 16 * i), dest = ee_.rd<u32>(list + 16 * i + 4);
+    const u32 size = ee_.rd<u32>(list + 16 * i + 8), attr = ee_.rd<u32>(list + 16 * i + 12);
+    if (size == 0 || size > kRamSize) continue;
+    std::vector<u8> data(size);
+    std::memcpy(data.data(), ee_.ptr(src, size), size);
+    const u32 at = dest & (kRamSize - 1);
+    const u32 n = std::min(size, kRamSize - at);
+    std::memcpy(ram_.data() + at, data.data(), n);
+    if (attr & kDmaIntO) handle_command(data.data(), size);
+  }
+  ret(c, ++dma_id_);
+}
+
+void Iop::handle_command(const u8* pkt, u32 size) {
+  if (size < 16) return;
+  const u32 cid = rd32(pkt, 8), opt = rd32(pkt, 12);
+  switch (cid) {
+    case kCidChangeSaddr:
+      ee_cmdbuf_ = rd32(pkt, 16);
+      break;
+    case kCidInitCmd:
+      if (opt == 0) {
+        ee_cmdbuf_ = rd32(pkt, 16);
+      } else {  // the EE's RPC layer starts: software register 0 tells it the IOP's is ready
+        std::vector<u8> p(8);
+        put32(p, 0, 0);
+        put32(p, 4, 1);
+        post_command(kCidSetSreg, p);
+      }
+      break;
+    case kCidResetCmd:
+      reset(pkt);
+      break;
+    case kCidRpcBind:
+      rpc_bind(pkt);
+      break;
+    case kCidRpcCall:
+      rpc_call(pkt);
+      break;
+    default:
+      log("unhandled SIF command 0x%08x (opt %u, %u bytes)", cid, opt, size);
+      break;
+  }
+}
+
+void Iop::reset(const u8* pkt) {
+  const u32 len = std::min<u32>(rd32(pkt, 16), 79);
+  std::string arg(reinterpret_cast<const char*>(pkt + 24), len);
+  log("IOP reset: \"%s\"", arg.c_str());
+  ee_cmdbuf_ = 0;
+  out_.clear();
+  events_.clear();
+  modules_.clear();
+  regs_[4] = 0;
+  schedule(30000000, [this] {
+    regs_[2] = kCmdBuf;
+    regs_[4] |= kSifInit;
+  });
+  schedule(60000000, [this] { regs_[4] |= kCmdInit; });
+  schedule(120000000, [this] { regs_[4] |= kBootEnd; });
+}
+
+void Iop::rpc_bind(const u8* pkt) {
+  const u32 sid = rd32(pkt, 32);
+  Server* s = find_server(sid);
+  if (!s && (sid >> 28) == 9) {  // a server of one of the program's own IOP modules, which cannot run: it answers with zeros
+    std::fprintf(stderr, "[iop] the program binds 0x%08x, a server of its own IOP modules: calls to it are logged and answered with zeros\n", sid);
+    add_service_locked(sid, [](Iop& iop, RpcCall& c) {
+      u32 w[4] = {};
+      std::memcpy(w, c.send.data(), std::min<std::size_t>(c.send.size(), sizeof w));
+      iop.log("custom server 0x%08x fno %u, %zu bytes sent (%08x %08x %08x %08x), %zu expected back", c.sid, c.fno, c.send.size(), w[0], w[1],
+              w[2], w[3], c.recv.size());
+    });
+    s = find_server(sid);
+  }
+  if (!s && std::find(missing_.begin(), missing_.end(), sid) == missing_.end()) {
+    missing_.push_back(sid);
+    std::fprintf(stderr, "[iop] the program binds SIF RPC server 0x%08x, which is not implemented\n", sid);
+  }
+  std::vector<u8> p(48);
+  put32(p, 0, rd32(pkt, 16));
+  put32(p, 4, rd32(pkt, 20));
+  put32(p, 8, rd32(pkt, 24));
+  put32(p, 12, rd32(pkt, 28));
+  put32(p, 16, kCidRpcBind);
+  put32(p, 20, s ? sd_of(*s) : 0);
+  put32(p, 24, s ? s->buf : 0);
+  put32(p, 28, s ? s->cbuf : 0);
+  log("bind 0x%08x -> %s", sid, s ? "ok" : "none");
+  schedule(20000, [this, p] { post_command(kCidRpcEnd, p); });
+}
+
+void Iop::rpc_call(const u8* pkt) {
+  const u32 rec_id = rd32(pkt, 16), pkt_addr = rd32(pkt, 20), rpc_id = rd32(pkt, 24), cd = rd32(pkt, 28);
+  RpcCall call;
+  call.fno = rd32(pkt, 32);
+  const u32 ssize = rd32(pkt, 36), recvbuf = rd32(pkt, 40), rsize = rd32(pkt, 44), rmode = rd32(pkt, 48);
+  Server* s = server_from_sd(rd32(pkt, 52));
+  if (s) {
+    call.sid = s->sid;
+    if (const u8* in = ram(s->buf, std::min(ssize, kServerStride))) call.send.assign(in, in + std::min(ssize, kServerStride));
+  }
+  call.recv.assign(rsize, 0);
+  if (s) {
+    s->fn(*this, call);
+  } else {
+    log("call %u on an unbound server", call.fno);
+  }
+  std::vector<u8> end(48);
+  put32(end, 0, rec_id);
+  put32(end, 4, pkt_addr);
+  put32(end, 8, rpc_id);
+  put32(end, 12, cd);
+  put32(end, 16, kCidRpcCall);
+  put32(end, 20, s ? sd_of(*s) : 0);
+  std::vector<u8> reply = std::move(call.recv);
+  schedule(call.delay_ns, [this, reply, recvbuf, pkt_addr, rmode, end] {
+    if (!reply.empty() && recvbuf) std::memcpy(ee_.ptr(recvbuf, static_cast<std::size_t>(reply.size())), reply.data(), reply.size());
+    if (rmode) {
+      post_command(kCidRpcEnd, end);
+    } else {  // no completion callback: the EE polls its packet, which the IOP overwrites with a free one
+      u8* at = ee_.ptr(pkt_addr, 64);
+      put_zero(at + 16);
+      put_zero(at + 24);
+    }
+  });
+}
+
+u64 Iop::tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
+  for (;;) {
+    auto it = std::min_element(events_.begin(), events_.end(), [](const Event& a, const Event& b) {
+      return a.due != b.due ? a.due < b.due : a.seq < b.seq;
+    });
+    if (it == events_.end() || it->due > now) break;
+    std::function<void()> fn = std::move(it->fn);
+    events_.erase(it);
+    fn();
+  }
+  u64 next = ~0ull;
+  for (const auto& e : events_) next = std::min(next, e.due);
+  if (!out_.empty() && ee_cmdbuf_) {
+    const u8 busy = ee_.rd<u8>(ee_cmdbuf_);
+    if (busy == 0) {
+      const std::vector<u8>& pkt = out_.front();
+      std::memcpy(ee_.ptr(ee_cmdbuf_ + 4, static_cast<std::size_t>(pkt.size()) - 4), pkt.data() + 4, pkt.size() - 4);
+      std::memcpy(ee_.ptr(ee_cmdbuf_, 4), pkt.data(), 4);
+      out_.pop_front();
+      raised.push_back({1, kSif0});
+    }
+    if (!out_.empty()) next = std::min(next, now + 50000);  // the EE has not consumed the previous packet yet
+  }
+  return next;
+}
+
+}  // namespace ps2rt

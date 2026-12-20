@@ -36,7 +36,7 @@ struct Analysis {
 };
 
 // A pointer to something that is not a prologue is still taken for a function when it directly follows a `jr ra` and its delay
-// slot and everything reachable from it decodes (a leaf function without a stack frame, called only through a pointer): Origin::Leaf.
+// slot (or alignment padding) and everything reachable from it decodes (a leaf function without a stack frame, called only through a pointer): Origin::Leaf.
 // Static function discovery without symbols: recursive descent from the entry point, `jal` targets,
 // jump tables of `jr` (lui + lw + jr), constants built by lui + addiu/ori and data words that point at
 // something that starts like a function. Everything that is only guessed (code and data pointers) must

@@ -53,14 +53,22 @@ struct Ctx {
     return false;
   }
 
-  // A frameless function that only a pointer reaches: it starts right after a `jr ra` and its delay slot, and its first
-  // instruction is valid. Whether the rest decodes is checked when it is walked (see walk()).
+  // A frameless function that only a pointer reaches: it starts right after a `jr ra` and its delay slot or after alignment
+  // padding, and its first instruction is valid. Whether the rest decodes is checked when it is walked (see walk()).
   bool looks_like_leaf(std::uint32_t a) {
     if (!in_code(a) || a < lo + 8) return false;
-    std::uint32_t first, ret;
-    if (!elf.word(a, first) || first == 0 || !elf.word(a - 8, ret) || ret != 0x03e00008u) return false;
-    Insn i;
-    return fetch(a, i) && i.valid();
+    std::uint32_t first, prev, ret;
+    if (!elf.word(a, first) || first == 0 || !elf.word(a - 4, prev) || !elf.word(a - 8, ret)) return false;
+    if (prev != 0 && ret != 0x03e00008u) return false;  // after alignment padding, or right after a return and its delay slot
+    // Straight ahead, nothing but valid instructions that no function owns until a `jr ra`: data seldom does that.
+    for (std::uint32_t p = a; p < a + 4 * 256 && in_code(p); p += 4) {
+      Insn i;
+      if (own(p) != 0 || !fetch(p, i) || !i.valid()) return false;
+      const std::string n = i.name;
+      if (n == "eret" || n == "break") return false;
+      if (n == "jr" && i.rs() == 31) return true;
+    }
+    return false;
   }
 
   void add_seed(std::uint32_t a, Origin o) {
@@ -291,7 +299,7 @@ Analysis analyze(const Elf& elf) {
     for (int round = 0; round < 4; ++round) {
       unsigned added = 0;
       for (std::uint32_t a = span_lo; a < span_hi; a += 4) {
-        if (c.own(a) != 0 || out.functions.count(a) || c.rejected.count(a) || !c.looks_like_function(a)) continue;
+        if (c.own(a) != 0 || out.functions.count(a) || c.rejected.count(a) || !(c.looks_like_function(a) || c.looks_like_leaf(a))) continue;
         // Only at the start of a run: the word before is padding or the end of something reached.
         std::uint32_t prev = 1;
         if (a >= c.lo + 4) elf.word(a - 4, prev);

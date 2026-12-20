@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The I/O processor as the EE sees it, without running IOP code: its 2 MB of RAM, the SIF registers and DMA, the SIF command
+// channel and the RPC servers of the standard IOP modules (loadfile, fileio, iopheap, cdvd, pad, memory card ...) implemented
+// natively. The EE-side libraries of the program (sceSifInitRpc, sceSifCallRpc ...) run unchanged: they send SIF packets with
+// DMA and this class answers with the packets the real IOP would send, a short time later, through the EE's own command
+// buffer and the SIF0 interrupt.
+//
+// Programs may also upload their own IOP modules (IRX files, MIPS code for the IOP). These cannot run; the RPC servers they
+// would register are only available when this class provides them, otherwise binding to them never succeeds (reported once).
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "ps2rt/disc.hpp"
+#include "ps2rt/kernel.hpp"
+
+namespace ps2rt {
+
+// One RPC from the EE to a server. `send` holds the bytes the EE sent; `recv` is zero-filled to the size the EE asked for and
+// is copied back when the call completes `delay_ns` later (a service that moves data on its own writes the EE's memory).
+struct RpcCall {
+  u32 sid = 0;
+  u32 fno = 0;
+  std::vector<u8> send;
+  std::vector<u8> recv;
+  u64 delay_ns = 20000;
+};
+
+// What the player holds on the first controller; the window front-end writes it, the pad server publishes it. Buttons are active
+// low in the order of the PS2 pad's 16-bit word (select, l3, r3, start, up, right, down, left, l2, r2, l1, r1, triangle, circle,
+// cross, square), sticks run 0..255 with 0x80 in the middle.
+struct PadInput {
+  std::atomic<u16> buttons{0xFFFF};
+  std::atomic<u8> right_x{0x80}, right_y{0x80}, left_x{0x80}, left_y{0x80};
+};
+
+class Iop {
+public:
+  using Service = std::function<void(Iop&, RpcCall&)>;
+
+  static constexpr u32 kRamSize = 2u << 20;
+
+  Iop(Memory& ee, Disc* disc);
+  // Takes over the SIF system calls and the kernel's timeline. Call before Kernel::run.
+  void attach(Kernel& kernel);
+
+  // Servers. A service registered twice replaces the first.
+  void add_service(u32 sid, Service service);
+  // Runs `fn` after `delay_ns` on the IOP's timeline (with the IOP locked: it must not block, nor call the kernel).
+  void schedule(u64 delay_ns, std::function<void()> fn);
+  // Sends a command packet (header included, at most 112 bytes of payload) to the EE.
+  void post_command(u32 cid, const std::vector<u8>& payload, u32 opt = 0);
+
+  PadInput& pad_input() { return pad_input_; }
+  Memory& ee() { return ee_; }
+  Disc* disc() { return disc_; }
+  u8* ram(u32 addr, u32 len);  // host pointer into IOP RAM; nullptr when out of range
+  u32 alloc(u32 size);         // IOP heap, 0 when exhausted
+  u64 now_ns() { return kernel_ ? kernel_->now_ns() : 0; }
+  void set_log(bool on) { log_ = on; }
+  bool log_enabled() const { return log_; }
+  void log(const char* fmt, ...);
+  std::mutex& mutex() { return mu_; }
+  // The SBUS registers at 0x1000F200.. as the EE reads and writes them directly (offset from 0x1000F200).
+  u32 sbus_read(u32 offset);
+  void sbus_write(u32 offset, u32 value);
+
+  // Module names the program loaded (LoadModule), in order; for diagnostics.
+  const std::vector<std::string>& modules() const { return modules_; }
+  u32 add_module(const std::string& name) {
+    modules_.push_back(name);
+    return static_cast<u32>(modules_.size());
+  }
+
+private:
+  struct Event {
+    u64 due;
+    u64 seq;
+    std::function<void()> fn;
+  };
+  struct Server {
+    u32 sid;
+    Service fn;
+    u32 buf, cbuf;
+  };
+
+  void sif_set_dma(Cpu& c);
+  void sif_set_reg(Cpu& c);
+  void sif_get_reg(Cpu& c);
+  void handle_command(const u8* pkt, u32 size);
+  void rpc_bind(const u8* pkt);
+  void rpc_call(const u8* pkt);
+  void reset(const u8* pkt);
+  u64 tick(u64 now, std::vector<std::pair<int, u32>>& raised);
+  void add_service_locked(u32 sid, Service service);
+  Server* find_server(u32 sid);
+  Server* server_from_sd(u32 sd);
+  u32 sd_of(const Server& s) const;
+
+  Memory& ee_;
+  Disc* disc_;
+  Kernel* kernel_ = nullptr;
+  std::mutex mu_;
+  std::vector<u8> ram_;
+  u32 heap_next_ = 0;
+  u32 regs_[5] = {};      // SIF registers 1..4 (main address, sub address, EE-to-IOP flags, IOP-to-EE flags)
+  u32 sysregs_[32] = {};  // software registers with bit 31 set in their number
+  u32 ee_cmdbuf_ = 0;     // where the EE wants IOP command packets
+  u32 dma_id_ = 0;
+  std::deque<std::vector<u8>> out_;
+  std::vector<Event> events_;
+  u64 event_seq_ = 0;
+  std::vector<Server> servers_;
+  std::vector<u32> missing_;
+  std::vector<std::string> modules_;
+  bool log_ = false;
+  bool raise_pending_ = false;
+  PadInput pad_input_;
+};
+
+// Registers the standard servers (see iop_services.cpp).
+void install_default_services(Iop& iop);
+void install_pad_services(Iop& iop);
+
+}  // namespace ps2rt

@@ -327,8 +327,14 @@ s32 Kernel::enable_handler(s32 id, bool on) {
 
 u32 Kernel::set_mask(u32& mask, u32 cause, bool on) {
   if (cause >= 32) return 0;
-  const u32 old = (mask >> cause) & 1u;
-  if (on) mask |= 1u << cause;
+  const u32 old = (mask >> cause) & 1u;  // called with mu_ held
+  if (on) {
+    mask |= 1u << cause;
+    if (&mask == &dmac_mask_ && ((dmac_deferred_ >> cause) & 1u)) {  // it was raised while masked: it fires now
+      dmac_deferred_ &= ~(1u << cause);
+      raised_.push_back({1, cause});
+    }
+  }
   else mask &= ~(1u << cause);
   return old;
 }

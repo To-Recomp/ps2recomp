@@ -289,9 +289,20 @@ void Kernel::pump() {
       ++it;
     }
   }
+  if (device_) device_due_ = device_(now, raised_);
+  for (const auto& r : raised_) {
+    if (r.first == 0) {
+      intc_stat_ |= 1u << r.second;
+      if (r.second == 2) gs_csr_ ^= (1u << 13);  // the field flag alternates at every vertical blank
+      if (r.second == 2) gs_csr_ |= 8;           // VSINT
+    }
+  }
   for (const auto& r : raised_) {
     const u32 mask = r.first == 0 ? intc_mask_ : dmac_mask_;
-    if (!((mask >> r.second) & 1u)) continue;
+    if (!((mask >> r.second) & 1u)) {
+      if (r.first == 1) dmac_deferred_ |= 1u << r.second;  // a DMA completion waits for its channel to be enabled
+      continue;
+    }
     for (const auto& h : handlers_) {
       if (h->kind == static_cast<u32>(r.first) && h->cause == r.second && h->enabled) pending_.push_back({h->func, r.second, h->arg, 0, 0});
     }
@@ -303,6 +314,7 @@ u64 Kernel::next_deadline() {
   u64 d = kNever;
   for (const auto& a : alarms_) d = std::min(d, a.second->due_ns);
   if (cfg_.vblank_hz > 0) d = std::min(d, next_vblank_ns_);
+  if (device_) d = std::min(d, device_due_);
   return d;
 }
 
