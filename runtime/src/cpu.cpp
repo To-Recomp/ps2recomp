@@ -39,7 +39,12 @@ u64 Memory::slow_read(u32 addr, unsigned bytes) {
     std::memcpy(&v, scratch_ + (addr & (kScratchSize - 1)), bytes);
     return v;
   }
-  if (!hardware) throw Fault("read from unmapped address 0x" + hex(addr));
+  if (!hardware) {
+    if (strict) throw Fault("read from unmapped address 0x" + hex(addr));
+    ++unmapped_reads;
+    last_unmapped = addr;
+    return 0;
+  }
   return hardware->read(addr & 0x1FFFFFFFu, bytes);
 }
 
@@ -52,7 +57,12 @@ void Memory::slow_write(u32 addr, unsigned bytes, u64 value) {
     std::memcpy(scratch_ + (addr & (kScratchSize - 1)), &value, bytes);
     return;
   }
-  if (!hardware) throw Fault("write to unmapped address 0x" + hex(addr));
+  if (!hardware) {
+    if (strict) throw Fault("write to unmapped address 0x" + hex(addr));
+    ++unmapped_writes;
+    last_unmapped = addr;
+    return;
+  }
   hardware->write(addr & 0x1FFFFFFFu, bytes, value);
 }
 
@@ -67,7 +77,13 @@ Reg128 Memory::rd128(u32 addr) {
   } else if (in_vu0_data(addr, 16)) {
     std::memcpy(&v, vu0_data_ + (addr & 0xFFF), 16);
   } else {
-    if (!hardware) throw Fault("read from unmapped address 0x" + hex(addr));
+    if (!hardware) {
+      if (strict) throw Fault("read from unmapped address 0x" + hex(addr));
+      ++unmapped_reads;
+      last_unmapped = addr;
+      std::memset(&v, 0, sizeof v);
+      return v;
+    }
     v.d[0] = hardware->read(p, 8);
     v.d[1] = hardware->read(p + 8, 8);
   }
@@ -84,7 +100,12 @@ void Memory::wr128(u32 addr, const Reg128& v) {
   } else if (in_vu0_data(addr, 16)) {
     std::memcpy(vu0_data_ + (addr & 0xFFF), &v, 16);
   } else {
-    if (!hardware) throw Fault("write to unmapped address 0x" + hex(addr));
+    if (!hardware) {
+      if (strict) throw Fault("write to unmapped address 0x" + hex(addr));
+      ++unmapped_writes;
+      last_unmapped = addr;
+      return;
+    }
     hardware->write(p, 8, v.d[0]);
     hardware->write(p + 8, 8, v.d[1]);
   }

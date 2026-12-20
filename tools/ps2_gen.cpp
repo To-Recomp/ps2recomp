@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 #include "ps2recomp/analysis.hpp"
@@ -38,6 +39,13 @@ int main(int argc, char** argv) {
     const std::filesystem::path out = argv[2];
     std::filesystem::create_directories(out);
     for (const GenFile& f : files) {
+      {  // leave a file alone when it already holds the same text, so that a build does not recompile it
+        std::ifstream existing(out / f.name, std::ios::binary);
+        if (existing) {
+          const std::string old((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+          if (old == f.text) continue;
+        }
+      }
       std::ofstream o(out / f.name, std::ios::binary);  // binary: the same bytes on every platform
       o.write(f.text.data(), static_cast<std::streamsize>(f.text.size()));
       if (!o) throw Error("cannot write " + (out / f.name).string());

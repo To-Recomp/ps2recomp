@@ -59,6 +59,9 @@ enum class ThreadState : u32 { Running = 1, Ready = 2, Waiting = 4, Suspended = 
 struct KernelConfig {
   u32 interrupt_stack_top = 0x01FFF000;  // where interrupt handlers run
   u32 initial_status = 0x10000;          // COP0 Status of a new thread: interrupts enabled
+  // The system call table lives in guest memory, one word per call number, as in the real kernel: SetSyscall writes it and games
+  // that look for it in kernel memory (and patch it) find it. A zero entry means the kernel's own implementation.
+  u32 syscall_table = 0x80018000;
   Clock* clock = nullptr;                // not owned; nullptr selects the host clock
   double vblank_hz = 0;                  // > 0 raises the VBLANK start and end interrupts at this rate
 };
@@ -83,6 +86,10 @@ public:
   void raise_dmac(unsigned channel);
   Memory& memory() { return mem_; }
   u32 heap_end() const { return heap_end_; }
+
+  // One line per thread (state, priority, what it waits for, the last function it entered): a debugging aid that is safe to call
+  // from another host thread while the program runs.
+  std::string describe_threads();
 
   // For tests: the state of thread `id`.
   bool thread_info(s32 id, ThreadState& state, s32& priority, s32& wakeups);
@@ -162,7 +169,6 @@ private:
   std::map<s32, std::unique_ptr<Alarm>> alarms_;
   std::vector<std::unique_ptr<Handler>> handlers_;
   std::map<int, std::function<void(Cpu&)>> overrides_;
-  std::map<int, u32> user_syscalls_;
   std::vector<Pending> pending_;                 // interrupt handler calls queued by pump(), run by deliver()
   std::vector<std::pair<int, u32>> raised_;      // (kind, cause) raised by devices and not yet queued
   u32 intc_mask_ = 0, dmac_mask_ = 0;

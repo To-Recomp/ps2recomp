@@ -20,13 +20,10 @@ void Kernel::syscall(Cpu& c, u32 pc) {
   if (ov != overrides_.end()) {
     ov->second(c);
   } else {
-    u32 user = 0;
-    {
-      std::lock_guard<std::mutex> g(mu_);
-      const auto u = user_syscalls_.find(nr < 0 ? -nr : nr);
-      if (u != user_syscalls_.end()) user = u->second;
-    }
-    if (user) call(c, user);
+    const u32 user = mem_.rd<u32>(cfg_.syscall_table + 4u * (static_cast<u32>(nr < 0 ? -nr : nr) & 0xFFu));
+    // A table entry that is a recompiled function replaces the kernel's call. One that points into kernel memory (a patch the program
+    // copied there, which was never translated) cannot run: the kernel's own implementation of that number answers instead.
+    if (user && find_function(user)) call(c, user);
     else dispatch(c, nr);
   }
   if (nr < 0) return;
@@ -170,7 +167,10 @@ void Kernel::dispatch(Cpu& c, int nr) {
     case 112: ret(static_cast<s32>(gs_imr_)); return;                 // GsGetIMR
     case 113: { const u32 old = gs_imr_; gs_imr_ = arg(0); ret(static_cast<s32>(old)); return; }  // GsPutIMR
     case 115: vsync_flag1_ = arg(0); vsync_flag2_ = arg(1); ret(0); return;  // SetVSyncFlag
-    case 116: user_syscalls_[static_cast<int>(arg(0))] = arg(1); ret(0); return;  // SetSyscall(number, handler)
+    case 116:  // SetSyscall(number, handler): the table is guest memory
+      mem_.wr<u32>(cfg_.syscall_table + 4u * (arg(0) & 0xFFu), arg(1));
+      ret(0);
+      return;
     case 117: ret(0); return;                                         // print
     case 124: ret(0); return;                                         // Deci2Call
     case 125: ret(0); return;                                         // PSMode

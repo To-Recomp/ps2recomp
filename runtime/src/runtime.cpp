@@ -8,6 +8,25 @@
 
 namespace ps2rt {
 
+bool trace_enabled = false;
+
+namespace {
+constexpr std::size_t kTraceSize = 512;
+TraceEntry g_trace[kTraceSize];
+std::size_t g_trace_next = 0;
+}  // namespace
+
+void trace_enter(Cpu& c, u32 function) {
+  g_trace[g_trace_next++ % kTraceSize] = {function, c.r[31].w[0], c.r[4].d[0], c.r[5].d[0], c.r[6].d[0]};
+}
+
+std::vector<TraceEntry> trace_dump() {
+  std::vector<TraceEntry> out;
+  const std::size_t n = std::min(g_trace_next, kTraceSize);
+  for (std::size_t i = g_trace_next - n; i < g_trace_next; ++i) out.push_back(g_trace[i % kTraceSize]);
+  return out;
+}
+
 namespace {
 std::vector<FuncEntry>& table() {
   static std::vector<FuncEntry> t;

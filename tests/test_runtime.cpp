@@ -30,7 +30,7 @@ namespace {
 struct Machine {
   std::unique_ptr<Memory> mem = std::make_unique<Memory>();
   Cpu cpu;
-  Machine() { cpu.mem = mem.get(); }
+  Machine() { cpu.mem = mem.get(); mem->strict = true; }
   void set(unsigned r, u64 v) { cpu.r[r].d[0] = v; }
   void set128(unsigned r, u64 lo, u64 hi) { cpu.r[r].d[0] = lo; cpu.r[r].d[1] = hi; }
   u64 get(unsigned r) const { return cpu.r[r].d[0]; }
@@ -216,6 +216,11 @@ void test_memory_access() {
   CHECK(m.mem->rd<u32>(0x70000010u) == 0x12345678);
   CHECK_THROWS(m.mem->rd<u32>(0x12000000u));
   CHECK_THROWS(m.mem->wr<u32>(0x10003000u, 1));
+  // Outside strict mode the bus does not answer: reads give zero, writes are dropped, both are counted.
+  m.mem->strict = false;
+  CHECK(m.mem->rd<u32>(0x12000000u) == 0 && m.mem->rd<u64>(0x02000000u) == 0);
+  m.mem->wr<u32>(0x10003000u, 1);
+  CHECK(m.mem->unmapped_reads == 2 && m.mem->unmapped_writes == 1 && m.mem->last_unmapped == 0x10003000u);
 }
 
 void test_mmi() {

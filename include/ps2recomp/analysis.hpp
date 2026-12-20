@@ -23,7 +23,7 @@ struct Function {
   unsigned indirect_calls = 0;              // jalr
 };
 
-enum class Origin : std::uint8_t { EntryPoint, DirectCall, CodePointer, DataPointer, JumpTable, Sweep };
+enum class Origin : std::uint8_t { EntryPoint, DirectCall, CodePointer, DataPointer, JumpTable, Sweep, Leaf };
 
 struct Analysis {
   std::map<std::uint32_t, Function> functions;  // by entry
@@ -35,6 +35,8 @@ struct Analysis {
   std::set<std::uint32_t> invalid_at;    // where
 };
 
+// A pointer to something that is not a prologue is still taken for a function when it directly follows a `jr ra` and its delay
+// slot and everything reachable from it decodes (a leaf function without a stack frame, called only through a pointer): Origin::Leaf.
 // Static function discovery without symbols: recursive descent from the entry point, `jal` targets,
 // jump tables of `jr` (lui + lw + jr), constants built by lui + addiu/ori and data words that point at
 // something that starts like a function. Everything that is only guessed (code and data pointers) must

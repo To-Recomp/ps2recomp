@@ -53,6 +53,16 @@ struct Ctx {
     return false;
   }
 
+  // A frameless function that only a pointer reaches: it starts right after a `jr ra` and its delay slot, and its first
+  // instruction is valid. Whether the rest decodes is checked when it is walked (see walk()).
+  bool looks_like_leaf(std::uint32_t a) {
+    if (!in_code(a) || a < lo + 8) return false;
+    std::uint32_t first, ret;
+    if (!elf.word(a, first) || first == 0 || !elf.word(a - 8, ret) || ret != 0x03e00008u) return false;
+    Insn i;
+    return fetch(a, i) && i.valid();
+  }
+
   void add_seed(std::uint32_t a, Origin o) {
     if (!in_code(a) || out.functions.count(a)) return;
     Function f;
@@ -201,7 +211,7 @@ struct Ctx {
       }
     }
     f.end = max_end;
-    if (out.origins.at(entry) == Origin::Sweep && !walk_invalid.empty()) {
+    if ((out.origins.at(entry) == Origin::Sweep || out.origins.at(entry) == Origin::Leaf) && !walk_invalid.empty()) {
       // The guess ran into data: take it back.
       for (std::uint32_t a : touched) own(a) = 0;
       for (std::uint32_t a : walk_invalid) out.invalid_at.erase(a);
@@ -247,7 +257,7 @@ Analysis analyze(const Elf& elf) {
       std::uint32_t w;
       if (!elf.word(a, w)) continue;
       if (c.own(a) == 0) {
-        if (w >= c.lo && w < c.hi && (w & 3) == 0 && !out.functions.count(w) && c.looks_like_function(w) && c.own(w) == 0) {
+        if (w >= c.lo && w < c.hi && (w & 3) == 0 && !out.functions.count(w) && (c.looks_like_function(w) || c.looks_like_leaf(w)) && c.own(w) == 0) {
           guess_data.insert(w);
         }
         continue;
@@ -262,14 +272,14 @@ Analysis analyze(const Elf& elf) {
         const std::string n = j.name;
         if ((n == "addiu" || n == "ori") && j.rs() == i.rt()) {
           const std::uint32_t v = (i.uimm() << 16) + (n == "ori" ? j.uimm() : static_cast<std::uint32_t>(j.simm()));
-          if ((v & 3) == 0 && !out.functions.count(v) && c.looks_like_function(v) && c.own(v) == 0) guess_code.insert(v);
+          if ((v & 3) == 0 && !out.functions.count(v) && (c.looks_like_function(v) || c.looks_like_leaf(v)) && c.own(v) == 0) guess_code.insert(v);
           break;
         }
       }
     }
     if (guess_code.empty() && guess_data.empty()) break;
-    for (std::uint32_t a : guess_code) c.add_seed(a, Origin::CodePointer);
-    for (std::uint32_t a : guess_data) c.add_seed(a, Origin::DataPointer);
+    for (std::uint32_t a : guess_code) c.add_seed(a, c.looks_like_function(a) ? Origin::CodePointer : Origin::Leaf);
+    for (std::uint32_t a : guess_data) c.add_seed(a, c.looks_like_function(a) ? Origin::DataPointer : Origin::Leaf);
     drain();
   }
 

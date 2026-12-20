@@ -56,6 +56,11 @@ public:
 
   Memory();
   Hardware* hardware = nullptr;  // not owned
+  // Without a Hardware object, an access outside RAM, scratchpad and VU0 memory returns zero or is dropped and is counted, as
+  // on the real bus where nothing answers; with `strict` set it faults instead (tests, debugging).
+  bool strict = false;
+  u64 unmapped_reads = 0, unmapped_writes = 0;
+  u32 last_unmapped = 0;
 
   // `addr` is a virtual address: KSEG0/KSEG1 (0x80000000, 0xA0000000) alias physical memory, 0x70000000 is the scratchpad.
   template <class T>

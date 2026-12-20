@@ -34,7 +34,7 @@ ps2rt::Memory mem; ps2rt::Kernel kernel(mem);
 kernel.run([&](ps2rt::Cpu& c) { ps2rt::call(c, entry); });
 ```
 
-`ps2rt` semantics worth knowing: 32-bit results sign-extend and the upper 64 bits of a register are kept; `add`/`addi`/`dadd` do not trap on overflow; the FPU and VU0 follow the EE's non-IEEE rules (no NaN/Inf, denormals as zero, round toward zero, results saturate); `bc0t`/`bc0f` read as "satisfied" and `bc2f` as "VU0 idle"; VU0 micro programs (`vcallms`) fault; there is no address translation (KSEG0/KSEG1 alias physical memory, `0x70000000` is the scratchpad, `0x11004000` VU0 data memory, anything else goes to a `Hardware` object).
+`ps2rt` semantics worth knowing: 32-bit results sign-extend and the upper 64 bits of a register are kept; `add`/`addi`/`dadd` do not trap on overflow; the FPU and VU0 follow the EE's non-IEEE rules (no NaN/Inf, denormals as zero, round toward zero, results saturate); `eret` clears the exception bit of COP0 Status and returns to the caller (libkernel uses it as a return after `mtc0 ra,ErrorEPC`); `bc0t`/`bc0f` read as "satisfied" and `bc2f` as "VU0 idle"; VU0 micro programs (`vcallms`) fault; there is no address translation (KSEG0/KSEG1 alias physical memory, `0x70000000` is the scratchpad, `0x11004000` VU0 data memory, anything else goes to a `Hardware` object).
 
 ## Build and test
 

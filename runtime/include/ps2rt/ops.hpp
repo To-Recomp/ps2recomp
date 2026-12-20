@@ -181,6 +181,9 @@ inline void op_mfc0(Cpu& c, unsigned rt, unsigned rd) { ws(c, rt, static_cast<s3
 inline void op_mtc0(Cpu& c, unsigned rt, unsigned rd) { c.cop0[rd & 31] = W(c, rt); }
 inline void op_ei(Cpu& c) { c.cop0[12] |= 0x10000; }   // Status.EIE
 inline void op_di(Cpu& c) { c.cop0[12] &= ~0x10000u; }
+// eret leaves the exception level: ERL if it is set, else EXL. The recompiled function then returns to its caller: libkernel's
+// routines that run with interrupts off set ErrorEPC to $ra before eret, so the two are the same place.
+inline void op_eret(Cpu& c) { c.cop0[12] &= (c.cop0[12] & 4) ? ~4u : ~2u; }
 inline void op_nop(Cpu&) {}
 
 }  // namespace ps2rt

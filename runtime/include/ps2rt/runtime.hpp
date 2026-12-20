@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstddef>
+#include <vector>
 
 #include "ps2rt/fpu.hpp"
 #include "ps2rt/mmi.hpp"
@@ -11,6 +12,16 @@
 #include "ps2rt/vu0.hpp"
 
 namespace ps2rt {
+
+// A debugging aid: with trace_enabled set, every recompiled function records its entry address, the return address and the first
+// three arguments in a ring of the last calls (see trace_dump). Costs one predictable branch per call when off.
+struct TraceEntry {
+  u32 function, ra;
+  u64 a0, a1, a2;
+};
+extern bool trace_enabled;
+void trace_enter(Cpu& c, u32 function);
+std::vector<TraceEntry> trace_dump();  // oldest first
 
 using Func = void (*)(Cpu&);
 

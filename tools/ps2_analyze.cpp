@@ -27,6 +27,7 @@ static const char* origin_name(Origin o) {
     case Origin::DataPointer: return "data-pointer";
     case Origin::JumpTable: return "jump-table";
     case Origin::Sweep: return "sweep";
+    case Origin::Leaf: return "leaf-pointer";
   }
   return "?";
 }
@@ -61,7 +62,7 @@ int main(int argc, char** argv) {
       const bool list = argc >= 4 && std::strcmp(argv[3], "--list") == 0;
       const bool gaps = argc >= 4 && std::strcmp(argv[3], "--gaps") == 0;
       const Analysis a = analyze(elf);
-      unsigned by_origin[6] = {}, indirect = 0, tables = 0, icalls = 0;
+      unsigned by_origin[8] = {}, indirect = 0, tables = 0, icalls = 0;
       for (const auto& [e, f] : a.functions) {
         ++by_origin[static_cast<int>(a.origins.at(e))];
         indirect += f.indirect_jumps;
@@ -74,8 +75,8 @@ int main(int argc, char** argv) {
       }
       const std::uint32_t words = (a.code_hi - a.code_lo) / 4;
       std::printf("code 0x%08x-0x%08x (%u words)\n", a.code_lo, a.code_hi, words);
-      std::printf("functions: %zu (entry %u, call %u, code pointer %u, data pointer %u, sweep %u)\n",
-                  a.functions.size(), by_origin[0], by_origin[1], by_origin[2], by_origin[3], by_origin[5]);
+      std::printf("functions: %zu (entry %u, call %u, code pointer %u, data pointer %u, sweep %u, leaf pointer %u)\n",
+                  a.functions.size(), by_origin[0], by_origin[1], by_origin[2], by_origin[3], by_origin[5], by_origin[6]);
       std::printf("reached instructions: %u (%.1f%% of the segment; the rest is data or unreached)\n", a.reached_words,
                   100.0 * a.reached_words / words);
       std::printf("jump tables resolved: %u, unresolved indirect jumps: %u, indirect calls: %u\n", tables, indirect, icalls);

@@ -366,7 +366,7 @@ void test_faults_and_deadlock() {
         sys(c, SLEEP_THREAD);
       });
     } catch (const Fault& f) {
-      caught = std::string(f.what()) == "deliberate";
+      caught = std::string(f.what()).rfind("deliberate", 0) == 0;
     }
     CHECK(caught);  // a fault in any thread stops the run and reaches the caller
   }

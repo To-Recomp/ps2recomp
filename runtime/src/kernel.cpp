@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <limits>
 
 namespace ps2rt {
@@ -79,6 +80,21 @@ bool Kernel::thread_info(s32 id, ThreadState& state, s32& priority, s32& wakeups
   priority = t->priority;
   wakeups = t->wakeups;
   return true;
+}
+
+std::string Kernel::describe_threads() {
+  std::lock_guard<std::mutex> g(mu_);
+  std::string out;
+  for (const auto& t : threads_) {
+    const Thread& th = *t.second;
+    if (th.deleted) continue;
+    char line[160];
+    std::snprintf(line, sizeof line, "thread %d: state %u priority %d wait %u(%d) last function entered 0x%08x%s\n", th.id,
+                  static_cast<unsigned>(th.state), th.priority, static_cast<unsigned>(th.wait), th.wait_id, th.cpu.pc_hint,
+                  th.id == current_ ? " [running]" : "");
+    out += line;
+  }
+  return out;
 }
 
 Kernel::Thread* Kernel::find(s32 id) {
@@ -190,7 +206,9 @@ void Kernel::thread_main(Thread* t) {
   } catch (const ThreadExit&) {
   } catch (const Fault& f) {
     faulted = true;
-    why = f.what();
+    char where[64];
+    std::snprintf(where, sizeof where, " (last function entered: 0x%08x)", t->cpu.pc_hint);
+    why = std::string(f.what()) + where;
   } catch (const std::exception& e) {
     faulted = true;
     why = e.what();
