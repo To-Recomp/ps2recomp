@@ -273,6 +273,49 @@ static void test_sdk_identification() {
   CHECK(std::string(syscall_name(-0x34)) == "iWakeupThread" && syscall_name(0x7777) == nullptr);
 }
 
+static void test_sdk_rpc_bind() {
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  std::vector<std::uint32_t> w(0x100, 0);
+  auto lui_a1 = [](std::uint32_t v) { return 0x3c050000u | (v >> 16); };
+  auto ori_a1 = [](std::uint32_t v) { return 0x34a50000u | (v & 0xFFFF); };
+  const std::uint32_t kDaddu_a2_zero = 0x0000302d;  // daddu a2,zero,zero (the delay slot of the call)
+  // A caller binds `id`: lui a1; jal bind; ori a1 (delay slot sets the low half); a2 cleared before the call.
+  auto caller = [&](std::uint32_t entry, std::uint32_t id) {
+    w[at(entry)] = ADDIU_SP_M16;
+    w[at(entry + 4)] = lui_a1(id);
+    w[at(entry + 8)] = kDaddu_a2_zero;
+    w[at(entry + 12)] = JAL(0x100100);
+    w[at(entry + 16)] = ori_a1(id);
+    w[at(entry + 20)] = JR_RA;
+    w[at(entry + 24)] = ADDIU_SP_P16;
+  };
+  w[at(0x100000)] = JAL(0x100040); w[at(0x100008)] = JAL(0x100060); w[at(0x100010)] = JAL(0x100080);
+  w[at(0x100018)] = JAL(0x1000A0); w[at(0x100020)] = JAL(0x1000C0); w[at(0x100028)] = J(0x100028);
+  caller(0x100040, 0x80000100);  // pad
+  caller(0x100060, 0x80000400);  // mc
+  caller(0x100080, 0x80004950);  // an IOP module of the game
+  caller(0x1000A0, 0x80000597);  // cdvd (but no Libcdvd string: no name)
+  // The same bind in a function that also loads a libcdvd message: Sony's sceCdSearchFile.
+  w[at(0x1000C0)] = ADDIU_SP_M16; w[at(0x1000C4)] = 0x3c040010; w[at(0x1000C8)] = 0x24840300;  // a0 = 0x100300
+  w[at(0x1000CC)] = lui_a1(0x80000597); w[at(0x1000D0)] = kDaddu_a2_zero; w[at(0x1000D4)] = JAL(0x100100);
+  w[at(0x1000D8)] = ori_a1(0x80000597); w[at(0x1000DC)] = JR_RA; w[at(0x1000E0)] = ADDIU_SP_P16;
+  w[at(0x100100)] = JR_RA; w[at(0x100104)] = 0;  // sceSifBindRpc
+  Bytes data = words(w);
+  std::memcpy(data.data() + 0x300, "Libcdvd bind err CdSearchFile", 30);  // preceded by zero bytes
+  const Elf e = Elf::parse(make_elf(0x100000, {{0x100000, static_cast<std::uint32_t>(data.size()), static_cast<std::uint32_t>(data.size()), 5, data}}));
+  const auto fns = identify_sdk(e, analyze(e));
+  auto find = [&](std::uint32_t a) -> const SdkFunction* {
+    for (const auto& f : fns) if (f.address == a) return &f;
+    return nullptr;
+  };
+  CHECK(find(0x100100) && find(0x100100)->name == "sceSifBindRpc" && find(0x100100)->library == "sif");
+  CHECK(find(0x100040) && find(0x100040)->library == "pad" && find(0x100040)->name.empty());
+  CHECK(find(0x100060) && find(0x100060)->library == "mc");
+  CHECK(find(0x100080) && find(0x100080)->library == "rpc");
+  CHECK(find(0x1000C0) && find(0x1000C0)->name == "sceCdSearchFile" && find(0x1000C0)->library == "cdvd");
+  CHECK(find(0x1000A0) && find(0x1000A0)->library == "cdvd" && find(0x1000A0)->name.empty());
+}
+
 int main() {
   test_decode_text();
   test_flow();
@@ -281,6 +324,7 @@ int main() {
   test_analysis_sweep_rejects_data();
   test_analysis_jump_table();
   test_sdk_identification();
+  test_sdk_rpc_bind();
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

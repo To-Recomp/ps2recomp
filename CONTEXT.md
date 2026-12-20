@@ -9,6 +9,7 @@ Front end for statically recompiling PlayStation 2 games. Game-agnostic: per-gam
 - **Origin**: how a function was found (entry point, direct call, code pointer, data pointer, jump table, sweep). A guessed origin must pass extra checks.
 - **SDK function**: a function of Sony's runtime libraries (kernel syscall wrappers, `libgraph`, `libpad`, `libmc`, `sif`...). The recompiled game replaces these with host implementations instead of translating them.
 - **Syscall wrapper**: a function whose body is `li v1,N; syscall; jr ra`. Its number identifies the EE kernel call.
+- **RPC bind**: a call `sceSifBindRpc(client, 0x8000xxxx, 0)`. The server id is a public constant of an IOP module (padman `0x80000100`, mcserv `0x80000400`, cdvdman `0x80000592`..), so the function that makes the call belongs to that module's EE library.
 - **Signature**: a masked instruction sequence that identifies an SDK function across games, without relocations or addresses.
 
 ## Rules

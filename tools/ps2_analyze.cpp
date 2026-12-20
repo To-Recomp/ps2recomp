@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
         ++(f.name.empty() ? unnamed : named)[f.library];
       }
       std::printf("\n%zu SDK functions\n", fns.size());
-      for (const char* lib : {"kernel", "sif", "stdio", "dma", "graph", "pad", "mtap", "mc", "cdvd", "vu0", "libc", "sdk"}) {
+      for (const char* lib : {"kernel", "sif", "stdio", "dma", "graph", "pad", "mtap", "mc", "cdvd", "vu0", "libc", "fileio", "iopheap", "loadfile", "rpc", "sdk"}) {
         if (named[lib] || unnamed[lib]) std::printf("  %-7s %u named, %u library only\n", lib, named[lib], unnamed[lib]);
       }
       return 0;

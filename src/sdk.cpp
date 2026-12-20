@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
@@ -107,6 +108,63 @@ bool writes_reg(const r5900::Insn& i, unsigned reg) {
   }
 }
 
+struct RpcServer {
+  std::uint32_t lo, hi;  // inclusive range of server ids
+  const char* library;
+  const char* what;
+};
+
+// SIF RPC server ids of Sony's IOP modules (ps2sdk: fileio.c, iopheap.c, loadfile.c, libpad.c, libmc.c, libcdvd.c,
+// libmtap.c).
+const RpcServer kRpcServers[] = {
+    {0x80000001, 0x80000001, "fileio", "fileio"},     {0x80000003, 0x80000003, "iopheap", "iopheap"},
+    {0x80000006, 0x80000006, "loadfile", "loadfile"}, {0x80000100, 0x80000101, "pad", "padman"},
+    {0x8000010f, 0x8000010f, "pad", "padman (old)"},  {0x8000011f, 0x8000011f, "pad", "padman (old)"},
+    {0x80000400, 0x80000400, "mc", "mcserv"},         {0x80000480, 0x80000480, "mc", "mcserv"},
+    {0x80000590, 0x8000059f, "cdvd", "cdvdman"},      {0x80000900, 0x8000090f, "mtap", "mtapman"},
+};
+
+// libcdvd functions that bind one server each (ps2sdk libcdvd.c: sceCdInit, sceCdSearchFile, sceCdDiskReady). Applied only to a
+// function that also loads a `Libcdvd ...` message, i.e. to Sony's libcdvd.
+struct CdvdBinder {
+  std::uint32_t id;
+  const char* name;
+};
+const CdvdBinder kCdvdBinders[] = {{0x80000592, "sceCdInit"}, {0x80000597, "sceCdSearchFile"}, {0x8000059a, "sceCdDiskReady"}};
+
+// Constants held by registers in a straight-line stretch of code (lui, ori, addiu, or, addu).
+class Constants {
+public:
+  void clear() { known_.clear(); }
+  bool get(unsigned reg, std::uint32_t& v) const {
+    if (reg == 0) { v = 0; return true; }
+    auto it = known_.find(reg);
+    if (it == known_.end()) return false;
+    v = it->second;
+    return true;
+  }
+  void apply(const r5900::Insn& n) {
+    const std::string name = n.name;
+    std::uint32_t a = 0, b = 0;
+    if (name == "lui") { set(n.rt(), n.uimm() << 16); return; }
+    if (name == "ori" && get(n.rs(), a)) { set(n.rt(), a | n.uimm()); return; }
+    if ((name == "addiu" || name == "daddiu") && get(n.rs(), a)) { set(n.rt(), a + static_cast<std::uint32_t>(n.simm())); return; }
+    if ((name == "or" || name == "daddu" || name == "addu") && get(n.rs(), a) && get(n.rt(), b)) {
+      set(n.rd(), name == "or" ? (a | b) : (a + b));
+      return;
+    }
+    for (unsigned r = 1; r < 32; ++r) {
+      if (writes_reg(n, r)) known_.erase(r);
+    }
+  }
+
+private:
+  void set(unsigned reg, std::uint32_t v) {
+    if (reg != 0) known_[reg] = v;
+  }
+  std::map<unsigned, std::uint32_t> known_;
+};
+
 }  // namespace
 
 const char* syscall_name(int number, unsigned index) {
@@ -207,6 +265,78 @@ std::vector<SdkFunction> identify_sdk(const Elf& elf, const Analysis& a) {
         const char* l = library_of_name(name);
         if (l) e.library = l;
       }
+    }
+  }
+  // 4. SIF RPC: sceSifBindRpc(client, server id, 0) is the function that most call sites reach with a 0x8000xxxx id in a1
+  //    and 0 in a2. The functions that call it with a known id belong to that server's library.
+  struct BindSite {
+    std::uint32_t function, id;
+  };
+  std::map<std::uint32_t, std::vector<BindSite>> by_target;
+  for (std::uint32_t k = 0; k < words; ++k) {
+    if (a.owner[k] == 0) continue;
+    std::uint32_t w;
+    if (!elf.word(a.code_lo + 4 * k, w)) continue;
+    const r5900::Insn call = r5900::decode(w, a.code_lo + 4 * k);
+    if (!call.valid() || std::strcmp(call.name, "jal") != 0) continue;
+    Constants c;
+    const std::uint32_t first = k > 16 ? k - 16 : 0;
+    for (std::uint32_t j = first; j <= k + 1 && j < words; ++j) {
+      if (a.owner[j] != a.owner[k]) {
+        c.clear();
+        continue;
+      }
+      std::uint32_t wj;
+      if (!elf.word(a.code_lo + 4 * j, wj)) break;
+      const r5900::Insn n = r5900::decode(wj, a.code_lo + 4 * j);
+      if (!n.valid()) {
+        c.clear();
+        continue;
+      }
+      if (j == k) continue;  // the call itself; its delay slot (j == k + 1) still runs before the callee
+      if (j < k && n.flow != r5900::Flow::Next) {
+        c.clear();
+        continue;
+      }
+      c.apply(n);
+    }
+    std::uint32_t id = 0, mode = 1;
+    if (c.get(5, id) && c.get(6, mode) && mode == 0 && id >= 0x80000000u && id <= 0x8000ffffu) {
+      by_target[call.target].push_back({a.owner[k], id});
+    }
+  }
+  std::uint32_t bind_fn = 0;
+  std::size_t best = 2;  // at least three call sites
+  for (const auto& [target, sites] : by_target) {
+    if (sites.size() > best) {
+      best = sites.size();
+      bind_fn = target;
+    }
+  }
+  if (bind_fn) {
+    const std::string why = std::to_string(best) + " call sites pass a 0x8000xxxx server id in a1 and 0 in a2";
+    Evidence& e = by_function[bind_fn];
+    if (e.name.empty()) e.name = "sceSifBindRpc";
+    if (e.library.empty()) e.library = "sif";
+    e.reason = e.reason.empty() ? why : e.reason + "; " + why;
+    for (const BindSite& site : by_target[bind_fn]) {
+      char buf[16];
+      std::snprintf(buf, sizeof buf, "0x%08x", site.id);
+      const RpcServer* server = nullptr;
+      for (const auto& r : kRpcServers) {
+        if (site.id >= r.lo && site.id <= r.hi) server = &r;
+      }
+      Evidence& f = by_function[site.function];
+      if (!f.library.empty() && f.library != "rpc" && !server) continue;
+      if (server && (f.library.empty() || f.library == "rpc")) f.library = server->library;
+      if (!server && f.library.empty()) f.library = "rpc";
+      const std::string note = std::string("binds SIF RPC server ") + buf + (server ? std::string(" (") + server->what + ")" : " (no SDK module)");
+      if (f.name.empty() && f.library == "cdvd" && f.reason.find("string \"Libcdvd") != std::string::npos) {
+        for (const auto& b : kCdvdBinders) {
+          if (b.id == site.id) f.name = b.name;
+        }
+      }
+      if (f.reason.find("binds SIF RPC") == std::string::npos) f.reason = f.reason.empty() ? note : f.reason + "; " + note;
     }
   }
   for (auto& [fn, e] : by_function) {
