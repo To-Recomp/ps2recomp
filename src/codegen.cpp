@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "ps2recomp/codegen.hpp"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <set>
+#include <sstream>
+
+#include "ps2recomp/r5900.hpp"
+
+namespace ps2recomp {
+
+using r5900::Flow;
+using r5900::Fmt;
+using r5900::Insn;
+
+namespace {
+
+std::string fmt(const char* f, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, f);
+  std::vsnprintf(buf, sizeof buf, f, ap);
+  va_end(ap);
+  return buf;
+}
+
+std::string func_name(std::uint32_t a) { return fmt("f_%08x", a); }
+std::string label(std::uint32_t a) { return fmt("L_%08x", a); }
+std::string addr(std::uint32_t a) { return fmt("0x%08xu", a); }
+
+std::string op_name(const char* mnemonic) {
+  std::string s = "op_";
+  for (const char* p = mnemonic; *p; ++p) s += *p == '.' ? '_' : *p;
+  return s;
+}
+
+bool is(const Insn& i, const char* name) { return std::strcmp(i.name, name) == 0; }
+
+// The straight-line instruction `i` as C++ statements; empty when it does nothing observable. Control-flow instructions are
+// not handled here.
+std::string statement(const Insn& i) {
+  if (i.raw == 0) return "";
+  const unsigned rs = i.rs(), rt = i.rt(), rd = i.rd(), sa = i.sa();
+  const std::string n = op_name(i.name);
+  if (is(i, "sync") || is(i, "cache") || is(i, "pref") || is(i, "tlbr") || is(i, "tlbwi") || is(i, "tlbwr") || is(i, "tlbp")) return "";
+  if (is(i, "syscall")) return fmt("do_syscall(c, %s);", addr(i.pc).c_str());
+  if (is(i, "break")) return fmt("do_break(c, %s, %uu);", addr(i.pc).c_str(), (i.raw >> 6) & 0xFFFFF);
+  if (is(i, "eret")) return fmt("bad_code(c, %s, \"eret outside the kernel\");", addr(i.pc).c_str());
+  if (is(i, "ei") || is(i, "di")) return fmt("%s(c);", n.c_str());
+  // Conditional traps compare as the hardware does and fault when the condition holds.
+  struct Trap { const char* name; const char* cond; bool imm; };
+  static const Trap kTraps[] = {
+      {"tge", "S(c, %u) >= S(c, %u)", false},   {"tgeu", "U(c, %u) >= U(c, %u)", false}, {"tlt", "S(c, %u) < S(c, %u)", false},
+      {"tltu", "U(c, %u) < U(c, %u)", false},   {"teq", "U(c, %u) == U(c, %u)", false},  {"tne", "U(c, %u) != U(c, %u)", false},
+  };
+  for (const Trap& t : kTraps) {
+    if (is(i, t.name)) return fmt((std::string("if (") + t.cond + ") trap(c, %s);").c_str(), rs, rt, addr(i.pc).c_str());
+  }
+  struct TrapI { const char* name; const char* cond; };
+  static const TrapI kTrapsImm[] = {
+      {"tgei", "S(c, %u) >= %d"}, {"tgeiu", "U(c, %u) >= static_cast<u64>(static_cast<s64>(%d))"}, {"tlti", "S(c, %u) < %d"},
+      {"tltiu", "U(c, %u) < static_cast<u64>(static_cast<s64>(%d))"}, {"teqi", "S(c, %u) == %d"}, {"tnei", "S(c, %u) != %d"},
+  };
+  for (const TrapI& t : kTrapsImm) {
+    if (is(i, t.name)) return fmt((std::string("if (") + t.cond + ") trap(c, %s);").c_str(), rs, i.simm(), addr(i.pc).c_str());
+  }
+  if (is(i, "sqrt.s")) return fmt("op_sqrt_s(c, %u, %u, %u);", sa, rd, rt);  // the operand is ft
+  if (is(i, "pmfhl")) return fmt("op_pmfhl(c, %u, %u);", rd, sa);
+  if (is(i, "pmthl")) return fmt("op_pmthl(c, %u, %u);", rs, sa);
+  switch (i.fmt) {
+    case Fmt::None: return fmt("%s(c);", n.c_str());
+    case Fmt::RdRsRt: return fmt("%s(c, %u, %u, %u);", n.c_str(), rd, rs, rt);
+    case Fmt::RdRtSa: return fmt("%s(c, %u, %u, %u);", n.c_str(), rd, rt, sa);
+    case Fmt::RdRtRs: return fmt("%s(c, %u, %u, %u);", n.c_str(), rd, rt, rs);
+    case Fmt::RdRt: return fmt("%s(c, %u, %u);", n.c_str(), rd, rt);
+    case Fmt::RdRs: return fmt("%s(c, %u, %u);", n.c_str(), rd, rs);
+    case Fmt::Rs: return fmt("%s(c, %u);", n.c_str(), rs);
+    case Fmt::Rd: return fmt("%s(c, %u);", n.c_str(), rd);
+    case Fmt::RsRt:
+      if (is(i, "mult") || is(i, "multu") || is(i, "mult1") || is(i, "multu1") || is(i, "madd") || is(i, "maddu") || is(i, "madd1") ||
+          is(i, "maddu1")) {
+        return fmt("%s(c, 0, %u, %u);", n.c_str(), rs, rt);
+      }
+      return fmt("%s(c, %u, %u);", n.c_str(), rs, rt);
+    case Fmt::RsImm: return fmt("%s(c, %u, %d);", n.c_str(), rs, i.simm());
+    case Fmt::RtRsImm: return fmt("%s(c, %u, %u, %d);", n.c_str(), rt, rs, i.simm());
+    case Fmt::RtRsUimm: return fmt("%s(c, %u, %u, %uu);", n.c_str(), rt, rs, i.uimm());
+    case Fmt::RtUimm: return fmt("%s(c, %u, %uu);", n.c_str(), rt, i.uimm());
+    case Fmt::RtMem:
+    case Fmt::FtMem:
+    case Fmt::VtMem: return fmt("%s(c, %u, %u, %d);", n.c_str(), rt, rs, i.simm());
+    case Fmt::RtC0:
+    case Fmt::RtFs:
+    case Fmt::RtVf:
+    case Fmt::RtVi: return fmt("%s(c, %u, %u);", n.c_str(), rt, rd);
+    case Fmt::FdFsFt: return fmt("%s(c, %u, %u, %u);", n.c_str(), sa, rd, rt);
+    case Fmt::FdFs: return fmt("%s(c, %u, %u);", n.c_str(), sa, rd);
+    case Fmt::FsFt: return fmt("%s(c, %u, %u);", n.c_str(), rd, rt);
+    case Fmt::Vu0: return fmt("op_vu0(c, 0x%08xu);", i.raw);
+    case Fmt::Hint:
+    case Fmt::Code:
+    case Fmt::Target:
+    case Fmt::RsRtTarget:
+    case Fmt::RsTarget: break;
+  }
+  return fmt("bad_code(c, %s, \"no code for %s\");", addr(i.pc).c_str(), i.name);
+}
+
+// The condition under which a conditional branch is taken.
+std::string condition(const Insn& i) {
+  const unsigned rs = i.rs(), rt = i.rt();
+  const std::string a = fmt("U(c, %u)", rs), b = fmt("U(c, %u)", rt), sa = fmt("S(c, %u)", rs);
+  const char* n = i.name;
+  if (!std::strcmp(n, "beq") || !std::strcmp(n, "beql")) return a + " == " + b;
+  if (!std::strcmp(n, "bne") || !std::strcmp(n, "bnel")) return a + " != " + b;
+  if (!std::strcmp(n, "blez") || !std::strcmp(n, "blezl")) return sa + " <= 0";
+  if (!std::strcmp(n, "bgtz") || !std::strcmp(n, "bgtzl")) return sa + " > 0";
+  if (!std::strncmp(n, "bltz", 4)) return sa + " < 0";
+  if (!std::strncmp(n, "bgez", 4)) return sa + " >= 0";
+  if (!std::strcmp(n, "bc1t") || !std::strcmp(n, "bc1tl")) return "(c.fcr31 & fpu::kC) != 0";
+  if (!std::strcmp(n, "bc1f") || !std::strcmp(n, "bc1fl")) return "(c.fcr31 & fpu::kC) == 0";
+  // COP0 condition (the bus/DMA wait of the kernel loops) reads as satisfied, and VU0 is never running.
+  if (!std::strcmp(n, "bc0t") || !std::strcmp(n, "bc0tl")) return "true";
+  if (!std::strcmp(n, "bc0f") || !std::strcmp(n, "bc0fl")) return "false";
+  if (!std::strcmp(n, "bc2t") || !std::strcmp(n, "bc2tl")) return "false";
+  if (!std::strcmp(n, "bc2f") || !std::strcmp(n, "bc2fl")) return "true";
+  return "false";
+}
+
+struct Reach {
+  std::map<std::uint32_t, Insn> insns;  // by address, slots included
+  std::set<std::uint32_t> labels;       // addresses some branch or table lands on
+  std::set<std::uint32_t> slots;        // addresses that are the delay slot of the instruction before
+  std::set<std::uint32_t> invalid;
+};
+
+class Generator {
+public:
+  Generator(const Elf& elf, const Analysis& a, GenStats& stats) : elf_(elf), an_(a), stats_(stats) {}
+
+  // C++ for the function starting at `entry`.
+  std::string function(std::uint32_t entry) {
+    Reach r = reach(entry);
+    std::ostringstream out;
+    out << "void " << func_name(entry) << "(Cpu& c) {\n  poll(c);\n";
+    std::set<std::uint32_t> consumed;
+    for (auto it = r.insns.begin(); it != r.insns.end(); ++it) {
+      const std::uint32_t pc = it->first;
+      const Insn& i = it->second;
+      if (consumed.count(pc)) continue;
+      if (r.labels.count(pc)) out << label(pc) << ":;\n";
+      ++stats_.instructions;
+      ++stats_.mnemonics[i.valid() ? i.name : "(invalid)"];
+      if (!i.valid()) {
+        ++stats_.invalid_words;
+        out << "  bad_code(c, " << addr(pc) << ", \"invalid instruction 0x" << fmt("%08x", i.raw) << "\");\n";
+        continue;
+      }
+      if (!i.has_delay_slot()) {
+        const std::string s = statement(i);
+        if (!s.empty()) out << "  " << s << "\n";
+        if (i.falls_through()) fall_off(out, r, pc + 4);
+        continue;
+      }
+      // Branch or jump with its delay slot.
+      const std::uint32_t slot_pc = pc + 4;
+      const auto sit = r.insns.find(slot_pc);
+      std::string slot;
+      bool slot_ok = true;
+      if (sit == r.insns.end() || !sit->second.valid() || sit->second.has_delay_slot()) {
+        slot_ok = false;
+      } else {
+        slot = statement(sit->second);
+        ++stats_.instructions;
+        ++stats_.mnemonics[sit->second.name];
+      }
+      if (!slot_ok) {
+        out << "  bad_code(c, " << addr(pc) << ", \"delay slot is not a plain instruction\");\n";
+        continue;
+      }
+      control(out, r, entry, i, slot);
+      consumed.insert(slot_pc);
+      // A branch that lands on the slot itself needs the slot as an instruction of its own.
+      if (r.labels.count(slot_pc)) {
+        out << "  goto " << label(slot_pc + 4) << ";\n" << label(slot_pc) << ":;\n";
+        if (!slot.empty()) out << "  " << slot << "\n";
+        if (r.insns.count(slot_pc + 4)) r.labels.insert(slot_pc + 4);  // the loop defines it in front of that instruction
+        else out << label(slot_pc + 4) << ":;\n";
+      }
+      if (flow_falls_through(i)) fall_off(out, r, pc + 8);
+    }
+    out << "}\n";
+    return out.str();
+  }
+
+private:
+  static bool flow_falls_through(const Insn& i) {
+    return i.flow == Flow::Branch || i.flow == Flow::BranchLikely || i.flow == Flow::Call || i.flow == Flow::CallReg;
+  }
+
+  bool in_code(std::uint32_t a) const { return a >= an_.code_lo && a < an_.code_hi; }
+  bool is_entry(std::uint32_t a) const { return an_.functions.count(a) != 0; }
+
+  Insn fetch(std::uint32_t pc) const {
+    std::uint32_t w = 0;
+    if (!elf_.word(pc, w)) return Insn{};
+    return r5900::decode(w, pc);
+  }
+
+  // `target` stays inside the function being generated unless it starts another function.
+  bool local_target(std::uint32_t entry, std::uint32_t target) const { return in_code(target) && (target == entry || !is_entry(target)); }
+
+  const std::vector<std::uint32_t>* table_for(std::uint32_t jr_pc) const {
+    if (!in_code(jr_pc)) return nullptr;
+    const std::uint32_t owner = an_.owner[(jr_pc - an_.code_lo) / 4];
+    const auto f = an_.functions.find(owner);
+    if (f == an_.functions.end()) return nullptr;
+    const auto t = f->second.table_targets.find(jr_pc);
+    return t == f->second.table_targets.end() ? nullptr : &t->second;
+  }
+
+  Reach reach(std::uint32_t entry) const {
+    Reach r;
+    std::deque<std::uint32_t> work{entry};
+    while (!work.empty()) {
+      std::uint32_t pc = work.front();
+      work.pop_front();
+      for (;;) {
+        if (!in_code(pc) || r.insns.count(pc)) break;
+        const Insn i = fetch(pc);
+        r.insns.emplace(pc, i);
+        if (!i.valid()) {
+          r.invalid.insert(pc);
+          break;
+        }
+        if (!i.has_delay_slot()) {
+          if (i.falls_through()) {
+            pc += 4;
+            continue;
+          }
+          break;
+        }
+        if (in_code(pc + 4) && !r.insns.count(pc + 4)) {
+          const Insn d = fetch(pc + 4);
+          r.insns.emplace(pc + 4, d);
+          r.slots.insert(pc + 4);
+        }
+        switch (i.flow) {
+          case Flow::Branch:
+          case Flow::BranchLikely:
+            if (local_target(entry, i.target)) {
+              r.labels.insert(i.target);
+              work.push_back(i.target);
+            }
+            pc += 8;
+            continue;
+          case Flow::Call:
+          case Flow::CallReg:
+            pc += 8;
+            continue;
+          case Flow::Jump:
+            if (local_target(entry, i.target)) {
+              r.labels.insert(i.target);
+              work.push_back(i.target);
+            }
+            break;
+          case Flow::JumpReg:
+            if (const auto* t = table_for(pc)) {
+              for (std::uint32_t x : *t) {
+                if (in_code(x)) {
+                  r.labels.insert(x);
+                  work.push_back(x);
+                }
+              }
+            }
+            break;
+          default: break;
+        }
+        break;
+      }
+      if (r.insns.size() > 400000) break;
+    }
+    // A label inside a pair (branch, slot) is the slot's own entry: the slot is emitted twice, which control() handles.
+    return r;
+  }
+
+  void fall_off(std::ostringstream& out, const Reach& r, std::uint32_t next) {
+    if (!r.insns.count(next)) out << "  bad_code(c, " << addr(next) << ", \"execution runs off the recompiled code\");\n";
+  }
+
+  // The statements that move control to `target` once the slot has run.
+  std::string transfer(std::uint32_t entry, std::uint32_t from, std::uint32_t target) {
+    if (local_target(entry, target)) {
+      const std::string go = "goto " + label(target) + ";";
+      return target <= from ? "{ poll(c); " + go + " }" : go;
+    }
+    if (is_entry(target)) {
+      ++stats_.tail_calls;
+      return "{ " + func_name(target) + "(c); return; }";
+    }
+    ++stats_.tail_calls;
+    return "{ call(c, " + addr(target) + "); return; }";
+  }
+
+  void control(std::ostringstream& out, const Reach& r, std::uint32_t entry, const Insn& i, const std::string& slot) {
+    const std::string pre = slot.empty() ? "" : slot + " ";
+    const std::uint32_t link = i.pc + 8;
+    switch (i.flow) {
+      case Flow::Return:
+        out << "  " << pre << "return;\n";
+        return;
+      case Flow::Jump:
+        out << "  " << pre << transfer(entry, i.pc, i.target) << "\n";
+        return;
+      case Flow::Branch: {
+        const std::string go = transfer(entry, i.pc, i.target);
+        if (slot.empty()) out << "  if (" << condition(i) << ") " << go << "\n";
+        else out << "  { const bool t_ = " << condition(i) << "; " << slot << " if (t_) " << go << " }\n";
+        return;
+      }
+      case Flow::BranchLikely:
+        out << "  if (" << condition(i) << ") { " << pre << transfer(entry, i.pc, i.target) << " }\n";
+        return;
+      case Flow::Call: {
+        const bool plain = is(i, "jal");
+        const std::string callee = is_entry(i.target) ? func_name(i.target) + "(c);" : "call(c, " + addr(i.target) + ");";
+        if (plain) {
+          out << "  c.r[31].d[0] = " << addr(link) << "; " << pre << callee << "\n";
+        } else {  // bltzal, bgezal and their likely forms: the link is written either way
+          const bool likely = std::strstr(i.name, "all") != nullptr;
+          out << "  { const bool t_ = " << condition(i) << "; c.r[31].d[0] = " << addr(link) << "; ";
+          if (likely) out << "if (t_) { " << pre << callee << " } }\n";
+          else out << pre << "if (t_) { " << callee << " } }\n";
+        }
+        return;
+      }
+      case Flow::CallReg:
+        out << "  { const u32 t_ = W(c, " << i.rs() << "); wd(c, " << i.rd() << ", " << addr(link) << "); " << pre << "call(c, t_); }\n";
+        return;
+      case Flow::JumpReg: {
+        out << "  { const u32 t_ = W(c, " << i.rs() << "); " << pre;
+        const auto* table = table_for(i.pc);
+        if (table) {
+          out << "switch (t_) {";
+          std::set<std::uint32_t> seen;
+          for (std::uint32_t x : *table) {
+            if (!in_code(x) || !seen.insert(x).second) continue;
+            out << " case " << addr(x) << ": " << (x <= i.pc ? "poll(c); " : "") << "goto " << label(x) << ";";
+          }
+          out << " default: break; }\n    ";
+        } else {
+          ++stats_.indirect_jumps;
+        }
+        out << "call(c, t_); return; }\n";
+        (void)r;
+        return;
+      }
+      default:
+        out << "  bad_code(c, " << addr(i.pc) << ", \"unhandled control flow\");\n";
+    }
+  }
+
+  const Elf& elf_;
+  const Analysis& an_;
+  GenStats& stats_;
+};
+
+std::string header_text(const GenOptions& o, const std::vector<std::uint32_t>& entries) {
+  std::ostringstream h;
+  h << "// SPDX-License-Identifier: GPL-3.0-or-later\n// Generated by ps2-gen from the player's executable: do not edit, do not commit, do not distribute.\n#pragma once\n\n"
+    << "#include \"ps2rt/runtime.hpp\"\n\nnamespace " << o.ns << " {\n\n";
+  for (std::uint32_t e : entries) h << "void " << func_name(e) << "(ps2rt::Cpu&);\n";
+  h << "\n// Makes every recompiled function reachable through ps2rt::call and the kernel.\nvoid register_" << o.ns << "();\n\n}  // namespace " << o.ns << "\n";
+  return h.str();
+}
+
+std::string table_text(const GenOptions& o, const std::vector<std::uint32_t>& entries) {
+  std::ostringstream t;
+  t << "// SPDX-License-Identifier: GPL-3.0-or-later\n// Generated by ps2-gen: do not edit, do not commit, do not distribute.\n#include \"" << o.ns << ".hpp\"\n\nnamespace " << o.ns
+    << " {\n\nvoid register_" << o.ns << "() {\n  static const ps2rt::FuncEntry kTable[] = {\n";
+  for (std::uint32_t e : entries) t << "      {" << addr(e) << ", &" << func_name(e) << "},\n";
+  t << "  };\n  ps2rt::register_functions(kTable, sizeof kTable / sizeof kTable[0]);\n}\n\n}  // namespace " << o.ns << "\n";
+  return t.str();
+}
+
+std::string cmake_text(const GenOptions& o, const std::vector<std::string>& sources) {
+  std::ostringstream c;
+  c << "# Generated by ps2-gen. Link `" << o.ns << "_recomp` into the program that runs the recompiled game.\n"
+    << "add_library(" << o.ns << "_recomp STATIC\n";
+  for (const auto& s : sources) c << "  ${CMAKE_CURRENT_LIST_DIR}/" << s << "\n";
+  c << ")\ntarget_include_directories(" << o.ns << "_recomp PUBLIC ${CMAKE_CURRENT_LIST_DIR})\ntarget_link_libraries(" << o.ns
+    << "_recomp PUBLIC ps2rt)\nif(MSVC)\n  target_compile_options(" << o.ns << "_recomp PRIVATE /bigobj /MP)\nendif()\n";
+  return c.str();
+}
+
+}  // namespace
+
+std::vector<GenFile> generate(const Elf& elf, const Analysis& analysis, const GenOptions& options, GenStats* stats_out) {
+  GenStats stats;
+  Generator g(elf, analysis, stats);
+  std::vector<std::uint32_t> entries;
+  for (const auto& f : analysis.functions) entries.push_back(f.first);
+  std::sort(entries.begin(), entries.end());
+
+  std::vector<GenFile> files;
+  std::vector<std::string> sources;
+  std::string body;
+  std::uint32_t body_insns = 0;
+  unsigned part = 0;
+  auto flush = [&]() {
+    if (body.empty()) return;
+    const std::string name = fmt("%s_%03u.cpp", options.ns.c_str(), part++);
+    GenFile f;
+    f.name = name;
+    f.text = "// SPDX-License-Identifier: GPL-3.0-or-later\n// Generated by ps2-gen: do not edit, do not commit, do not distribute.\n#include \"" + options.ns +
+             ".hpp\"\n\nusing namespace ps2rt;\n\nnamespace " + options.ns + " {\n\n" + body + "\n}  // namespace " + options.ns + "\n";
+    files.push_back(std::move(f));
+    sources.push_back(name);
+    body.clear();
+    body_insns = 0;
+  };
+  for (std::uint32_t e : entries) {
+    const std::uint32_t before = stats.instructions;
+    std::string text = g.function(e);
+    // MSVC optimises a function of tens of thousands of statements for minutes and gigabytes: keep those unoptimised there.
+    if (std::count(text.begin(), text.end(), '\n') > 8000) {
+      text = "#ifdef _MSC_VER\n#pragma optimize(\"\", off)\n#endif\n" + text + "#ifdef _MSC_VER\n#pragma optimize(\"\", on)\n#endif\n";
+    }
+    body += text + "\n";
+    ++stats.functions;
+    body_insns += stats.instructions - before;
+    if (body_insns >= options.instructions_per_file) flush();
+  }
+  flush();
+
+  files.push_back({options.ns + ".hpp", header_text(options, entries)});
+  files.push_back({options.ns + "_table.cpp", table_text(options, entries)});
+  sources.push_back(options.ns + "_table.cpp");
+  files.push_back({"CMakeLists.txt", cmake_text(options, sources)});
+  if (stats_out) *stats_out = stats;
+  return files;
+}
+
+}  // namespace ps2recomp

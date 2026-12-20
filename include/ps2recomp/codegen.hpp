@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "ps2recomp/analysis.hpp"
+#include "ps2recomp/elf.hpp"
+
+namespace ps2recomp {
+
+struct GenOptions {
+  std::string ns = "game";                  // namespace of the generated functions
+  std::uint32_t instructions_per_file = 12000;  // a translation unit is closed once it holds this many instructions
+};
+
+struct GenFile {
+  std::string name;  // relative path, '/' separated
+  std::string text;
+};
+
+struct GenStats {
+  std::uint32_t functions = 0;
+  std::uint32_t instructions = 0;            // emitted, shared code counted once per function that contains it
+  std::uint32_t tail_calls = 0;              // branches and jumps turned into calls of another function
+  std::uint32_t indirect_jumps = 0;          // jr through a register that went to the run-time dispatcher
+  std::uint32_t invalid_words = 0;           // undecodable words emitted as run-time faults
+  std::map<std::string, std::uint32_t> mnemonics;  // how often each instruction was emitted
+};
+
+// Turns every function found by `analyze` into C++ that runs on the ps2rt library:
+//   <ns>.hpp        declarations of every function and register_<ns>()
+//   <ns>_table.cpp  the function table behind register_<ns>()
+//   <ns>_NNN.cpp    function bodies, in files of about `instructions_per_file` instructions
+//   CMakeLists.txt  a static library `<ns>_recomp` linking ps2rt
+// A function becomes `void f_XXXXXXXX(ps2rt::Cpu&)`. Direct calls become C++ calls, branches become gotos, delay slots are
+// copied in front of the branch they belong to (before it when the branch condition cannot be affected, otherwise after the
+// condition is evaluated). Code reachable from a function's entry belongs to that function even when the analysis
+// attributed it to another one, so shared epilogues are duplicated rather than jumped into.
+// The output is a translation of the player's executable: it is produced on the player's machine and must never be committed or
+// distributed. It is deterministic for a given executable.
+std::vector<GenFile> generate(const Elf& elf, const Analysis& analysis, const GenOptions& options, GenStats* stats = nullptr);
+
+}  // namespace ps2recomp

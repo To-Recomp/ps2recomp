@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What generated code includes: every instruction semantic plus the entry points for calls it cannot resolve at generation
+// time, system calls and traps.
+#pragma once
+
+#include <cstddef>
+
+#include "ps2rt/fpu.hpp"
+#include "ps2rt/mmi.hpp"
+#include "ps2rt/ops.hpp"
+#include "ps2rt/vu0.hpp"
+
+namespace ps2rt {
+
+using Func = void (*)(Cpu&);
+
+struct FuncEntry {
+  u32 addr;
+  Func fn;
+};
+
+// The recompiled program's function table, sorted by address. Replaces any earlier table.
+void register_functions(const FuncEntry* table, std::size_t count);
+// The function that starts exactly at `addr`, or nullptr.
+Func find_function(u32 addr);
+
+// Calls of recompiled code that the generator could not bind to a function: jalr, jr through a register, a branch out of
+// the function. All three run the function at `addr` and fault when there is none.
+void call(Cpu& c, u32 addr);
+
+// Raised by code the generator knew to be invalid (an undecodable word, a fall-through into nothing).
+[[noreturn]] void bad_code(Cpu& c, u32 pc, const char* why);
+[[noreturn]] void trap(Cpu& c, u32 pc);
+[[noreturn]] void do_break(Cpu& c, u32 pc, u32 code);
+
+// The kernel plugs in here (see kernel.hpp). `syscall` runs the system call whose number is in $v1; `preempt` is called
+// when the instruction budget runs out and may switch threads or deliver interrupts.
+struct Hooks {
+  void (*syscall)(Cpu& c, u32 pc) = nullptr;
+  void (*preempt)(Cpu& c) = nullptr;
+};
+Hooks& hooks();
+
+inline void do_syscall(Cpu& c, u32 pc) {
+  if (!hooks().syscall) bad_code(c, pc, "syscall with no kernel installed");
+  hooks().syscall(c, pc);
+}
+void preempt_slow(Cpu& c);
+// Called on every backward branch and function entry: a counter, and the kernel on the rare overflow.
+inline void poll(Cpu& c) {
+  if (--c.budget < 0) preempt_slow(c);
+}
+
+}  // namespace ps2rt

@@ -1,10 +1,10 @@
 # ps2recomp
 
-Front end for statically recompiling PlayStation 2 games (Emotion Engine, R5900): an ELF loader, an R5900 instruction decoder and disassembler, and function discovery for executables that carry no symbols. It is used by `tos-recomp` for Tales of Symphonia (PS2) and is game-agnostic: per-game facts belong in the game repository.
+Static recompilation of PlayStation 2 games (Emotion Engine, R5900): an ELF loader, an R5900 decoder and disassembler, function discovery for executables that carry no symbols, a generator that turns every function into C++, and the run-time library (`ps2rt`) that generated code links against: CPU state and memory map, the integer, MMI, FPU and VU0 (macro mode) instruction semantics, and the EE kernel (threads, semaphores, alarms, interrupts and the system calls that reach them). Everything builds and runs on Linux and Windows. It is used by `tos-recomp` for Tales of Symphonia (PS2) and is game-agnostic: per-game facts belong in the game repository.
 
 `identify_sdk` names the Sony SDK functions of an executable from two kinds of evidence (see `docs/adr/0001`): kernel syscall wrappers (`addiu v1,zero,N; syscall; jr ra; nop`, named from the public ps2sdk numbering, `src/syscall_table.inc`) SIF RPC binds (the function called as `sceSifBindRpc(client, 0x8000xxxx, 0)` is found by its call sites; a function that binds the id of an SDK server (pad, mc, cdvd, mtap, fileio, iopheap, loadfile) belongs to that library) SIF RPC commands (a function that calls `sceSifCallRpc` on a bound client is named by the server and command number, from `src/rpc_table.inc`, which `tools/gen_rpc_table.py` generates from the public ps2sdk sources) and library strings (`sceMtapPortOpen: rpc error` names the function that prints it; `libpad: ...`, `SceStdioReadSema`, `Libcdvd ...` tag its library). Each result carries its reason. Library functions without such evidence stay unnamed.
 
-Status: front end only. There is no code generator, no runtime (EE kernel, SIF/IOP services, VU1, GS) yet.
+Status: the generator and the EE kernel work (see the end-to-end test); the SIF/IOP services, DMA, VU1/GIF and the GS, the SPU2 and the movie decoder do not exist yet, so a game cannot run.
 
 ## What it does
 
@@ -19,15 +19,36 @@ ps2-analyze functions <elf> [--list | --gaps]
 ps2-analyze sdk <elf>
 ```
 
+## Generating and running code
+
+```
+ps2-gen <elf> <out-dir> [--namespace game] [--per-file 12000] [--stats]
+```
+
+writes `game.hpp`, `game_table.cpp`, `game_NNN.cpp` and a `CMakeLists.txt` defining the static library `game_recomp`, which links `ps2rt`. Each function becomes `void f_XXXXXXXX(ps2rt::Cpu&)`; direct calls are C++ calls, branches are `goto`s, delay slots are copied beside the branch (the condition is evaluated before the slot when the slot could change it), jump tables become a `switch`, a branch or `j` to another function's entry becomes a tail call, and anything that needs a run-time lookup (`jalr`, `jr` through a register the analysis could not resolve) goes through `ps2rt::call`. Backward branches and function entries call `poll`, the point where the kernel may deliver interrupts or switch threads. The output is a translation of the player's executable: generate it on the player's machine and never commit or distribute it.
+
+A program loads the segments into `ps2rt::Memory`, calls `game::register_game()`, and runs its entry point either directly or, for a game, as the first thread of a `ps2rt::Kernel`:
+
+```cpp
+ps2rt::Memory mem; ps2rt::Kernel kernel(mem);
+kernel.run([&](ps2rt::Cpu& c) { ps2rt::call(c, entry); });
+```
+
+`ps2rt` semantics worth knowing: 32-bit results sign-extend and the upper 64 bits of a register are kept; `add`/`addi`/`dadd` do not trap on overflow; the FPU and VU0 follow the EE's non-IEEE rules (no NaN/Inf, denormals as zero, round toward zero, results saturate); `bc0t`/`bc0f` read as "satisfied" and `bc2f` as "VU0 idle"; VU0 micro programs (`vcallms`) fault; there is no address translation (KSEG0/KSEG1 alias physical memory, `0x70000000` is the scratchpad, `0x11004000` VU0 data memory, anything else goes to a `Hardware` object).
+
 ## Build and test
 
 ```
 cmake -S . -B /var/tmp/ps2recomp-build -G Ninja && cmake --build /var/tmp/ps2recomp-build && ctest --test-dir /var/tmp/ps2recomp-build
 ```
 
-The tests use synthetic executables and instruction words; no game data.
+The tests use synthetic executables and instruction words; no game data. `ps2rt_tests` checks instruction semantics against hand-worked values, `ps2rt_kernel_tests` the scheduler (on virtual time), and `ps2_e2e` builds a synthetic executable, translates it with `ps2-gen`, compiles the result against `ps2rt` and runs it.
 
 ## Limits
+
+- Not verified against hardware or a reference emulator: the MMI multiply-accumulate family (`pmaddh`, `phmadh`, `phmsbh`, `pmulth`, `pdivbw` ...), the VU0 flag registers, the FPU's rounding on additions with very different exponents, and the kernel error codes. Instruction semantics follow the EE manuals and PCSX2's behaviour as I know it.
+- `setjmp`/`longjmp` and any code that returns to an address other than its caller cannot work: a recompiled function returns to its C++ caller.
+- Threads have separate VU0 register files, which a real EE does not.
 
 - VU0 macro instructions and the `$vf` operand order are decoded structurally; they were not compared with a reference.
 - Only the integer/branch part of the decoder was cross-checked with another disassembler (LLVM, MIPS III): on a real executable the two agree on every instruction both decode, apart from alias names.

@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// EE kernel core: the thread table, the scheduler with its baton, interrupt delivery and the clock.
+#include "kernel_impl.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <limits>
+
+namespace ps2rt {
+
+namespace {
+
+class HostClock : public Clock {
+public:
+  u64 now_ns() override {
+    using namespace std::chrono;
+    return static_cast<u64>(duration_cast<nanoseconds>(steady_clock::now() - start_).count());
+  }
+  void wait_until(std::unique_lock<std::mutex>& lock, std::condition_variable& cv, u64 until_ns) override {
+    cv.wait_until(lock, start_ + std::chrono::nanoseconds(until_ns));
+  }
+
+private:
+  std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+};
+
+constexpr u64 kNever = std::numeric_limits<u64>::max();
+
+}  // namespace
+
+thread_local void* tl_self = nullptr;
+
+Kernel::Kernel(Memory& mem, KernelConfig config) : mem_(mem), cfg_(config) {
+  if (cfg_.clock) {
+    clock_ = cfg_.clock;
+  } else {
+    owned_clock_ = std::make_unique<HostClock>();
+    clock_ = owned_clock_.get();
+  }
+  idle_cpu_.mem = &mem_;
+  idle_cpu_.user = this;
+  if (cfg_.vblank_hz > 0) next_vblank_ns_ = clock_->now_ns() + static_cast<u64>(1e9 / cfg_.vblank_hz);
+}
+
+Kernel::~Kernel() {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    shutdown_ = true;
+  }
+  cv_.notify_all();
+  for (auto& t : threads_) {
+    if (t.second->host.joinable()) t.second->host.join();
+  }
+}
+
+void Kernel::on_syscall(int number, std::function<void(Cpu&)> handler) { overrides_[number] = std::move(handler); }
+
+void Kernel::raise_intc(unsigned cause) {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    raised_.push_back({0, cause});
+  }
+  cv_.notify_all();
+}
+
+void Kernel::raise_dmac(unsigned channel) {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    raised_.push_back({1, channel});
+  }
+  cv_.notify_all();
+}
+
+bool Kernel::thread_info(s32 id, ThreadState& state, s32& priority, s32& wakeups) {
+  std::lock_guard<std::mutex> g(mu_);
+  Thread* t = find(id);
+  if (!t) return false;
+  state = t->state;
+  priority = t->priority;
+  wakeups = t->wakeups;
+  return true;
+}
+
+Kernel::Thread* Kernel::find(s32 id) {
+  const auto it = threads_.find(id);
+  return it == threads_.end() || it->second->deleted ? nullptr : it->second.get();
+}
+
+Kernel::Thread& Kernel::self() {
+  if (!tl_self) throw Fault("kernel call from a host thread that is not an EE thread");
+  return *static_cast<Thread*>(tl_self);
+}
+
+void Kernel::fail(const std::string& why) {
+  if (fault_.empty()) fault_ = why;
+  shutdown_ = true;
+  cv_.notify_all();
+}
+
+// ---- ready queues -----------------------------------------------------------------------------------------------------
+
+void Kernel::make_ready(Thread& t, bool front) {
+  t.state = ThreadState::Ready;
+  t.wait = WaitKind::None;
+  auto& q = ready_[t.priority];
+  if (front) q.push_front(&t);
+  else q.push_back(&t);
+}
+
+void Kernel::unready(Thread& t) {
+  const auto it = ready_.find(t.priority);
+  if (it == ready_.end()) return;
+  auto& q = it->second;
+  q.erase(std::remove(q.begin(), q.end(), &t), q.end());
+  if (q.empty()) ready_.erase(it);
+}
+
+Kernel::Thread* Kernel::pick_ready() {
+  for (auto& p : ready_) {
+    if (!p.second.empty()) return p.second.front();
+  }
+  return nullptr;
+}
+
+// ---- baton ------------------------------------------------------------------------------------------------------------
+
+void Kernel::hand_over(std::unique_lock<std::mutex>& lk) {
+  for (;;) {
+    if (shutdown_) {
+      current_ = 0;
+      cv_.notify_all();
+      return;
+    }
+    pump();
+    if (!pending_.empty()) {
+      current_ = -1;
+      run_pending(idle_cpu_, lk);  // handlers fired while nobody runs; they may make threads ready
+      continue;
+    }
+    if (Thread* t = pick_ready()) {
+      unready(*t);
+      t->state = ThreadState::Running;
+      current_ = t->id;
+      cv_.notify_all();
+      return;
+    }
+    bool alive = false;
+    for (auto& t : threads_) alive = alive || (!t.second->deleted && t.second->state != ThreadState::Dormant);
+    if (!alive) {
+      current_ = 0;
+      done_ = true;
+      cv_.notify_all();
+      return;
+    }
+    const u64 deadline = next_deadline();
+    if (deadline == kNever) {
+      fail("deadlock: every thread is waiting and nothing is due to wake one");
+      continue;
+    }
+    current_ = -1;
+    clock_->wait_until(lk, cv_, deadline);
+  }
+}
+
+void Kernel::block(std::unique_lock<std::mutex>& lk, Thread& me) {
+  hand_over(lk);
+  cv_.wait(lk, [&] { return current_ == me.id || me.terminated || shutdown_; });
+  if (me.terminated || shutdown_) throw ThreadExit{};
+}
+
+void Kernel::yield_if_urgent(std::unique_lock<std::mutex>& lk, Thread& me) {
+  if (dispatch_disabled_ || in_interrupt_ || me.state != ThreadState::Running) return;
+  Thread* best = pick_ready();
+  if (best && best->priority < me.priority) {
+    make_ready(me, true);  // a preempted thread keeps its place at the head of its queue
+    block(lk, me);
+  }
+}
+
+void Kernel::thread_main(Thread* t) {
+  tl_self = t;
+  std::unique_lock<std::mutex> lk(mu_);
+  cv_.wait(lk, [&] { return current_ == t->id || t->terminated || shutdown_; });
+  if (t->terminated || shutdown_) return;
+  lk.unlock();
+  bool faulted = false;
+  std::string why;
+  try {
+    t->body(t->cpu);
+  } catch (const ThreadExit&) {
+  } catch (const Fault& f) {
+    faulted = true;
+    why = f.what();
+  } catch (const std::exception& e) {
+    faulted = true;
+    why = e.what();
+  }
+  lk.lock();
+  if (faulted) {
+    fail(why);
+    return;
+  }
+  if (shutdown_ || t->terminated) return;
+  t->state = ThreadState::Dormant;
+  t->wait = WaitKind::None;
+  if (t->delete_on_exit) t->deleted = true;
+  hand_over(lk);
+}
+
+void Kernel::run(const std::function<void(Cpu&)>& main) {
+  hooks().syscall = [](Cpu& c, u32 pc) { static_cast<Kernel*>(c.user)->syscall(c, pc); };
+  hooks().preempt = [](Cpu& c) { static_cast<Kernel*>(c.user)->preempt(c); };
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    shutdown_ = false;
+    done_ = false;
+    fault_.clear();
+    auto t = std::make_unique<Thread>();
+    t->id = next_thread_++;
+    t->priority = t->init_priority = 1;
+    t->body = main;
+    t->cpu.mem = &mem_;
+    t->cpu.user = this;
+    t->cpu.cop0[12] = cfg_.initial_status;
+    t->cpu.r[29].d[0] = cfg_.interrupt_stack_top - 0x10000;
+    Thread* tp = t.get();
+    threads_[tp->id] = std::move(t);
+    tp->host = std::thread(&Kernel::thread_main, this, tp);
+    make_ready(*tp);
+    hand_over(lk);
+    cv_.wait(lk, [&] { return done_ || shutdown_; });
+    shutdown_ = true;
+  }
+  cv_.notify_all();
+  for (auto& t : threads_) {
+    if (t.second->host.joinable()) t.second->host.join();
+  }
+  std::lock_guard<std::mutex> g(mu_);
+  if (!fault_.empty()) {
+    const std::string f = fault_;
+    fault_.clear();
+    throw Fault(f);
+  }
+}
+
+// ---- time and interrupts ------------------------------------------------------------------------------------------------
+
+void Kernel::pump() {
+  const u64 now = clock_->now_ns();
+  if (cfg_.vblank_hz > 0) {
+    const u64 period = static_cast<u64>(1e9 / cfg_.vblank_hz);
+    while (now >= next_vblank_ns_) {
+      if (!vblank_end_next_) {
+        raised_.push_back({0, 2});
+        if (vsync_flag1_) mem_.wr<u32>(vsync_flag1_, 1);
+        if (vsync_flag2_) mem_.wr<u32>(vsync_flag2_, 1);
+        vblank_end_next_ = true;
+        next_vblank_ns_ += period / 2;
+      } else {
+        raised_.push_back({0, 3});
+        vblank_end_next_ = false;
+        next_vblank_ns_ += period - period / 2;
+      }
+    }
+  }
+  for (auto it = alarms_.begin(); it != alarms_.end();) {
+    if (it->second->due_ns <= now) {
+      pending_.push_back({it->second->func, static_cast<u32>(it->second->id), it->second->ticks, it->second->arg, 0});
+      it = alarms_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const auto& r : raised_) {
+    const u32 mask = r.first == 0 ? intc_mask_ : dmac_mask_;
+    if (!((mask >> r.second) & 1u)) continue;
+    for (const auto& h : handlers_) {
+      if (h->kind == static_cast<u32>(r.first) && h->cause == r.second && h->enabled) pending_.push_back({h->func, r.second, h->arg, 0, 0});
+    }
+  }
+  raised_.clear();
+}
+
+u64 Kernel::next_deadline() {
+  u64 d = kNever;
+  for (const auto& a : alarms_) d = std::min(d, a.second->due_ns);
+  if (cfg_.vblank_hz > 0) d = std::min(d, next_vblank_ns_);
+  return d;
+}
+
+void Kernel::run_handler(Cpu& base, const Pending& p) {
+  Cpu h = base;
+  h.r[29].d[0] = cfg_.interrupt_stack_top;
+  h.r[4].d[0] = static_cast<u64>(static_cast<s64>(static_cast<s32>(p.a0)));
+  h.r[5].d[0] = p.a1;
+  h.r[6].d[0] = p.a2;
+  h.r[7].d[0] = p.a3;
+  h.budget = 1 << 30;  // handlers are not preempted
+  call(h, p.func);
+}
+
+void Kernel::run_pending(Cpu& base, std::unique_lock<std::mutex>& lk) {
+  in_interrupt_ = true;
+  std::vector<Pending> work;
+  work.swap(pending_);
+  lk.unlock();
+  try {
+    for (const Pending& p : work) run_handler(base, p);
+  } catch (...) {
+    lk.lock();
+    in_interrupt_ = false;
+    throw;
+  }
+  lk.lock();
+  in_interrupt_ = false;
+}
+
+void Kernel::deliver(Cpu& base, std::unique_lock<std::mutex>& lk) {
+  if (in_interrupt_ || pending_.empty()) return;
+  run_pending(base, lk);
+}
+
+void Kernel::preempt(Cpu& c) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (shutdown_) throw ThreadExit{};
+  Thread& me = self();
+  pump();
+  if (!pending_.empty() && (c.cop0[12] & 0x10000)) deliver(c, lk);
+  yield_if_urgent(lk, me);
+}
+
+}  // namespace ps2rt

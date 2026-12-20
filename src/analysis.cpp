@@ -189,6 +189,7 @@ struct Ctx {
             if (resolve_jump_table(pc, i, t)) {
               ++f.jump_tables;
               for (std::uint32_t x : t) work.push_back(x);
+              f.table_targets[pc] = std::move(t);
             } else {
               ++f.indirect_jumps;
             }

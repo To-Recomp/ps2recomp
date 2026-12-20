@@ -19,6 +19,7 @@ struct Function {
   std::vector<std::uint32_t> tail_targets;  // `j` targets outside the function
   unsigned indirect_jumps = 0;              // jr rs (not ra) the analysis could not resolve
   unsigned jump_tables = 0;                 // jr rs resolved to a table of local targets
+  std::map<std::uint32_t, std::vector<std::uint32_t>> table_targets;  // address of such a jr -> the targets of its table
   unsigned indirect_calls = 0;              // jalr
 };
 

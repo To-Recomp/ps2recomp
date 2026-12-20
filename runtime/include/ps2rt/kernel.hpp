@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Emotion Engine kernel as the game sees it: threads with priorities, semaphores, event flags, alarms, interrupt
+// handlers and the system calls that reach them (numbers of the public ps2sdk table).
+//
+// Execution model. Every EE thread is a host thread with its own Cpu, but only one of them runs at any time: the one that
+// holds the baton (`current_`). A thread gives the baton up when it blocks or exits, or when a more urgent thread becomes
+// ready; the scheduler hands it to the highest-priority ready thread (a lower number is more urgent; equals are served in
+// arrival order), as the EE kernel does. Interrupt handlers run on the host thread of the thread they interrupt, on a separate
+// interrupt stack, at the next preemption point (a system call, or every few thousand backward branches and calls) when that
+// thread has interrupts enabled. Time comes from a Clock, so tests run on virtual time. Only host facilities of the C++
+// standard library are used: the kernel behaves the same on Linux and Windows.
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "ps2rt/runtime.hpp"
+
+namespace ps2rt {
+
+// Error codes returned in $v0 (the values of the EE kernel).
+namespace ke {
+constexpr s32 kOk = 0, kError = -1, kUnknownThread = -406, kUnknownSema = -407, kUnknownEventFlag = -408, kDormant = -413, kNotDormant = -414,
+              kNotSuspended = -415, kNotWaiting = -416, kSemaZero = -419, kSemaOverflow = -420, kWaitDeleted = -425, kReleased = -426,
+              kIllegalContext = -100, kIllegalPriority = -401, kUnknownHandler = -410;
+}  // namespace ke
+
+// Source of time. The default is the host's steady clock; tests install a virtual one that jumps to the next deadline.
+class Clock {
+public:
+  virtual ~Clock() = default;
+  virtual u64 now_ns() = 0;
+  // Waits until `until_ns` or until `cv` is notified; the lock is released while waiting. Returning early is allowed.
+  virtual void wait_until(std::unique_lock<std::mutex>& lock, std::condition_variable& cv, u64 until_ns) = 0;
+};
+
+class VirtualClock : public Clock {
+public:
+  u64 now_ns() override { return now_; }
+  void wait_until(std::unique_lock<std::mutex>&, std::condition_variable&, u64 until_ns) override {
+    if (until_ns > now_) now_ = until_ns;
+  }
+  void advance(u64 ns) { now_ += ns; }
+
+private:
+  u64 now_ = 0;
+};
+
+enum class ThreadState : u32 { Running = 1, Ready = 2, Waiting = 4, Suspended = 8, WaitSuspended = 12, Dormant = 16 };
+
+struct KernelConfig {
+  u32 interrupt_stack_top = 0x01FFF000;  // where interrupt handlers run
+  u32 initial_status = 0x10000;          // COP0 Status of a new thread: interrupts enabled
+  Clock* clock = nullptr;                // not owned; nullptr selects the host clock
+  double vblank_hz = 0;                  // > 0 raises the VBLANK start and end interrupts at this rate
+};
+
+class Kernel {
+public:
+  explicit Kernel(Memory& mem, KernelConfig config = {});
+  ~Kernel();
+  Kernel(const Kernel&) = delete;
+  Kernel& operator=(const Kernel&) = delete;
+
+  // Runs `main` as the first thread (priority 1) and returns when every thread has ended, or when the program calls Exit.
+  // Rethrows the first Fault raised by any thread; a deadlock (every thread waiting and nothing due) is a Fault too.
+  void run(const std::function<void(Cpu&)>& main);
+  int exit_code() const { return exit_code_; }
+
+  // Replaces the kernel's own handling of one system call (SIF, IOP and other HLE layers plug in here). `number` is the value
+  // of $v1, negative for the interrupt-safe variants.
+  void on_syscall(int number, std::function<void(Cpu&)> handler);
+  // Raised by device emulation. INTC causes: 0 GS, 1 SBUS, 2 VBLANK start, 3 VBLANK end, 4 VIF0, 5 VIF1, 8 IPU, 9 TIMER0 ...
+  void raise_intc(unsigned cause);
+  void raise_dmac(unsigned channel);
+  Memory& memory() { return mem_; }
+  u32 heap_end() const { return heap_end_; }
+
+  // For tests: the state of thread `id`.
+  bool thread_info(s32 id, ThreadState& state, s32& priority, s32& wakeups);
+
+private:
+  struct Thread;
+  struct Sema;
+  struct Flag;
+  struct Alarm;
+  struct Handler;
+  struct ThreadExit {};
+  struct Pending {
+    u32 func, a0, a1, a2, a3;
+  };
+
+  void syscall(Cpu& c, u32 pc);
+  void preempt(Cpu& c);
+  void dispatch(Cpu& c, int nr);
+
+  // Scheduler; every one of these runs with mu_ held through `lk`.
+  void make_ready(Thread& t, bool front = false);
+  void unready(Thread& t);
+  Thread* pick_ready();
+  void block(std::unique_lock<std::mutex>& lk, Thread& me);          // gives the baton up and returns when it is back
+  void hand_over(std::unique_lock<std::mutex>& lk);                  // chooses who runs next, idling when nobody can
+  void yield_if_urgent(std::unique_lock<std::mutex>& lk, Thread& me);  // a more urgent thread is ready: let it run
+  void thread_main(Thread* t);
+  void fail(const std::string& why);
+  Thread* find(s32 id);
+  Thread& self();
+  void end_wait(Thread& t, s32 result);
+  void forget_waiter(Thread& t);
+
+  // Time, interrupts, alarms.
+  void pump();
+  u64 next_deadline();
+  void deliver(Cpu& base, std::unique_lock<std::mutex>& lk);
+  void run_pending(Cpu& base, std::unique_lock<std::mutex>& lk);
+  void run_handler(Cpu& base, const Pending& p);
+
+  // System calls.
+  s32 create_thread(u32 param);
+  s32 start_thread(std::unique_lock<std::mutex>& lk, s32 id, u32 arg);
+  [[noreturn]] void exit_thread(bool del);
+  s32 terminate_thread(std::unique_lock<std::mutex>& lk, s32 id);
+  s32 refer_thread(s32 id, u32 out);
+  s32 change_priority(std::unique_lock<std::mutex>& lk, s32 id, s32 prio, bool irq);
+  s32 rotate_queue(std::unique_lock<std::mutex>& lk, s32 prio, bool irq);
+  s32 sleep_thread(std::unique_lock<std::mutex>& lk);
+  s32 wakeup_thread(std::unique_lock<std::mutex>& lk, s32 id, bool irq);
+  s32 suspend_thread(s32 id);
+  s32 resume_thread(std::unique_lock<std::mutex>& lk, s32 id, bool irq);
+  s32 release_wait(std::unique_lock<std::mutex>& lk, s32 id, bool irq);
+  s32 create_sema(u32 param);
+  s32 delete_sema(std::unique_lock<std::mutex>& lk, s32 id, bool irq);
+  s32 wait_sema(std::unique_lock<std::mutex>& lk, s32 id);
+  s32 poll_sema(s32 id);
+  s32 signal_sema(std::unique_lock<std::mutex>& lk, s32 id, bool irq);
+  s32 refer_sema(s32 id, u32 out);
+  s32 add_handler(int kind, u32 cause, u32 func, u32 arg);
+  s32 remove_handler(int kind, u32 cause, s32 id);
+  s32 enable_handler(s32 id, bool on);
+  s32 set_alarm(u32 ticks, u32 func, u32 arg);
+  s32 release_alarm(s32 id);
+  u32 set_mask(u32& mask, u32 cause, bool on);
+
+  Memory& mem_;
+  KernelConfig cfg_;
+  std::unique_ptr<Clock> owned_clock_;
+  Clock* clock_ = nullptr;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::map<s32, std::unique_ptr<Thread>> threads_;
+  std::map<s32, std::deque<Thread*>> ready_;  // by priority
+  std::map<s32, std::unique_ptr<Sema>> semas_;
+  std::map<s32, std::unique_ptr<Flag>> flags_;
+  std::map<s32, std::unique_ptr<Alarm>> alarms_;
+  std::vector<std::unique_ptr<Handler>> handlers_;
+  std::map<int, std::function<void(Cpu&)>> overrides_;
+  std::map<int, u32> user_syscalls_;
+  std::vector<Pending> pending_;                 // interrupt handler calls queued by pump(), run by deliver()
+  std::vector<std::pair<int, u32>> raised_;      // (kind, cause) raised by devices and not yet queued
+  u32 intc_mask_ = 0, dmac_mask_ = 0;
+  Cpu idle_cpu_;                                 // register file for handlers fired while every thread is waiting
+  s32 current_ = 0;       // thread holding the baton; 0 nobody, -1 the idle loop
+  s32 next_thread_ = 1, next_sema_ = 1, next_flag_ = 1, next_alarm_ = 1, next_handler_ = 1;
+  bool dispatch_disabled_ = false;
+  bool shutdown_ = false;
+  bool done_ = false;
+  bool in_interrupt_ = false;
+  int exit_code_ = 0;
+  std::string fault_;
+  u32 heap_start_ = 0, heap_end_ = 0, stack_base_ = 0;
+  u32 gs_imr_ = 0, vsync_flag1_ = 0, vsync_flag2_ = 0, osd_config_ = 0, osd_config2_ = 0;
+  u64 next_vblank_ns_ = 0;
+  bool vblank_end_next_ = false;
+};
+
+}  // namespace ps2rt
