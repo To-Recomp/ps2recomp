@@ -16,7 +16,15 @@ TraceEntry g_trace[kTraceSize];
 std::size_t g_trace_next = 0;
 }  // namespace
 
+namespace {
+std::vector<u32> g_watch;
+}
+void trace_watch(u32 function) { g_watch.push_back(function); }
+
 void trace_enter(Cpu& c, u32 function) {
+  for (u32 w : g_watch) {
+    if (w == function) std::fprintf(stderr, "[watch] 0x%08x from 0x%08x (a0 %llx a1 %llx a2 %llx a3 %llx)\n", function, c.r[31].w[0], static_cast<unsigned long long>(c.r[4].d[0]), static_cast<unsigned long long>(c.r[5].d[0]), static_cast<unsigned long long>(c.r[6].d[0]), static_cast<unsigned long long>(c.r[7].d[0]));
+  }
   g_trace[g_trace_next++ % kTraceSize] = {function, c.r[31].w[0], c.r[4].d[0], c.r[5].d[0], c.r[6].d[0]};
 }
 

@@ -20,6 +20,8 @@ struct TraceEntry {
   u64 a0, a1, a2;
 };
 extern bool trace_enabled;
+// Functions whose every entry is printed to stderr as it happens (with --trace); see trace_watch.
+void trace_watch(u32 function);
 void trace_enter(Cpu& c, u32 function);
 std::vector<TraceEntry> trace_dump();  // oldest first
 

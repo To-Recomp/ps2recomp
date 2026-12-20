@@ -55,6 +55,11 @@ struct Ctx {
 
   // A frameless function that only a pointer reaches: it starts right after a `jr ra` and its delay slot or after alignment
   // padding, and its first instruction is valid. Whether the rest decodes is checked when it is walked (see walk()).
+  bool is_boundary(std::uint32_t a) const {
+    std::uint32_t prev, ret;
+    return a >= lo + 8 && elf.word(a - 4, prev) && elf.word(a - 8, ret) && (prev == 0 || ret == 0x03e00008u);
+  }
+
   bool looks_like_leaf(std::uint32_t a) {
     if (!in_code(a) || a < lo + 8) return false;
     std::uint32_t first, prev, ret;
@@ -66,7 +71,7 @@ struct Ctx {
       if (own(p) != 0 || !fetch(p, i) || !i.valid()) return false;
       const std::string n = i.name;
       if (n == "eret" || n == "break") return false;
-      if (n == "jr" && i.rs() == 31) return true;
+      if (n == "jr" || n == "j") return true;  // a return or a tail jump ends it
     }
     return false;
   }
@@ -198,8 +203,16 @@ struct Ctx {
           case Flow::Jump:
             if (in_code(i.target)) {
               // A jump into the middle of the same function is a branch; to another entry it is a tail call.
-              if (out.functions.count(i.target) && i.target != entry) f.tail_targets.push_back(i.target);
-              else work.push_back(i.target);
+              if (out.functions.count(i.target) && i.target != entry) {
+                f.tail_targets.push_back(i.target);
+              } else if (i.target < entry || (i.target > max_end && is_boundary(i.target) && own(i.target) == 0)) {
+                // Code runs upwards from an entry: a jump below it leaves for another function, and so does one that lands past
+                // everything seen so far on the start of a run (after a return or padding).
+                add_seed(i.target, Origin::DirectCall);
+                f.tail_targets.push_back(i.target);
+              } else {
+                work.push_back(i.target);
+              }
             }
             break;
           case Flow::JumpReg: {

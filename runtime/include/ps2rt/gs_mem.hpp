@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GS local memory addressing: the exact page / block / column swizzle of every pixel storage format, table driven. Shared by the
+// rasterizer, texture fetch, image transfers, the display read circuits and the tests.
+//
+// Geometry (all formats): a page is 8 KiB = 32 blocks of 256 bytes; a block is 4 columns of 64 bytes.
+//   PSMCT32/24, PSMZ32/24, T8H, T4HL, T4HH : page 64x32 px, block  8x 8 px (8 wide x 4 tall blocks per page)
+//   PSMCT16/16S, PSMZ16/16S                : page 64x64 px, block 16x 8 px (4 wide x 8 tall)
+//   PSMT8                                  : page 128x64 px, block 16x16 px (8 wide x 4 tall)
+//   PSMT4                                  : page 128x128 px, block 32x16 px (4 wide x 8 tall)
+// The block number inside a page comes from the per-format block tables, the position inside the block from the column layout.
+// Buffer base pointers (`bp`) are counted in blocks (256 bytes); FBP/ZBP are therefore passed as FBP*32. `bw` is the buffer width in
+// units of 64 pixels (for the 128-pixel-wide T8/T4 pages a page row holds (bw+1)/2 pages).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace ps2rt {
+namespace gsmem {
+
+enum : int {
+  kCT32 = 0x00, kCT24 = 0x01, kCT16 = 0x02, kCT16S = 0x0A,
+  kT8 = 0x13, kT4 = 0x14, kT8H = 0x1B, kT4HL = 0x24, kT4HH = 0x2C,
+  kZ32 = 0x30, kZ24 = 0x31, kZ16 = 0x32, kZ16S = 0x3A,
+};
+
+bool psm_valid(int psm);
+// Bits one pixel occupies in an image-transfer stream (32, 24, 16, 8 or 4).
+int psm_bits(int psm);
+
+struct Fmt {
+  int unit_bits;          // storage unit: 32, 16, 8 or 4 bits
+  int pw_sh, ph_sh;       // log2 of the page size in pixels
+  int bw_sh, bh_sh;       // log2 of the block size in pixels
+  int grid_sh;            // log2 of blocks per page row
+  int upb;                // storage units per block
+  bool wide;              // 128-pixel pages (T8, T4)
+  std::uint32_t cap_mask; // storage units in local memory minus one
+  std::uint8_t blk[32];   // block number by (block_y << grid_sh) + block_x
+  std::uint16_t col[512]; // unit offset inside a block by (y << bw_sh) + x
+};
+const Fmt& fmt_of(int psm);
+
+// Index of the storage unit holding pixel (x, y), in units of the format (words for the 32-bit family, halfwords, bytes, nibbles).
+inline std::uint32_t index_of(const Fmt& f, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
+  std::uint32_t ppr = f.wide ? ((bw + 1) >> 1) : bw;
+  if (ppr == 0) ppr = 1;
+  std::uint32_t page = (y >> f.ph_sh) * ppr + (x >> f.pw_sh);
+  std::uint32_t bx = (x & ((1u << f.pw_sh) - 1)) >> f.bw_sh;
+  std::uint32_t by = (y & ((1u << f.ph_sh) - 1)) >> f.bh_sh;
+  std::uint32_t block = f.blk[(by << f.grid_sh) + bx];
+  std::uint32_t c = f.col[((y & ((1u << f.bh_sh) - 1)) << f.bw_sh) + (x & ((1u << f.bw_sh) - 1))];
+  return static_cast<std::uint32_t>((static_cast<std::uint64_t>(bp) + page * 32u + block) * static_cast<std::uint64_t>(f.upb) + c) & f.cap_mask;
+}
+
+inline std::uint32_t pixel_index(int psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
+  return index_of(fmt_of(psm), bp, bw, x, y);
+}
+
+// Raw pixel value of the format: 32 bits for CT32/Z32, 24 for CT24/Z24, 16, 8, 4; T8H is the top byte of the word, T4HL/T4HH its
+// bits 24-27 / 28-31.
+std::uint32_t read_pixel(const std::uint8_t* vram, int psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y);
+// Writes the raw value (truncated to the format); the 24-bit formats keep the top byte of the word, T8H/T4HL/T4HH keep the other bits.
+void write_pixel(std::uint8_t* vram, int psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t value);
+
+}  // namespace gsmem
+}  // namespace ps2rt

@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Graphics Synthesizer: 4 MiB of local memory, the drawing registers and a software rasterizer, plus the privileged registers
+// that define what the video output shows. Fed by the GIF (see gif.hpp).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ps2rt {
+
+class Gs {
+public:
+  using u8 = std::uint8_t;
+  using u32 = std::uint32_t;
+  using u64 = std::uint64_t;
+
+  Gs();
+
+  // Drawing registers by their register-descriptor address (PRIM 0x00, RGBAQ 0x01, ST 0x02, UV 0x03, XYZF2 0x04, XYZ2 0x05, TEX0_1 0x06,
+  // TEX0_2 0x07, CLAMP_1/2 0x08/0x09, FOG 0x0A, XYZF3 0x0C, XYZ3 0x0D, TEX1_1/2 0x14/0x15, TEX2_1/2 0x16/0x17, XYOFFSET_1/2 0x18/0x19,
+  // PRMODECONT 0x1A, PRMODE 0x1B, TEXCLUT 0x1C, SCANMSK 0x22, MIPTBP1/2 0x34-0x37, TEXA 0x3B, FOGCOL 0x3D, TEXFLUSH 0x3F,
+  // SCISSOR_1/2 0x40/0x41, ALPHA_1/2 0x42/0x43, DIMX 0x44, DTHE 0x45, COLCLAMP 0x46, TEST_1/2 0x47/0x48, PABE 0x49, FBA_1/2 0x4A/0x4B,
+  // FRAME_1/2 0x4C/0x4D, ZBUF_1/2 0x4E/0x4F, BITBLTBUF 0x50, TRXPOS 0x51, TRXREG 0x52, TRXDIR 0x53, HWREG 0x54, SIGNAL 0x60,
+  // FINISH 0x61, LABEL 0x62). Vertex-kick registers draw when enough vertices are queued.
+  void write_reg(u8 reg, u64 value);
+  // Image data for a host-to-local transfer in progress (GIF IMAGE packets and HWREG writes); `bytes` is a multiple of 4 or the last
+  // chunk of a transfer. Also serves local-to-host reads through read_image().
+  void write_image(const u8* data, std::size_t bytes);
+  // Local-to-host transfer (TRXDIR 1): the next `bytes` bytes of the area selected by BITBLTBUF/TRXPOS/TRXREG.
+  void read_image(u8* out, std::size_t bytes);
+
+  // RGBAQ.Q (IEEE float bits). The GIF's packed ST format carries Q, and the packed RGBAQ format takes the Q written last: the GIF
+  // reads and writes it through these (addition to the interface).
+  u32 q() const;
+  void set_q(u32 bits);
+
+  // Privileged registers; `offset` is the address minus 0x12000000 (PMODE 0x0000, SMODE1 0x0010, SMODE2 0x0020, SRFSH 0x0030, SYNCH1
+  // 0x0040, SYNCH2 0x0050, SYNCV 0x0060, DISPFB1 0x0070, DISPLAY1 0x0080, DISPFB2 0x0090, DISPLAY2 0x00A0, EXTBUF 0x00B0, EXTDATA
+  // 0x00C0, EXTWRITE 0x00D0, BGCOLOR 0x00E0, CSR 0x1000, IMR 0x1010, BUSDIR 0x1040, SIGLBLID 0x1080).
+  u64 priv_read(u32 offset);
+  void priv_write(u32 offset, u64 value);
+  // CSR bits the GS itself owns (SIGNAL 0, FINISH 1, HSINT 2, VSINT 3, EDWINT 4 ...); the hardware layer ORs in the vertical-blank and
+  // field bits it tracks. Writing CSR with a bit set acknowledges it.
+  u32 csr_bits() const;
+
+  // True when a SIGNAL or FINISH event raised the GS interrupt since the last call (INTC cause 0), honouring IMR.
+  bool take_interrupt();
+
+  // The picture the video output shows now: both read circuits composed over the background according to PMODE, DISPFBn and DISPLAYn,
+  // as 8-bit RGBA, width x height pixels (the DISPLAY size, interlaced frames shown as whole frames).
+  struct Frame {
+    int width = 0, height = 0;
+    std::vector<u32> rgba;  // 0xAABBGGRR per pixel (R in the low byte), alpha 0xFF
+  };
+  bool read_frame(Frame& out);
+
+  // What the program sent so far (diagnostics): bytes of image data and writes per drawing register (decimal register addresses).
+  std::string stats() const;
+
+  u8* vram() { return vram_.data(); }
+  static constexpr std::size_t kVramSize = 4u << 20;
+
+  struct Impl;
+
+private:
+  std::uint64_t stat_regs_[128] = {};
+  std::uint64_t stat_image_bytes_ = 0;
+  std::vector<u8> vram_;
+  Impl* impl_;
+public:
+  ~Gs();
+  Gs(const Gs&) = delete;
+  Gs& operator=(const Gs&) = delete;
+};
+
+}  // namespace ps2rt

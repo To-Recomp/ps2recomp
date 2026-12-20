@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // System call numbers (the ps2sdk table) to kernel services. $v1 holds the number, $a0..$a3 and $t0 the arguments, $v0 the
 // result; a negative number is the variant callable from an interrupt handler (it never blocks and never switches threads).
+#include <cstdio>
+
 #include "kernel_impl.hpp"
 
 namespace ps2rt {
@@ -16,6 +18,10 @@ std::string describe(int nr) {
 void Kernel::syscall(Cpu& c, u32 pc) {
   const s32 nr = static_cast<s32>(c.r[3].w[0]);
   c.pc_hint = pc;
+  if (cfg_.trace_syscalls) {
+    std::fprintf(stderr, "sys %d (%x %x %x %x) from 0x%08x [thread %d]\n", nr, c.r[4].w[0], c.r[5].w[0], c.r[6].w[0], c.r[7].w[0], pc, current_);
+    if (nr == 32) std::fprintf(stderr, "  CreateThread: entry 0x%08x stack 0x%08x size 0x%x priority %u\n", mem_.rd<u32>(c.r[4].w[0] + 4), mem_.rd<u32>(c.r[4].w[0] + 8), mem_.rd<u32>(c.r[4].w[0] + 12), mem_.rd<u32>(c.r[4].w[0] + 20));
+  }
   const auto ov = overrides_.find(nr);
   if (ov != overrides_.end()) {
     ov->second(c);
@@ -25,6 +31,10 @@ void Kernel::syscall(Cpu& c, u32 pc) {
     // copied there, which was never translated) cannot run: the kernel's own implementation of that number answers instead.
     if (user && find_function(user)) call(c, user);
     else dispatch(c, nr);
+  }
+  if (cfg_.trace_syscalls) {
+    std::fprintf(stderr, "  -> %d\n", static_cast<s32>(c.r[2].w[0]));
+    if (nr == 48) std::fprintf(stderr, "  status %u initial priority %u current priority %u\n", mem_.rd<u32>(c.r[5].w[0]), mem_.rd<u32>(c.r[5].w[0] + 20), mem_.rd<u32>(c.r[5].w[0] + 24));
   }
   if (nr < 0) return;
   std::unique_lock<std::mutex> lk(mu_);
@@ -172,7 +182,21 @@ void Kernel::dispatch(Cpu& c, int nr) {
       ret(0);
       return;
     case 117: ret(0); return;                                         // print
-    case 124: ret(0); return;                                         // Deci2Call
+    case 124: {  // Deci2Call(function, parameters): function 0x10 prints the string whose address is the first word of the parameters
+      if (arg(0) == 0x10 && arg(1)) {
+        const u32 str = mem_.rd<u32>(arg(1));
+        std::string text;
+        for (u32 i = 0; i < 1024; ++i) {
+          const char ch = static_cast<char>(mem_.rd<u8>(str + i));
+          if (!ch) break;
+          text.push_back(ch);
+        }
+        std::fprintf(stderr, "[ee] %s", text.c_str());
+        if (text.empty() || text.back() != '\n') std::fputc('\n', stderr);
+      }
+      ret(0);
+      return;
+    }
     case 125: ret(0); return;                                         // PSMode
     case 126: ret(0); return;                                         // MachineType
     case 127: ret(static_cast<s32>(Memory::kRamSize)); return;       // GetMemorySize

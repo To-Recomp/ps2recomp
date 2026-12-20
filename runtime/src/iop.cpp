@@ -11,9 +11,9 @@ namespace ps2rt {
 namespace {
 
 constexpr u32 kCmdBuf = 0x0001F000;       // where the EE sends command packets (IOP address)
-constexpr u32 kHeapLo = 0x00080000, kHeapHi = 0x00100000;
-constexpr u32 kServerBuf = 0x00100000;    // 32 KiB per server: send buffer then the cbuf
-constexpr u32 kServerStride = 0x8000;
+constexpr u32 kHeapLo = 0x00080000, kHeapHi = 0x001B0000;
+constexpr u32 kServerBuf = 0x001B0000;    // 16 KiB per server: send buffer then the cbuf
+constexpr u32 kServerStride = 0x4000;
 constexpr u32 kSdBase = 0x0F000000;       // the "server data" pointers handed to the EE
 
 constexpr u32 kSifInit = 0x10000, kCmdInit = 0x20000, kBootEnd = 0x40000;
@@ -53,6 +53,14 @@ void Iop::log(const char* fmt, ...) {
   va_end(ap);
 }
 
+std::string Iop::describe() {
+  std::lock_guard<std::mutex> g(mu_);
+  char line[200];
+  std::snprintf(line, sizeof line, "iop: %zu packets waiting for the EE (buffer 0x%08x, first byte %u), %zu events, SMFLAG 0x%x\n", out_.size(), ee_cmdbuf_,
+                ee_cmdbuf_ ? ee_.rd<u8>(ee_cmdbuf_) : 0u, events_.size(), regs_[4]);
+  return line;
+}
+
 u8* Iop::ram(u32 addr, u32 len) {
   addr &= kRamSize - 1;
   if (static_cast<u64>(addr) + len > kRamSize) return nullptr;
@@ -67,6 +75,8 @@ u32 Iop::alloc(u32 size) {
   return a;
 }
 
+u32 Iop::free_memory() const { return kHeapHi > heap_next_ ? kHeapHi - heap_next_ : 0; }
+
 void Iop::add_service(u32 sid, Service service) {
   std::lock_guard<std::mutex> g(mu_);
   add_service_locked(sid, std::move(service));
@@ -80,7 +90,7 @@ void Iop::add_service_locked(u32 sid, Service service) {
     }
   }
   const u32 idx = static_cast<u32>(servers_.size());
-  servers_.push_back({sid, std::move(service), kServerBuf + idx * kServerStride, kServerBuf + idx * kServerStride + 0x4000});
+  servers_.push_back({sid, std::move(service), kServerBuf + idx * kServerStride, kServerBuf + idx * kServerStride + 0x2000});
 }
 
 Iop::Server* Iop::find_server(u32 sid) {
@@ -121,7 +131,7 @@ void Iop::attach(Kernel& k) {
   k.on_syscall(107, [](Cpu& c) { ret(c, 0); });  // SifStopDma
   k.on_syscall(121, [this](Cpu& c) { sif_set_reg(c); });
   k.on_syscall(122, [this](Cpu& c) { sif_get_reg(c); });
-  k.set_device([this](u64 now, std::vector<std::pair<int, u32>>& raised) {
+  k.add_device([this](u64 now, std::vector<std::pair<int, u32>>& raised) {
     std::lock_guard<std::mutex> g(mu_);
     return tick(now, raised);
   });
@@ -245,8 +255,13 @@ void Iop::rpc_bind(const u8* pkt) {
   Server* s = find_server(sid);
   if (!s && (sid >> 28) == 9) {  // a server of one of the program's own IOP modules, which cannot run: it answers with zeros
     std::fprintf(stderr, "[iop] the program binds 0x%08x, a server of its own IOP modules: calls to it are logged and answered with zeros\n", sid);
-    add_service_locked(sid, [](Iop& iop, RpcCall& c) {
+    add_service_locked(sid, [handles = u32(0)](Iop& iop, RpcCall& c) mutable {
       u32 w[4] = {};
+      // The libraries of CRI's middleware (DTX, SJ) take the first word of an answer for a handle or a success flag: a counter.
+      if (c.recv.size() >= 4) {
+        const u32 h = ++handles;
+        std::memcpy(c.recv.data(), &h, 4);
+      }
       std::memcpy(w, c.send.data(), std::min<std::size_t>(c.send.size(), sizeof w));
       iop.log("custom server 0x%08x fno %u, %zu bytes sent (%08x %08x %08x %08x), %zu expected back", c.sid, c.fno, c.send.size(), w[0], w[1],
               w[2], w[3], c.recv.size());
@@ -266,7 +281,7 @@ void Iop::rpc_bind(const u8* pkt) {
   put32(p, 20, s ? sd_of(*s) : 0);
   put32(p, 24, s ? s->buf : 0);
   put32(p, 28, s ? s->cbuf : 0);
-  log("bind 0x%08x -> %s", sid, s ? "ok" : "none");
+  log("bind 0x%08x -> %s (client 0x%08x)", sid, s ? "ok" : "none", rd32(pkt, 28));
   schedule(20000, [this, p] { post_command(kCidRpcEnd, p); });
 }
 
@@ -284,8 +299,9 @@ void Iop::rpc_call(const u8* pkt) {
   if (s) {
     s->fn(*this, call);
   } else {
-    log("call %u on an unbound server", call.fno);
+    log("call %u on an unbound server (client 0x%08x, sd 0x%08x, %u bytes sent, %u expected)", call.fno, cd, rd32(pkt, 52), ssize, rsize);
   }
+  log("rpc call: server 0x%08x fno %u ssize %u rsize %u rmode %u recvbuf 0x%08x cd 0x%08x", call.sid, call.fno, ssize, rsize, rmode, recvbuf, cd);
   std::vector<u8> end(48);
   put32(end, 0, rec_id);
   put32(end, 4, pkt_addr);
@@ -324,6 +340,7 @@ u64 Iop::tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
       const std::vector<u8>& pkt = out_.front();
       std::memcpy(ee_.ptr(ee_cmdbuf_ + 4, static_cast<std::size_t>(pkt.size()) - 4), pkt.data() + 4, pkt.size() - 4);
       std::memcpy(ee_.ptr(ee_cmdbuf_, 4), pkt.data(), 4);
+      if (log_) log("deliver command 0x%08x (%zu bytes)", rd32(pkt.data(), 8), pkt.size());
       out_.pop_front();
       raised.push_back({1, kSif0});
     }

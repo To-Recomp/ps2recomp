@@ -59,11 +59,12 @@ enum class ThreadState : u32 { Running = 1, Ready = 2, Waiting = 4, Suspended = 
 
 struct KernelConfig {
   u32 interrupt_stack_top = 0x01FFF000;  // where interrupt handlers run
-  u32 initial_status = 0x10000;          // COP0 Status of a new thread: interrupts enabled
+  u32 initial_status = 0x10001;          // COP0 Status of a new thread: interrupts enabled (IE and EIE; the program reads IE)
   // The system call table lives in guest memory, one word per call number, as in the real kernel: SetSyscall writes it and games
   // that look for it in kernel memory (and patch it) find it. A zero entry means the kernel's own implementation.
   u32 syscall_table = 0x80018000;
   Clock* clock = nullptr;                // not owned; nullptr selects the host clock
+  bool trace_syscalls = false;           // print every system call (number, arguments) to stderr
   double vblank_hz = 0;                  // > 0 raises the VBLANK start and end interrupts at this rate
 };
 
@@ -89,9 +90,9 @@ public:
   // held: it must not call back into the Kernel; it appends the interrupts it raises (same pairs as raise_intc/raise_dmac: kind 0
   // INTC, 1 DMAC) to `raised` and returns the time of its next event in ns (or UINT64_MAX for none).
   using DeviceTick = std::function<u64(u64 now_ns, std::vector<std::pair<int, u32>>& raised)>;
-  void set_device(DeviceTick tick) {
+  void add_device(DeviceTick tick) {
     std::lock_guard<std::mutex> g(mu_);
-    device_ = std::move(tick);
+    devices_.push_back({std::move(tick), ~0ull});
   }
   u64 now_ns() { return clock_->now_ns(); }
   // The interrupt controller registers the program reads and writes directly (INTC_STAT, INTC_MASK) and the GS's CSR flags for the
@@ -114,6 +115,8 @@ public:
   // One line per thread (state, priority, what it waits for, the last function it entered): a debugging aid that is safe to call
   // from another host thread while the program runs.
   std::string describe_threads();
+  // The last recorded position (function entry or loop branch) of the thread that runs now, for sampling profilers.
+  u32 sample_pc();
 
   // For tests: the state of thread `id`.
   bool thread_info(s32 id, ThreadState& state, s32& priority, s32& wakeups);
@@ -193,8 +196,11 @@ private:
   std::map<s32, std::unique_ptr<Alarm>> alarms_;
   std::vector<std::unique_ptr<Handler>> handlers_;
   std::map<int, std::function<void(Cpu&)>> overrides_;
-  DeviceTick device_;
-  u64 device_due_ = ~0ull;
+  struct Device {
+    DeviceTick tick;
+    u64 due;
+  };
+  std::vector<Device> devices_;
   std::vector<Pending> pending_;                 // interrupt handler calls queued by pump(), run by deliver()
   std::vector<std::pair<int, u32>> raised_;      // (kind, cause) raised by devices and not yet queued
   u32 intc_mask_ = 0, dmac_mask_ = 0, dmac_deferred_ = 0;

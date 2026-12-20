@@ -36,7 +36,7 @@ s32 Kernel::create_thread(u32 param) {
   t->init_priority = static_cast<s32>(mem_.rd<u32>(param + 20));
   t->attr = mem_.rd<u32>(param + 28);
   t->option = mem_.rd<u32>(param + 32);
-  if (t->init_priority < 1 || t->init_priority > 127) return ke::kIllegalPriority;
+  if (t->init_priority < 0 || t->init_priority > 127) return ke::kIllegalPriority;  // 0 is the highest priority: the game creates a thread with it
   t->priority = t->init_priority;
   t->id = next_thread_++;
   const s32 id = t->id;
@@ -114,6 +114,7 @@ s32 Kernel::change_priority(std::unique_lock<std::mutex>&, s32 id, s32 prio, boo
   if (prio == 0) prio = self().priority;
   if (prio < 1 || prio > 127) return ke::kIllegalPriority;
   if (t->state == ThreadState::Dormant) return ke::kDormant;
+  const s32 old = t->priority;  // the call returns the priority the thread had: programs restore it with a second call
   if (t->state == ThreadState::Ready) {
     unready(*t);
     t->priority = prio;
@@ -121,7 +122,7 @@ s32 Kernel::change_priority(std::unique_lock<std::mutex>&, s32 id, s32 prio, boo
   } else {
     t->priority = prio;
   }
-  return ke::kOk;
+  return old;
 }
 
 s32 Kernel::rotate_queue(std::unique_lock<std::mutex>& lk, s32 prio, bool irq) {

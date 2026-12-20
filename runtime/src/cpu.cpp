@@ -11,6 +11,18 @@ static std::string hex(u32 v) {
   return b;
 }
 
+Reg128 Hardware::read128(u32 addr) {
+  Reg128 v;
+  v.d[0] = read(addr, 8);
+  v.d[1] = read(addr + 8, 8);
+  return v;
+}
+
+void Hardware::write128(u32 addr, const Reg128& v) {
+  write(addr, 8, v.d[0]);
+  write(addr + 8, 8, v.d[1]);
+}
+
 u64 Hardware::read(u32 addr, unsigned bytes) {
   throw Fault("read of " + std::to_string(bytes) + " bytes from unmapped address 0x" + hex(addr));
 }
@@ -84,8 +96,7 @@ Reg128 Memory::rd128(u32 addr) {
       std::memset(&v, 0, sizeof v);
       return v;
     }
-    v.d[0] = hardware->read(p, 8);
-    v.d[1] = hardware->read(p + 8, 8);
+    v = hardware->read128(p);
   }
   return v;
 }
@@ -106,8 +117,7 @@ void Memory::wr128(u32 addr, const Reg128& v) {
       last_unmapped = addr;
       return;
     }
-    hardware->write(p, 8, v.d[0]);
-    hardware->write(p + 8, 8, v.d[1]);
+    hardware->write128(p, v);
   }
 }
 

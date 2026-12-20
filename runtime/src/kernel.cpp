@@ -94,7 +94,21 @@ std::string Kernel::describe_threads() {
                   th.id == current_ ? " [running]" : "");
     out += line;
   }
+  char line[200];
+  std::snprintf(line, sizeof line, "intc mask 0x%x stat 0x%x, dmac mask 0x%x deferred 0x%x\n", intc_mask_, intc_stat_.load(), dmac_mask_, dmac_deferred_);
+  out += line;
+  for (const auto& h : handlers_) {
+    std::snprintf(line, sizeof line, "handler %s cause %u func 0x%08x arg 0x%08x %s\n", h->kind == 0 ? "intc" : h->kind == 1 ? "dmac" : "sbus", h->cause, h->func, h->arg,
+                  h->enabled ? "enabled" : "disabled");
+    out += line;
+  }
   return out;
+}
+
+u32 Kernel::sample_pc() {
+  std::lock_guard<std::mutex> g(mu_);
+  const auto it = threads_.find(current_);
+  return it == threads_.end() ? 0 : it->second->cpu.pc_hint;
 }
 
 Kernel::Thread* Kernel::find(s32 id) {
@@ -289,7 +303,7 @@ void Kernel::pump() {
       ++it;
     }
   }
-  if (device_) device_due_ = device_(now, raised_);
+  for (auto& d : devices_) d.due = d.tick(now, raised_);
   for (const auto& r : raised_) {
     if (r.first == 0) {
       intc_stat_ |= 1u << r.second;
@@ -314,7 +328,7 @@ u64 Kernel::next_deadline() {
   u64 d = kNever;
   for (const auto& a : alarms_) d = std::min(d, a.second->due_ns);
   if (cfg_.vblank_hz > 0) d = std::min(d, next_vblank_ns_);
-  if (device_) d = std::min(d, device_due_);
+  for (const auto& dev : devices_) d = std::min(d, dev.due);
   return d;
 }
 

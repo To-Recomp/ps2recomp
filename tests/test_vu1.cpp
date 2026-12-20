@@ -1,0 +1,44 @@
+// VU1 interpreter and VIF1 tests. Programs are assembled by tests/vu1_asm.hpp; every expected value is worked out by hand from the
+// VU / EE User's Manuals (the comment next to each case says how).
+#include <cstdio>
+
+#include "vu1_cases_d.hpp"
+
+int main() {
+  try {
+    t::test_arith();
+    t::test_misc_upper();
+    t::test_qp();
+    t::test_div_flags();
+    t::test_branches();
+    t::test_calls();
+    t::test_integer_ops();
+    t::test_clip_flags();
+    t::test_clip_latency_old_value();
+    t::test_mac_flags();
+    t::test_underflow_flag();
+    t::test_convert();
+    t::test_ldst_forms();
+    t::test_random_unit();
+    t::test_xgkick();
+    t::test_xgkick_wrap();
+    t::test_runaway();
+    t::test_unpack_formats();
+    t::test_write_cycles_and_masks();
+    t::test_mpg_and_registers();
+    t::test_stall();
+    t::test_direct();
+    t::test_transform_end_to_end();
+    t::test_double_buffer();
+    t::test_split_streams();
+  } catch (const std::exception& e) {
+    std::printf("FAIL: unexpected exception: %s\n", e.what());
+    return 1;
+  }
+  if (t::failures()) {
+    std::printf("%d check(s) failed\n", t::failures());
+    return 1;
+  }
+  std::printf("vu1/vif1 tests passed\n");
+  return 0;
+}

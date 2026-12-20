@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/hardware.hpp"
 
+#include <cstdio>
 #include <cstring>
 
+#include "ps2rt/gif.hpp"
+#include "ps2rt/gs.hpp"
 #include "ps2rt/iop.hpp"
 #include "ps2rt/kernel.hpp"
+#include "ps2rt/vif.hpp"
 
 namespace ps2rt {
 
 namespace {
 
-constexpr u32 kTimers = 0x10000000, kIntcStat = 0x1000F000, kIntcMask = 0x1000F010, kSbus = 0x1000F200, kDStat = 0x1000E010,
-              kGsCsr = 0x12001000;
+constexpr u32 kTimers = 0x10000000, kGifRegs = 0x10003000, kVif1Regs = 0x10003C00, kVif0Fifo = 0x10004000, kVif1Fifo = 0x10005000,
+              kGifFifo = 0x10006000, kIntcStat = 0x1000F000, kIntcMask = 0x1000F010, kSbus = 0x1000F200, kDStat = 0x1000E010,
+              kDEnabler = 0x1000F520, kDEnablew = 0x1000F590, kVu1Micro = 0x11008000, kVu1Data = 0x1100C000, kGsPriv = 0x12000000;
 constexpr double kBusHz = 147456000.0;
 
 // CHCR address of each DMA channel, in channel order.
@@ -25,37 +30,161 @@ int channel_of(u32 addr) {
   return -1;
 }
 
+// DMA addresses: bit 31 selects the scratchpad, the rest is a physical address.
+u32 resolve(u32 a) { return (a & 0x80000000u) ? (0x70000000u | (a & 0x3FF0u)) : (a & 0x0FFFFFF0u); }
+
 }  // namespace
 
+std::string EeHardware::stats() {
+  std::lock_guard<std::mutex> g(mu_);
+  std::string out;
+  for (int i = 0; i < 10; ++i) {
+    if (dma_starts_[i]) out += "DMA channel " + std::to_string(i) + ": " + std::to_string(dma_starts_[i]) + " transfers, " + std::to_string(dma_qwords_[i]) + " quadwords\n";
+  }
+  return out;
+}
+
+EeHardware::EeHardware(Memory& mem, Kernel& kernel, Iop& iop, Gs& gs, Gif& gif, Vif1& vif1)
+    : mem_(mem), kernel_(kernel), iop_(iop), gs_(gs), gif_(gif), vif1_(vif1) {
+  kernel_.add_device([this](u64 now, std::vector<std::pair<int, u32>>& raised) {
+    std::lock_guard<std::mutex> g(mu_);
+    return timers_tick(now, raised);
+  });
+}
+
+u32 EeHardware::timer_div(unsigned t) const {
+  switch (timers_[t].mode & 3) {
+    case 0: return 1;
+    case 1: return 16;
+    case 2: return 256;
+    default: return 9400;  // the horizontal blank
+  }
+}
+
+u32 EeHardware::timer_count(unsigned t, u64 now_ns) const {
+  const Timer& tm = timers_[t];
+  if (!(tm.mode & 0x80)) return tm.base_count;  // CUE: the counter is stopped
+  const double ticks = static_cast<double>(now_ns - tm.base_ns) * 1e-9 * kBusHz / timer_div(t);
+  return static_cast<u32>((tm.base_count + static_cast<u64>(ticks)) & 0xFFFF);
+}
+
+// Raises the timers' compare and overflow interrupts and returns the time of the next one. With ZRET the counter restarts at zero on
+// the compare match.
+u64 EeHardware::timers_tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
+  u64 next = ~0ull;
+  for (std::size_t i = 0; i < dma_done_.size();) {
+    if (dma_done_[i].due_ns <= now) {
+      regs_[dma_done_[i].base] &= ~0x100u;
+      dma_stat_ |= 1u << dma_done_[i].channel;
+      raised.push_back({1, dma_done_[i].channel});
+      dma_done_.erase(dma_done_.begin() + static_cast<std::ptrdiff_t>(i));
+    } else {
+      next = std::min(next, dma_done_[i].due_ns);
+      ++i;
+    }
+  }
+  for (unsigned t = 0; t < 4; ++t) {
+    Timer& tm = timers_[t];
+    if (!(tm.mode & 0x80)) continue;
+    const double tick_ns = 1e9 * timer_div(t) / kBusHz;
+    for (int guard = 0; guard < 64; ++guard) {
+      // Ticks from the base until the compare match and until the overflow, if each is enabled.
+      u64 k_cmp = ~0ull, k_ovf = ~0ull;
+      if (tm.mode & 0x100) k_cmp = ((tm.comp + 0x10000u - tm.base_count - 1) & 0xFFFF) + 1;
+      if (tm.mode & 0x200) k_ovf = 0x10000u - tm.base_count;
+      const u64 k = k_cmp < k_ovf ? k_cmp : k_ovf;
+      if (k == ~0ull) break;
+      const u64 due = tm.base_ns + static_cast<u64>(static_cast<double>(k) * tick_ns);
+      if (due > now) {
+        next = due < next ? due : next;
+        break;
+      }
+      if (k == k_cmp) {
+        tm.mode |= 0x400;  // EQUF
+        raised.push_back({0, 9 + t});
+      }
+      if (k == k_ovf) {
+        tm.mode |= 0x800;  // OVFF
+        raised.push_back({0, 9 + t});
+      }
+      tm.base_ns = due;
+      tm.base_count = (k == k_cmp && (tm.mode & 0x40)) ? 0 : static_cast<u32>((tm.base_count + k) & 0xFFFF);
+    }
+  }
+  return next;
+}
+
+void EeHardware::gs_events() {
+  if (gs_.take_interrupt()) kernel_.raise_intc(0);
+  if (vif1_.take_interrupt()) kernel_.raise_intc(5);
+}
+
 u64 EeHardware::read(u32 addr, unsigned bytes) {
-  (void)bytes;
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
-    const unsigned reg = (addr >> 4) & 0xF;
-    if (reg == 0) {  // COUNT: a 16-bit counter running at the clock the mode selects
-      const unsigned clk = timer_mode_[t] & 3;
-      const double ticks = static_cast<double>(kernel_.now_ns()) * 1e-9 * kBusHz;
-      const u64 div = clk == 0 ? 1 : clk == 1 ? 16 : clk == 2 ? 256 : 9400;  // 3: the horizontal blank
-      return static_cast<u64>(ticks / static_cast<double>(div)) & 0xFFFF;
+    std::lock_guard<std::mutex> g(mu_);
+    switch ((addr >> 4) & 0xF) {
+      case 0: return timer_count(t, kernel_.now_ns());
+      case 1: return timers_[t].mode;
+      case 2: return timers_[t].comp;
+      default: return 0;
     }
-    if (reg == 1) return timer_mode_[t];
   }
   if (addr == kIntcStat) return kernel_.intc_stat();
   if (addr == kIntcMask) return kernel_.intc_mask();
   if (addr >= kSbus && addr < kSbus + 0x40) return iop_.sbus_read(addr - kSbus);
-  if (addr == kGsCsr) return kernel_.gs_csr() | 0x2B000000u;
+  if (addr >= kGsPriv && addr < kGsPriv + 0x2000) {
+    const u32 off = addr - kGsPriv;
+    u64 v = gs_.priv_read(off);
+    if (off == 0x1000) v = (v & ~0x2000ull & ~0x8ull) | (kernel_.gs_csr() & (0x2000u | 0x8u)) | 0x2B000000ull;
+    return v;
+  }
+  if (addr >= kVif1Regs && addr < kVif1Regs + 0x400) return vif1_.reg_read(addr - kVif1Regs);
+  if (addr >= kVu1Micro && addr < kVu1Micro + 0x4000) {
+    u64 v = 0;
+    std::memcpy(&v, vif1_.vu1_micro() + (addr - kVu1Micro), bytes);
+    return v;
+  }
+  if (addr >= kVu1Data && addr < kVu1Data + 0x4000) {
+    u64 v = 0;
+    std::memcpy(&v, vif1_.vu1_data() + (addr - kVu1Data), bytes);
+    return v;
+  }
+  if (addr == kGifRegs + 0x20) return 0;  // GIF_STAT: idle
   std::lock_guard<std::mutex> g(mu_);
+  if (log && !(addr >= 0x10008000 && addr < 0x1000F000)) std::fprintf(stderr, "[hw] read  0x%08x\n", addr);
   if (addr == kDStat) return dma_stat_;
+  if (addr == kDEnabler) return regs_.count(kDEnablew) ? regs_[kDEnablew] : 0x1201;
   const auto it = regs_.find(addr);
   return it == regs_.end() ? 0 : it->second;
 }
 
 void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
-  (void)bytes;
   const u32 v = static_cast<u32>(value);
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
-    if (((addr >> 4) & 0xF) == 1) timer_mode_[t] = v & ~(0x3u << 10);
+    const u64 now = kernel_.now_ns();
+    std::lock_guard<std::mutex> g(mu_);
+    Timer& tm = timers_[t];
+    if (log) std::fprintf(stderr, "[hw] timer %u reg 0x%x = 0x%x\n", t, (addr >> 4) & 0xF, v);
+    switch ((addr >> 4) & 0xF) {
+      case 0:
+        tm.base_count = v & 0xFFFF;
+        tm.base_ns = now;
+        break;
+      case 1: {
+        const u32 cur = timer_count(t, now);  // the counter keeps its value across a mode change
+        tm.base_count = cur;
+        tm.base_ns = now;
+        tm.mode = (v & ~0xC00u) | (tm.mode & 0xC00u & ~v);  // EQUF and OVFF clear when a one is written
+        break;
+      }
+      case 2:
+        tm.comp = v & 0xFFFF;
+        break;
+      default:
+        break;
+    }
     return;
   }
   if (addr == kIntcStat) {
@@ -70,41 +199,200 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
     iop_.sbus_write(addr - kSbus, v);
     return;
   }
-  if (addr == kGsCsr) {
-    kernel_.gs_csr_ack(v & 0x1F);
+  if (addr == 0x1000F180) {  // SIO_TXFIFO: the program's text output (printf)
+    sio_line_.push_back(static_cast<char>(v));
+    if (v == '\n' || sio_line_.size() > 400) {
+      std::fprintf(stderr, "[ee] %s%s", sio_line_.c_str(), v == '\n' ? "" : "\n");
+      sio_line_.clear();
+    }
+    return;
+  }
+  if (addr >= kGsPriv && addr < kGsPriv + 0x2000) {
+    const u32 off = addr - kGsPriv;
+    if (off == 0x1000) kernel_.gs_csr_ack(v & 0x8u);
+    gs_.priv_write(off, value);
+    gs_events();
+    return;
+  }
+  if (addr >= kVif1Regs && addr < kVif1Regs + 0x400) {
+    vif1_.reg_write(addr - kVif1Regs, v);
+    gs_events();
+    return;
+  }
+  if (addr >= kVu1Micro && addr < kVu1Micro + 0x4000) {
+    std::memcpy(vif1_.vu1_micro() + (addr - kVu1Micro), &value, bytes);
+    return;
+  }
+  if (addr >= kVu1Data && addr < kVu1Data + 0x4000) {
+    std::memcpy(vif1_.vu1_data() + (addr - kVu1Data), &value, bytes);
     return;
   }
   {
     std::lock_guard<std::mutex> g(mu_);
     if (addr == kDStat) {  // the low half is status (write one to clear), the high half the mask (write one to toggle)
-      dma_stat_ = ((dma_stat_ & ~(v & 0xFFFF)) ^ (v & 0xFFFF0000u)) ;
+      dma_stat_ = (dma_stat_ & ~(v & 0xFFFF)) ^ (v & 0xFFFF0000u);
       return;
     }
+    if (log && !(addr >= 0x10008000 && addr < 0x1000F000)) std::fprintf(stderr, "[hw] write 0x%08x = 0x%08x\n", addr, v);
     regs_[addr] = v;
   }
   const int ch = channel_of(addr);
   if (ch >= 0 && (addr & 0xFF) == 0 && (v & 0x100)) dma_start(static_cast<unsigned>(ch), addr & ~0xFFu);
 }
 
-void EeHardware::dma_start(unsigned channel, u32 base) {
-  u32 madr, qwc, sadr;
+Reg128 EeHardware::read128(u32 addr) { return Hardware::read128(addr); }
+
+void EeHardware::write128(u32 addr, const Reg128& v) {
+  if (addr >= kGifFifo && addr < kGifFifo + 0x1000) {
+    gif_.submit(3, v.b, 1);
+    gs_events();
+    return;
+  }
+  if (addr >= kVif1Fifo && addr < kVif1Fifo + 0x1000) {
+    vif1_.write(v.b, 1);
+    gs_events();
+    return;
+  }
+  if (addr >= kVif0Fifo && addr < kVif0Fifo + 0x1000) return;  // VU0 programs run in macro mode only
+  Hardware::write128(addr, v);
+}
+
+void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords) {
+  if (qwords == 0) return;
   {
     std::lock_guard<std::mutex> g(mu_);
+    dma_qwords_[channel] += qwords;
+  }
+  const u32 p = resolve(addr);
+  switch (channel) {
+    case 1:
+      vif1_.write(mem_.ptr(p, static_cast<std::size_t>(qwords) * 16), qwords);
+      break;
+    case 2:
+      gif_.submit(3, mem_.ptr(p, static_cast<std::size_t>(qwords) * 16), qwords);
+      break;
+    case 8:    // scratchpad to memory
+    case 9: {  // memory to scratchpad
+      u32 sadr;
+      {
+        std::lock_guard<std::mutex> g(mu_);
+        sadr = regs_[kChcr[channel] + 0x80];
+        regs_[kChcr[channel] + 0x80] = sadr + qwords * 16;
+      }
+      const std::size_t n = static_cast<std::size_t>(qwords) * 16;
+      const u32 spr = 0x70000000u | (sadr & 0x3FF0u);
+      if (channel == 9) std::memcpy(mem_.ptr(spr, n), mem_.ptr(p, n), n);
+      else std::memcpy(mem_.ptr(p, n), mem_.ptr(spr, n), n);
+      break;
+    }
+    default:  // VIF0, IPU: nothing listens
+      break;
+  }
+}
+
+u32 EeHardware::chain(unsigned channel, u32 base) {
+  u32 chcr, tadr;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    chcr = regs_[base];
+    tadr = regs_[base + 0x30];
+  }
+  const bool tte = (chcr & 0x40) != 0, tie = (chcr & 0x80) != 0;
+  u32 asr[2] = {0, 0};
+  int depth = 0;
+  u32 moved = 0;
+  try {
+  for (;;) {
+    const u32 t = resolve(tadr);
+    u64 tag;
+    std::memcpy(&tag, mem_.ptr(t, 8), 8);
+    const u32 qwc = static_cast<u32>(tag & 0xFFFF), id = static_cast<u32>((tag >> 28) & 7), addr = static_cast<u32>(tag >> 32);
+    const bool irq = ((tag >> 31) & 1) != 0;
+    if (log) std::fprintf(stderr, "[hw]   tag at 0x%08x: qwc %u id %u irq %d addr 0x%08x\n", tadr, qwc, id, irq ? 1 : 0, addr);
+    chcr = (chcr & 0xFFFFu) | static_cast<u32>(tag & 0xFFFF0000u);
+    if (tte) {
+      if (channel == 1) {
+        vif1_.write_words(mem_.ptr(t + 8, 8), 2);
+      } else {
+        dma_feed(channel, tadr, 1);
+        ++moved;
+      }
+    }
+    u32 data = tadr + 16, next = tadr + 16 + qwc * 16;
+    bool end = false;
+    switch (id) {
+      case 0: data = addr; end = true; break;                // refe
+      case 1: break;                                         // cnt
+      case 2: next = addr; break;                            // next
+      case 3: case 4: data = addr; next = tadr + 16; break;  // ref, refs
+      case 5:                                                // call
+        if (depth < 2) asr[depth++] = tadr + 16 + qwc * 16;
+        next = addr;
+        break;
+      case 6:  // ret
+        if (depth > 0) next = asr[--depth];
+        else end = true;
+        break;
+      default: end = true; break;  // end
+    }
+    if (log && channel == 1 && qwc) {
+      u32 w[4];
+      std::memcpy(w, mem_.ptr(resolve(data), 16), 16);
+      std::fprintf(stderr, "[hw]   vif1 data at 0x%08x (%u qw): %08x %08x %08x %08x\n", data, qwc, w[0], w[1], w[2], w[3]);
+    }
+    dma_feed(channel, data, qwc);
+    moved += qwc;
+    tadr = next;
+    if (end || (irq && tie)) break;
+  }
+  } catch (const Fault& e) {  // a tag or its data lies outside memory: the transfer stops with a bus error
+    std::fprintf(stderr, "[hw] DMA channel %u stopped by a bus error: %s\n", channel, e.what());
+  }
+  std::lock_guard<std::mutex> g(mu_);
+  regs_[base] = chcr;
+  regs_[base + 0x30] = tadr;
+  return moved;
+}
+
+void EeHardware::dma_start(unsigned channel, u32 base) {
+  u32 chcr, madr, qwc;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    ++dma_starts_[channel];
+    chcr = regs_[base];
     madr = regs_[base + 0x10];
     qwc = regs_[base + 0x20] & 0xFFFF;
-    sadr = regs_[base + 0x80];
-    regs_[base] &= ~0x100u;  // the transfer is over before anyone looks
-    dma_stat_ |= 1u << channel;
   }
-  if (channel == 8 || channel == 9) {  // scratchpad transfers, normal mode
-    const std::size_t n = static_cast<std::size_t>(qwc) * 16;
-    if (n) {
-      const u32 spr = 0x70000000u | (sadr & 0x3FF0);
-      if (channel == 9) std::memcpy(mem_.ptr(spr, n), mem_.ptr(madr, n), n);
-      else std::memcpy(mem_.ptr(madr, n), mem_.ptr(spr, n), n);
+  if (log) {
+    u32 tadr;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      tadr = regs_[base + 0x30];
     }
+    std::fprintf(stderr, "[hw] dma %u start chcr 0x%08x madr 0x%08x qwc 0x%x tadr 0x%08x\n", channel, chcr, madr, qwc, tadr);
   }
-  if (channel != 5 && channel != 6) kernel_.raise_dmac(channel);
+  u32 moved_qwords = 0;
+  if (channel != 5 && channel != 6) {  // the SIF channels are the IOP layer's business
+    if (((chcr >> 2) & 3) == 1) {
+      moved_qwords = chain(channel, base);
+    } else {
+      dma_feed(channel, madr, qwc);
+      moved_qwords = qwc;
+      std::lock_guard<std::mutex> g(mu_);
+      regs_[base + 0x10] = madr + qwc * 16;
+      regs_[base + 0x20] = 0;
+    }
+    gs_events();
+  }
+  if (channel == 5 || channel == 6) {
+    std::lock_guard<std::mutex> g(mu_);
+    regs_[base] &= ~0x100u;
+    dma_stat_ |= 1u << channel;
+    return;
+  }
+  const u64 now = kernel_.now_ns();
+  std::lock_guard<std::mutex> g(mu_);
+  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base});
 }
 
 }  // namespace ps2rt

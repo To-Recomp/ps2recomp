@@ -29,7 +29,7 @@ bool Disc::open(const std::string& path) {
   file_.read(reinterpret_cast<char*>(pvd), kSector);
   if (!file_ || pvd[0] != 1 || std::memcmp(pvd + 1, "CD001", 5) != 0) return false;
   label_.assign(reinterpret_cast<char*>(pvd + 40), 32);
-  while (!label_.empty() && label_.back() == ' ') label_.pop_back();
+  while (!label_.empty() && (label_.back() == ' ' || label_.back() == '\0')) label_.pop_back();
   root_.lsn = le32(pvd + 156 + 2);
   root_.size = le32(pvd + 156 + 10);
   root_.directory = true;

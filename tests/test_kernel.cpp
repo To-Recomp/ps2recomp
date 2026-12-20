@@ -432,8 +432,20 @@ void test_dispatch_lock() {
 
 }  // namespace
 
+// ChangeThreadPriority returns the priority the thread had, which programs pass back to undo a temporary change.
+void test_change_priority_returns_old() {
+  Env e;
+  e.kernel->run([](Cpu& c) {
+    CHECK(sys(c, CHANGE_PRIORITY, 0, 5) == 1);   // main starts at priority 1
+    CHECK(sys(c, CHANGE_PRIORITY, 0, 9) == 5);
+    CHECK(sys(c, CHANGE_PRIORITY, 0, 200) == ke::kIllegalPriority);
+    CHECK(sys(c, CHANGE_PRIORITY, 0, 1) == 9);
+  });
+}
+
 int main() {
   test_priorities();
+  test_change_priority_returns_old();
   test_equal_priority_round_robin();
   test_sleep_wakeup();
   test_suspend_resume();

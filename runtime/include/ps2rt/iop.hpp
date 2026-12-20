@@ -64,7 +64,9 @@ public:
   Disc* disc() { return disc_; }
   u8* ram(u32 addr, u32 len);  // host pointer into IOP RAM; nullptr when out of range
   u32 alloc(u32 size);         // IOP heap, 0 when exhausted
+  u32 free_memory() const;     // bytes left in the IOP heap
   u64 now_ns() { return kernel_ ? kernel_->now_ns() : 0; }
+  std::string describe();  // queue lengths and the state of the command channel, for diagnostics
   void set_log(bool on) { log_ = on; }
   bool log_enabled() const { return log_; }
   void log(const char* fmt, ...);

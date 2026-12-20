@@ -46,6 +46,16 @@ if(BUILD_TESTING)
   target_link_libraries(ps2rt_kernel_tests PRIVATE ps2rt)
   add_test(NAME ps2rt_kernel_tests COMMAND ps2rt_kernel_tests)
 
+  add_executable(ps2rt_iop_tests tests/test_iop.cpp)
+  target_link_libraries(ps2rt_iop_tests PRIVATE ps2rt)
+  add_test(NAME ps2rt_iop_tests COMMAND ps2rt_iop_tests)
+  add_executable(ps2rt_gs_tests tests/test_gs.cpp)
+  target_link_libraries(ps2rt_gs_tests PRIVATE ps2rt)
+  add_test(NAME ps2rt_gs_tests COMMAND ps2rt_gs_tests)
+  add_executable(ps2rt_vu1_tests tests/test_vu1.cpp)
+  target_link_libraries(ps2rt_vu1_tests PRIVATE ps2rt)
+  add_test(NAME ps2rt_vu1_tests COMMAND ps2rt_vu1_tests)
+
   # End to end: build a synthetic executable, translate it with ps2-gen, compile the result against ps2rt and run it.
   set(E2E_DIR ${CMAKE_CURRENT_BINARY_DIR}/e2e)
   add_executable(e2e_program tests/e2e_program.cpp)

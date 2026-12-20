@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GS drawing: vertex queue, primitive set-up, rasterization and the per-pixel pipeline (texture, fog, tests, blend, dither, write).
+//
+// Conventions (document of what this software GS does, in the terms of the GS manual):
+//  * Vertex coordinates are 12.4 fixed point. XYOFFSET is subtracted, the result is in 1/16 pixel units. Pixel (ix, iy) covers the
+//    square [ix, ix+1) x [iy, iy+1) and is sampled at its centre (ix + 0.5, iy + 0.5), i.e. at 12.4 coordinate 16*ix + 8.
+//  * Triangles: a pixel is drawn when its centre is inside; a centre exactly on an edge is drawn only for top and left edges (top:
+//    horizontal edge with the interior below it, left: edge with the interior to its right), so shared edges are drawn exactly once.
+//    Degenerate (zero area) triangles are not drawn. Attributes are interpolated at the pixel centre (exact plane equations in double
+//    precision), colours and fog are truncated to 8 bits, Z is truncated to an integer and clamped to the Z format range.
+//  * Sprites cover the pixels whose centre lies in [min, max) in both axes. Colour, fog and Z come from the second vertex, texture
+//    coordinates are linear between the two vertices.
+//  * Lines are one pixel wide and drawn with a DDA along the major axis: the pixels of the major axis from floor(start) up to but
+//    excluding floor(end) (a single pixel when both are equal), the minor coordinate floor()ed at the pixel centre. Points cover
+//    pixel (floor(x), floor(y)). AA1 (antialiasing) is ignored: primitives are drawn as if AA1 were 0.
+//  * Flat shading (IIP=0) takes colour and fog from the last vertex of the primitive.
+//  * Texture: texel i covers [i, i+1) in texture space; nearest takes floor(u). Bilinear takes the four texels around u - 0.5 with the
+//    fraction quantized to 1/16 (the weights are 4 bit). TEX1.MMAG/MMIN select nearest or linear (mipmap minification modes use their
+//    base filter on mipmap level 0: MIPMAP selection is NOT implemented, level 0 is always sampled). LOD for the mag/min decision is
+//    log2(1/|Q|) * 2^L + K (LCM=0, STQ) or K (LCM=1 or FST); LOD > 0 is minification.
+//  * Fog: Cv = (C*F + FOGCOL*(256-F)) >> 8. Alpha blend: Cv = ((A-B)*C >> 7) + D. FBMSK on 16-bit frames: the 32-bit mask is
+//    interpreted in RGBA8888 and reduced bit-wise to RGBA5551. A frame/Z buffer with ZTE=0 is treated as ZTST=ALWAYS.
+//  * PSMCT24/PSMZ24 destinations read back with alpha 0x80; their top byte is never modified.
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+#include "gs_impl.hpp"
+
+namespace ps2rt {
+
+using Impl = Gs::Impl;
+using u8 = std::uint8_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+using i32 = std::int32_t;
+using i64 = std::int64_t;
+
+namespace {
+inline u32 rd32(const u8* p) { u32 v; std::memcpy(&v, p, 4); return v; }
+inline u32 rd16(const u8* p) { std::uint16_t v; std::memcpy(&v, p, 2); return v; }
+inline void wr32(u8* p, u32 v) { std::memcpy(p, &v, 4); }
+inline void wr16(u8* p, u32 v) { std::uint16_t w = static_cast<std::uint16_t>(v); std::memcpy(p, &w, 2); }
+
+inline int ifloor(double x) {
+  if (!(x == x)) return 0;
+  if (x > 1e6) x = 1e6;
+  if (x < -1e6) x = -1e6;
+  return static_cast<int>(std::floor(x));
+}
+inline int to8(double c) {
+  if (!(c > 0)) return 0;
+  if (c >= 255.0) return 255;
+  return static_cast<int>(c + 1e-4);
+}
+inline i64 floor_div(i64 a, i64 b) { i64 q = a / b; return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q; }
+inline i64 ceil_div(i64 a, i64 b) { return -floor_div(-a, b); }
+inline u32 swap34(u32 i) { return (i & 0xE7u) | ((i & 8u) << 1) | ((i & 0x10u) >> 1); }
+
+inline u32 decode16(u32 v, u32 ta0, u32 ta1, bool aem) {
+  u32 a = (aem && (v & 0x7FFF) == 0) ? 0 : ((v & 0x8000) ? ta1 : ta0);
+  return ((v & 31u) << 3) | (((v >> 5) & 31u) << 11) | (((v >> 10) & 31u) << 19) | (a << 24);
+}
+inline u32 decode24(u32 v, u32 ta0, bool aem) {
+  u32 a = (aem && (v & 0xFFFFFF) == 0) ? 0 : ta0;
+  return (v & 0xFFFFFFu) | (a << 24);
+}
+}  // namespace
+
+struct Impl::Draw {
+  int type = 0;
+  bool iip = false, tme = false, fge = false, abe = false, fst = false;
+  int sx0 = 0, sx1 = 0, sy0 = 0, sy1 = 0;
+  i32 ofx = 0, ofy = 0;
+  // frame
+  int fpsm = 0, fbits = 32;
+  const gsmem::Fmt* ffmt = nullptr;
+  u32 fbp = 0, fbw = 0, fbmsk = 0, fba = 0;
+  // z
+  int zpsm = 0, zbits = 32, ztst = 1;
+  const gsmem::Fmt* zfmt = nullptr;
+  u32 zbp = 0, zmax = 0;
+  bool zmsk = false;
+  // tests
+  bool ate = false, date = false, datm = false;
+  int atst = 0, afail = 0;
+  u32 aref = 0;
+  // blend
+  int ba = 0, bb = 0, bc = 0, bd = 0;
+  int fix = 0;
+  bool pabe = false, colclamp = true, dthe = false;
+  int fogr = 0, fogg = 0, fogb = 0;
+  int dither[16] = {};
+  // texture
+  int tpsm = 0;
+  const gsmem::Fmt* tfmt = nullptr;
+  u32 tbp = 0, tbw = 0, csa = 0;
+  int tw = 1, th = 1;
+  bool tcc = false;
+  int tfx = 0;
+  int wms = 0, wmt = 0;
+  int minu = 0, maxu = 0, minv = 0, maxv = 0;
+  bool mag_lin = false, min_lin = false, filt_differs = false, lcm = false;
+  int lod_l = 0;
+  double lod_k = 0;
+  u32 ta0 = 0, ta1 = 0;
+  bool aem = false;
+};
+
+struct Impl::Frag {
+  int x = 0, y = 0;
+  u32 z = 0;
+  double r = 0, g = 0, b = 0, a = 0, f = 0;
+  double u = 0, v = 0, q = 1;
+};
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// CLUT
+
+void Impl::rebuild_clut() {
+  const u32 ta0 = static_cast<u32>(texa & 0xFF), ta1 = static_cast<u32>((texa >> 32) & 0xFF);
+  const bool aem = (texa >> 15) & 1;
+  for (int i = 0; i < 512; ++i) clut_rgba[i] = clut_is16[i] ? decode16(clut_raw[i], ta0, ta1, aem) : clut_raw[i];
+  clut_dirty = false;
+}
+
+void Impl::load_clut(const Context& c) {
+  const int psm = static_cast<int>((c.tex0 >> 20) & 0x3F);
+  const bool is4 = psm == gsmem::kT4 || psm == gsmem::kT4HL || psm == gsmem::kT4HH;
+  if (!(is4 || psm == gsmem::kT8 || psm == gsmem::kT8H)) return;
+  const u32 cld = static_cast<u32>(c.tex0 >> 61);
+  const u32 cbp = static_cast<u32>((c.tex0 >> 37) & 0x3FFF);
+  const int cpsm = static_cast<int>((c.tex0 >> 51) & 0xF);
+  const bool csm2 = (c.tex0 >> 55) & 1;
+  const u32 csa = static_cast<u32>((c.tex0 >> 56) & 0x1F);
+  switch (cld) {
+    case 0: return;
+    case 1: break;
+    case 2: cbp0 = cbp; break;
+    case 3: cbp1 = cbp; break;
+    case 4: if (cbp == cbp0) return; cbp0 = cbp; break;
+    case 5: if (cbp == cbp1) return; cbp1 = cbp; break;
+    default: return;
+  }
+  if (cpsm != gsmem::kCT32 && cpsm != gsmem::kCT16 && cpsm != gsmem::kCT16S) return;
+  const u32 n = is4 ? 16 : 256;
+  const u32 base = is4 ? csa * 16 : 0;
+  const u32 cbw = static_cast<u32>(texclut & 0x3F), cou = static_cast<u32>((texclut >> 6) & 0x3F), cov = static_cast<u32>((texclut >> 12) & 0x3FF);
+  for (u32 i = 0; i < n; ++i) {
+    u32 raw;
+    if (!csm2) {
+      u32 r = swap34(i);
+      raw = gsmem::read_pixel(vram, cpsm, cbp, 1, r & 15, r >> 4);
+    } else {
+      raw = gsmem::read_pixel(vram, cpsm, cbp, cbw, cou * 16 + i, cov);
+    }
+    u32 idx = (base + i) & 0x1FF;
+    clut_raw[idx] = raw;
+    clut_is16[idx] = cpsm != gsmem::kCT32;
+  }
+  clut_dirty = true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Texture fetch
+
+u32 Impl::tex_fetch(const Draw& d, int u, int v) const {
+  switch (d.wms) {
+    case 0: u &= d.tw - 1; break;
+    case 1: u = u < 0 ? 0 : (u > d.tw - 1 ? d.tw - 1 : u); break;
+    case 2: u = u < d.minu ? d.minu : (u > d.maxu ? d.maxu : u); break;
+    default: u = (u & d.minu) | d.maxu; break;
+  }
+  switch (d.wmt) {
+    case 0: v &= d.th - 1; break;
+    case 1: v = v < 0 ? 0 : (v > d.th - 1 ? d.th - 1 : v); break;
+    case 2: v = v < d.minv ? d.minv : (v > d.maxv ? d.maxv : v); break;
+    default: v = (v & d.minv) | d.maxv; break;
+  }
+  const u32 idx = gsmem::index_of(*d.tfmt, d.tbp, d.tbw, static_cast<u32>(u), static_cast<u32>(v));
+  switch (d.tpsm) {
+    case gsmem::kCT32: case gsmem::kZ32: return rd32(vram + idx * 4);
+    case gsmem::kCT24: case gsmem::kZ24: return decode24(rd32(vram + idx * 4), d.ta0, d.aem);
+    case gsmem::kCT16: case gsmem::kCT16S: case gsmem::kZ16: case gsmem::kZ16S: return decode16(rd16(vram + idx * 2), d.ta0, d.ta1, d.aem);
+    case gsmem::kT8: return clut_rgba[vram[idx]];
+    case gsmem::kT4: return clut_rgba[(d.csa * 16 + ((vram[idx >> 1] >> ((idx & 1) * 4)) & 0xF)) & 0x1FF];
+    case gsmem::kT8H: return clut_rgba[rd32(vram + idx * 4) >> 24];
+    case gsmem::kT4HL: return clut_rgba[(d.csa * 16 + ((rd32(vram + idx * 4) >> 24) & 0xF)) & 0x1FF];
+    case gsmem::kT4HH: return clut_rgba[(d.csa * 16 + (rd32(vram + idx * 4) >> 28)) & 0x1FF];
+    default: return 0;
+  }
+}
+
+u32 Impl::tex_sample(const Draw& d, double u, double v, bool linear) const {
+  if (!linear) return tex_fetch(d, ifloor(u), ifloor(v));
+  const int fu = ifloor(u * 16.0) - 8, fv = ifloor(v * 16.0) - 8;
+  const int u0 = fu >> 4, v0 = fv >> 4;
+  const int wu = fu & 15, wv = fv & 15;
+  const u32 c00 = tex_fetch(d, u0, v0), c10 = tex_fetch(d, u0 + 1, v0);
+  const u32 c01 = tex_fetch(d, u0, v0 + 1), c11 = tex_fetch(d, u0 + 1, v0 + 1);
+  u32 out = 0;
+  for (int sh = 0; sh < 32; sh += 8) {
+    int a = static_cast<int>((c00 >> sh) & 0xFF), b = static_cast<int>((c10 >> sh) & 0xFF);
+    int c = static_cast<int>((c01 >> sh) & 0xFF), e = static_cast<int>((c11 >> sh) & 0xFF);
+    int top = a * (16 - wu) + b * wu, bot = c * (16 - wu) + e * wu;
+    out |= static_cast<u32>((top * (16 - wv) + bot * wv) >> 8) << sh;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Pixel pipeline
+
+void Impl::pixel(const Draw& d, const Frag& f) {
+  const u32 x = static_cast<u32>(f.x), y = static_cast<u32>(f.y);
+  const u32 fidx = gsmem::index_of(*d.ffmt, d.fbp, d.fbw, x, y);
+  u8* fp = vram + static_cast<std::size_t>(fidx) * static_cast<std::size_t>(d.fbits / 8);
+  const bool f16 = d.fbits == 16;
+  const u32 old = f16 ? rd16(fp) : rd32(fp);
+
+  // dest alpha (DATE, blending)
+  u32 ad;
+  if (f16) ad = (old & 0x8000) ? 0x80 : 0;
+  else if (d.fpsm == gsmem::kCT24) ad = 0x80;
+  else ad = old >> 24;
+  if (d.date && static_cast<bool>(ad >> 7) != d.datm) return;
+
+  // Z test
+  u8* zp = nullptr;
+  u32 zraw = 0;
+  bool zread = d.ztst >= 2;
+  const bool zwrite_possible = !d.zmsk;
+  if (zread || zwrite_possible) {
+    const u32 zidx = gsmem::index_of(*d.zfmt, d.zbp, d.fbw, x, y);
+    zp = vram + static_cast<std::size_t>(zidx) * static_cast<std::size_t>(d.zbits / 8);
+    zraw = d.zbits == 16 ? rd16(zp) : rd32(zp);
+  }
+  if (d.ztst != 1) {
+    u32 zold = d.zpsm == gsmem::kZ24 ? (zraw & 0xFFFFFFu) : zraw;
+    bool pass = d.ztst == 2 ? f.z >= zold : (d.ztst == 3 ? f.z > zold : false);
+    if (!pass) return;
+  }
+
+  int r = to8(f.r), g = to8(f.g), b = to8(f.b), a = to8(f.a);
+  if (d.tme) {
+    bool lin = d.mag_lin;
+    if (d.filt_differs) {
+      double lod = d.lod_k;
+      if (!d.lcm && !d.fst) {
+        double q = std::fabs(f.q);
+        if (q > 0) lod = -std::log2(q) * static_cast<double>(1 << d.lod_l) + d.lod_k;
+      }
+      lin = lod > 0 ? d.min_lin : d.mag_lin;
+    }
+    const u32 t = tex_sample(d, f.u, f.v, lin);
+    const int tr = static_cast<int>(t & 0xFF), tg = static_cast<int>((t >> 8) & 0xFF), tb = static_cast<int>((t >> 16) & 0xFF), ta = static_cast<int>(t >> 24);
+    switch (d.tfx) {
+      case 0:
+        r = std::min(255, (tr * r) >> 7); g = std::min(255, (tg * g) >> 7); b = std::min(255, (tb * b) >> 7);
+        if (d.tcc) a = std::min(255, (ta * a) >> 7);
+        break;
+      case 1:
+        r = tr; g = tg; b = tb;
+        if (d.tcc) a = ta;
+        break;
+      case 2: case 3:
+        r = std::min(255, ((tr * r) >> 7) + a); g = std::min(255, ((tg * g) >> 7) + a); b = std::min(255, ((tb * b) >> 7) + a);
+        if (d.tcc) a = d.tfx == 2 ? std::min(255, ta + a) : ta;
+        break;
+    }
+  }
+  if (d.fge) {
+    const int F = to8(f.f);
+    r = (r * F + d.fogr * (256 - F)) >> 8;
+    g = (g * F + d.fogg * (256 - F)) >> 8;
+    b = (b * F + d.fogb * (256 - F)) >> 8;
+  }
+
+  // alpha test
+  bool wfb = true, wz = true, rgb_only = false;
+  if (d.ate) {
+    const u32 A = static_cast<u32>(a);
+    bool pass;
+    switch (d.atst) {
+      case 0: pass = false; break;
+      case 1: pass = true; break;
+      case 2: pass = A < d.aref; break;
+      case 3: pass = A <= d.aref; break;
+      case 4: pass = A == d.aref; break;
+      case 5: pass = A >= d.aref; break;
+      case 6: pass = A > d.aref; break;
+      default: pass = A != d.aref; break;
+    }
+    if (!pass) {
+      switch (d.afail) {
+        case 0: return;
+        case 1: wz = false; break;
+        case 2: wfb = false; break;
+        default: wz = false; rgb_only = true; break;
+      }
+    }
+  }
+
+  if (wfb) {
+    // destination colour for blending
+    if (d.abe && !(d.pabe && !(a & 0x80))) {
+      int cd[3];
+      if (f16) {
+        cd[0] = static_cast<int>(old & 31) << 3; cd[1] = static_cast<int>((old >> 5) & 31) << 3; cd[2] = static_cast<int>((old >> 10) & 31) << 3;
+      } else {
+        cd[0] = static_cast<int>(old & 0xFF); cd[1] = static_cast<int>((old >> 8) & 0xFF); cd[2] = static_cast<int>((old >> 16) & 0xFF);
+      }
+      const int cs[3] = {r, g, b};
+      int res[3];
+      const int C = d.bc == 0 ? a : (d.bc == 1 ? static_cast<int>(ad) : d.fix);
+      for (int k = 0; k < 3; ++k) {
+        int A = d.ba == 0 ? cs[k] : (d.ba == 1 ? cd[k] : 0);
+        int B = d.bb == 0 ? cs[k] : (d.bb == 1 ? cd[k] : 0);
+        int D = d.bd == 0 ? cs[k] : (d.bd == 1 ? cd[k] : 0);
+        int v = (((A - B) * C) >> 7) + D;
+        res[k] = d.colclamp ? (v < 0 ? 0 : (v > 255 ? 255 : v)) : (v & 0xFF);
+      }
+      r = res[0]; g = res[1]; b = res[2];
+    }
+    u32 val, wmask;
+    if (f16) {
+      if (d.dthe) {
+        const int dm = d.dither[((y & 3) << 2) | (x & 3)];
+        r = std::max(0, std::min(255, r + dm)); g = std::max(0, std::min(255, g + dm)); b = std::max(0, std::min(255, b + dm));
+      }
+      val = static_cast<u32>(r >> 3) | (static_cast<u32>(g >> 3) << 5) | (static_cast<u32>(b >> 3) << 10) | ((static_cast<u32>(a >> 7) | d.fba) << 15);
+      wmask = ((d.fbmsk >> 3) & 0x1F) | ((d.fbmsk >> 6) & 0x3E0) | ((d.fbmsk >> 9) & 0x7C00) | ((d.fbmsk >> 16) & 0x8000);
+      if (rgb_only) wmask |= 0x8000;
+      wr16(fp, (old & wmask) | (val & ~wmask));
+    } else {
+      val = static_cast<u32>(r) | (static_cast<u32>(g) << 8) | (static_cast<u32>(b) << 16) | ((static_cast<u32>(a) | (d.fba << 7)) << 24);
+      wmask = d.fbmsk;
+      if (d.fpsm == gsmem::kCT24 || rgb_only) wmask |= 0xFF000000u;
+      wr32(fp, (old & wmask) | (val & ~wmask));
+    }
+  }
+  if (wz && !d.zmsk) {
+    if (d.zbits == 16) wr16(zp, f.z);
+    else if (d.zpsm == gsmem::kZ24) wr32(zp, (zraw & 0xFF000000u) | (f.z & 0xFFFFFFu));
+    else wr32(zp, f.z);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Primitive set-up
+
+namespace {
+constexpr int kNA = 9;  // z, r, g, b, a, fog, u|s, v|t, q
+
+void vertex_attrs(const Impl::Draw& d, const Impl::Vtx& v, const Impl::Vtx& prov, double* a) {
+  const Impl::Vtx& c = d.iip ? v : prov;
+  a[0] = static_cast<double>(v.z);
+  a[1] = static_cast<double>(c.rgba & 0xFF);
+  a[2] = static_cast<double>((c.rgba >> 8) & 0xFF);
+  a[3] = static_cast<double>((c.rgba >> 16) & 0xFF);
+  a[4] = static_cast<double>(c.rgba >> 24);
+  a[5] = static_cast<double>(c.fog);
+  if (d.fst) {
+    a[6] = v.u / 16.0;
+    a[7] = v.v / 16.0;
+    a[8] = 1.0;
+  } else {
+    a[6] = v.s;
+    a[7] = v.t;
+    a[8] = v.q;
+  }
+}
+
+void to_frag(const Impl::Draw& d, const double* a, Impl::Frag& f) {
+  double z = a[0];
+  f.z = z <= 0 ? 0u : (z >= static_cast<double>(d.zmax) ? d.zmax : static_cast<u32>(z));
+  f.r = a[1]; f.g = a[2]; f.b = a[3]; f.a = a[4]; f.f = a[5];
+  if (d.tme) {
+    if (d.fst) {
+      f.u = a[6]; f.v = a[7]; f.q = 1;
+    } else {
+      f.q = a[8];
+      if (a[8] != 0) { f.u = a[6] / a[8] * d.tw; f.v = a[7] / a[8] * d.th; }
+      else { f.u = 0; f.v = 0; }
+    }
+  }
+}
+}  // namespace
+
+void Impl::draw_point(const Draw& d, const Vtx& v) {
+  const int x = static_cast<int>(floor_div(static_cast<i64>(v.x) - d.ofx, 16)), y = static_cast<int>(floor_div(static_cast<i64>(v.y) - d.ofy, 16));
+  if (x < d.sx0 || x > d.sx1 || y < d.sy0 || y > d.sy1) return;
+  double a[kNA];
+  vertex_attrs(d, v, v, a);
+  Frag f;
+  f.x = x; f.y = y;
+  to_frag(d, a, f);
+  pixel(d, f);
+}
+
+void Impl::draw_line(const Draw& d, const Vtx& va, const Vtx& vb) {
+  const double X0 = (static_cast<i64>(va.x) - d.ofx) / 16.0, Y0 = (static_cast<i64>(va.y) - d.ofy) / 16.0;
+  const double X1 = (static_cast<i64>(vb.x) - d.ofx) / 16.0, Y1 = (static_cast<i64>(vb.y) - d.ofy) / 16.0;
+  double A0[kNA], A1[kNA], A[kNA];
+  vertex_attrs(d, va, vb, A0);
+  vertex_attrs(d, vb, vb, A1);
+  const double dx = X1 - X0, dy = Y1 - Y0;
+  const bool xmajor = std::fabs(dx) >= std::fabs(dy);
+  const double p0 = xmajor ? X0 : Y0, p1 = xmajor ? X1 : Y1;
+  const int i0 = ifloor(p0), i1 = ifloor(p1);
+  const int step = p1 >= p0 ? 1 : -1;
+  int n = std::abs(i1 - i0);
+  if (n == 0) n = 1;
+  if (n > 4096) n = 4096;
+  for (int k = 0; k < n; ++k) {
+    const int i = i0 + step * k;
+    double t = p1 == p0 ? 0.0 : ((i + 0.5) - p0) / (p1 - p0);
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    const int m = ifloor(xmajor ? Y0 + t * dy : X0 + t * dx);
+    const int x = xmajor ? i : m, y = xmajor ? m : i;
+    if (x < d.sx0 || x > d.sx1 || y < d.sy0 || y > d.sy1) continue;
+    for (int j = 0; j < kNA; ++j) A[j] = A0[j] + (A1[j] - A0[j]) * t;
+    Frag f;
+    f.x = x; f.y = y;
+    to_frag(d, A, f);
+    pixel(d, f);
+  }
+}
+
+void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb) {
+  const i64 xa = static_cast<i64>(va.x) - d.ofx, ya = static_cast<i64>(va.y) - d.ofy;
+  const i64 xb = static_cast<i64>(vb.x) - d.ofx, yb = static_cast<i64>(vb.y) - d.ofy;
+  const i64 minx = std::min(xa, xb), maxx = std::max(xa, xb), miny = std::min(ya, yb), maxy = std::max(ya, yb);
+  // pixels whose centre 16*i+8 lies in [min, max)
+  const i64 ix0 = std::max<i64>(d.sx0, ceil_div(minx - 8, 16)), ix1 = std::min<i64>(d.sx1, ceil_div(maxx - 8, 16) - 1);
+  const i64 iy0 = std::max<i64>(d.sy0, ceil_div(miny - 8, 16)), iy1 = std::min<i64>(d.sy1, ceil_div(maxy - 8, 16) - 1);
+  if (ix0 > ix1 || iy0 > iy1) return;
+  double a[kNA];
+  vertex_attrs(d, vb, vb, a);
+  Frag f;
+  f.q = vb.q;
+  // texture coordinates at both vertices (texels)
+  double u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+  if (d.tme) {
+    if (d.fst) {
+      u0 = va.u / 16.0; v0 = va.v / 16.0; u1 = vb.u / 16.0; v1 = vb.v / 16.0;
+    } else {
+      if (va.q != 0) { u0 = va.s / va.q * d.tw; v0 = va.t / va.q * d.th; }
+      if (vb.q != 0) { u1 = vb.s / vb.q * d.tw; v1 = vb.t / vb.q * d.th; }
+    }
+  }
+  const double X0 = xa / 16.0, Y0 = ya / 16.0;
+  const double rw = xb != xa ? 16.0 / static_cast<double>(xb - xa) : 0.0, rh = yb != ya ? 16.0 / static_cast<double>(yb - ya) : 0.0;
+  Frag base;
+  to_frag(d, a, base);
+  base.q = vb.q;
+  for (i64 y = iy0; y <= iy1; ++y) {
+    const double tv = ((static_cast<double>(y) + 0.5) - Y0) * rh;
+    for (i64 x = ix0; x <= ix1; ++x) {
+      f = base;
+      f.x = static_cast<int>(x);
+      f.y = static_cast<int>(y);
+      if (d.tme) {
+        const double tu = ((static_cast<double>(x) + 0.5) - X0) * rw;
+        f.u = u0 + (u1 - u0) * tu;
+        f.v = v0 + (v1 - v0) * tv;
+      }
+      pixel(d, f);
+    }
+  }
+}
+
+void Impl::draw_triangle(const Draw& d, const Vtx& va, const Vtx& vb, const Vtx& vc) {
+  const Vtx* v[3] = {&va, &vb, &vc};
+  i64 X[3], Y[3];
+  for (int i = 0; i < 3; ++i) { X[i] = static_cast<i64>(v[i]->x) - d.ofx; Y[i] = static_cast<i64>(v[i]->y) - d.ofy; }
+  i64 den = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+  if (den == 0) return;
+  if (den < 0) {
+    std::swap(v[1], v[2]);
+    std::swap(X[1], X[2]);
+    std::swap(Y[1], Y[2]);
+    den = -den;
+  }
+  const i64 minx = std::min({X[0], X[1], X[2]}), maxx = std::max({X[0], X[1], X[2]});
+  const i64 miny = std::min({Y[0], Y[1], Y[2]}), maxy = std::max({Y[0], Y[1], Y[2]});
+  const i64 ix0 = std::max<i64>(d.sx0, ceil_div(minx - 8, 16)), ix1 = std::min<i64>(d.sx1, floor_div(maxx - 8, 16));
+  const i64 iy0 = std::max<i64>(d.sy0, ceil_div(miny - 8, 16)), iy1 = std::min<i64>(d.sy1, floor_div(maxy - 8, 16));
+  if (ix0 > ix1 || iy0 > iy1) return;
+
+  // edge functions (exact, integer): e_k is zero on the edge opposite to vertex k and positive inside
+  struct Edge { i64 row, pix, stepx, stepy; } e[3];
+  const int ea[3] = {1, 2, 0}, eb[3] = {2, 0, 1};
+  const i64 px0 = ix0 * 16 + 8, py0 = iy0 * 16 + 8;
+  for (int k = 0; k < 3; ++k) {
+    const int a = ea[k], b = eb[k];
+    const i64 dx = X[b] - X[a], dy = Y[b] - Y[a];
+    const bool tl = dy < 0 || (dy == 0 && dx > 0);
+    e[k].row = dx * (py0 - Y[a]) - dy * (px0 - X[a]) + (tl ? 0 : -1);
+    e[k].stepx = -dy * 16;
+    e[k].stepy = dx * 16;
+  }
+
+  // attribute planes
+  double av[3][kNA];
+  vertex_attrs(d, *v[0], vc, av[0]);
+  vertex_attrs(d, *v[1], vc, av[1]);
+  vertex_attrs(d, *v[2], vc, av[2]);
+  const int na = d.tme ? (d.fst ? 8 : 9) : 6;
+  const double Dd = static_cast<double>(den) / 256.0;
+  const double X0 = X[0] / 16.0, Y0 = Y[0] / 16.0, X1 = X[1] / 16.0, Y1 = Y[1] / 16.0, X2 = X[2] / 16.0, Y2 = Y[2] / 16.0;
+  double dadx[kNA], dady[kNA], rowv[kNA], cur[kNA];
+  const double cx0 = static_cast<double>(ix0) + 0.5, cy0 = static_cast<double>(iy0) + 0.5;
+  for (int k = 0; k < na; ++k) {
+    const double d1 = av[1][k] - av[0][k], d2 = av[2][k] - av[0][k];
+    dadx[k] = (d1 * (Y2 - Y0) - d2 * (Y1 - Y0)) / Dd;
+    dady[k] = (d2 * (X1 - X0) - d1 * (X2 - X0)) / Dd;
+    rowv[k] = av[0][k] + dadx[k] * (cx0 - X0) + dady[k] * (cy0 - Y0);
+  }
+  for (int k = na; k < kNA; ++k) { dadx[k] = dady[k] = 0; rowv[k] = av[0][k]; }
+
+  Frag f;
+  i64 r0 = e[0].row, r1 = e[1].row, r2 = e[2].row;
+  for (i64 y = iy0; y <= iy1; ++y) {
+    i64 e0 = r0, e1 = r1, e2 = r2;
+    std::memcpy(cur, rowv, sizeof cur);
+    for (i64 x = ix0; x <= ix1; ++x) {
+      if ((e0 | e1 | e2) >= 0) {
+        f.x = static_cast<int>(x);
+        f.y = static_cast<int>(y);
+        to_frag(d, cur, f);
+        pixel(d, f);
+      }
+      e0 += e[0].stepx; e1 += e[1].stepx; e2 += e[2].stepx;
+      for (int k = 0; k < na; ++k) cur[k] += dadx[k];
+    }
+    r0 += e[0].stepy; r1 += e[1].stepy; r2 += e[2].stepy;
+    for (int k = 0; k < na; ++k) rowv[k] += dady[k];
+  }
+}
+
+void Impl::kick(u64 v, bool has_f, bool do_kick) {
+  Vtx t;
+  t.x = static_cast<i32>(v & 0xFFFF);
+  t.y = static_cast<i32>((v >> 16) & 0xFFFF);
+  if (has_f) {
+    t.z = static_cast<u32>((v >> 32) & 0xFFFFFF);
+    t.fog = static_cast<u32>(v >> 56);
+  } else {
+    t.z = static_cast<u32>(v >> 32);
+    t.fog = static_cast<u32>(fog >> 56);
+  }
+  t.rgba = rgba;
+  std::memcpy(&t.s, &s_bits, 4);
+  std::memcpy(&t.t, &t_bits, 4);
+  std::memcpy(&t.q, &q_bits, 4);
+  t.u = static_cast<u32>(uv & 0x3FFF);
+  t.v = static_cast<u32>((uv >> 16) & 0x3FFF);
+
+  const int type = static_cast<int>(prim & 7);
+  if (type == 7) { vn = 0; return; }
+  if (vn == 3) { vq[0] = vq[1]; vq[1] = vq[2]; vn = 2; }
+  vq[vn++] = t;
+  if (!do_kick) return;
+  static const int need[7] = {1, 2, 2, 3, 3, 3, 2};
+  if (vn < need[type]) return;
+  draw_primitive();
+  switch (type) {
+    case 2: vq[0] = vq[vn - 1]; vn = 1; break;
+    case 4: vq[0] = vq[1]; vq[1] = vq[2]; vn = 2; break;
+    case 5: vq[1] = vq[2]; vn = 2; break;
+    default: vn = 0; break;
+  }
+}
+
+void Impl::draw_primitive() {
+  Draw d;
+  const u64 attr = (prmodecont & 1) ? prim : prmode;
+  d.type = static_cast<int>(prim & 7);
+  d.iip = (attr >> 3) & 1;
+  d.tme = (attr >> 4) & 1;
+  d.fge = (attr >> 5) & 1;
+  d.abe = (attr >> 6) & 1;
+  d.fst = (attr >> 8) & 1;
+  const Context& c = ctx[(attr >> 9) & 1];
+
+  d.sx0 = static_cast<int>(c.scissor & 0x7FF);
+  d.sx1 = static_cast<int>((c.scissor >> 16) & 0x7FF);
+  d.sy0 = static_cast<int>((c.scissor >> 32) & 0x7FF);
+  d.sy1 = static_cast<int>((c.scissor >> 48) & 0x7FF);
+  d.ofx = static_cast<i32>(c.xyoffset & 0xFFFF);
+  d.ofy = static_cast<i32>((c.xyoffset >> 32) & 0xFFFF);
+
+  d.fpsm = static_cast<int>((c.frame >> 24) & 0x3F);
+  if (d.fpsm != gsmem::kCT32 && d.fpsm != gsmem::kCT24 && d.fpsm != gsmem::kCT16 && d.fpsm != gsmem::kCT16S) return;
+  d.fbits = (d.fpsm == gsmem::kCT16 || d.fpsm == gsmem::kCT16S) ? 16 : 32;
+  d.ffmt = &gsmem::fmt_of(d.fpsm);
+  d.fbp = static_cast<u32>(c.frame & 0x1FF) * 32;
+  d.fbw = static_cast<u32>((c.frame >> 16) & 0x3F);
+  d.fbmsk = static_cast<u32>(c.frame >> 32);
+  d.fba = static_cast<u32>(c.fba & 1);
+
+  d.zpsm = 0x30 | static_cast<int>((c.zbuf >> 24) & 0xF);
+  if (d.zpsm != gsmem::kZ32 && d.zpsm != gsmem::kZ24 && d.zpsm != gsmem::kZ16 && d.zpsm != gsmem::kZ16S) return;
+  d.zbits = (d.zpsm == gsmem::kZ16 || d.zpsm == gsmem::kZ16S) ? 16 : 32;
+  d.zfmt = &gsmem::fmt_of(d.zpsm);
+  d.zbp = static_cast<u32>(c.zbuf & 0x1FF) * 32;
+  d.zmsk = (c.zbuf >> 32) & 1;
+  d.zmax = d.zbits == 16 ? 0xFFFFu : (d.zpsm == gsmem::kZ24 ? 0xFFFFFFu : 0xFFFFFFFFu);
+
+  d.ate = c.test & 1;
+  d.atst = static_cast<int>((c.test >> 1) & 7);
+  d.aref = static_cast<u32>((c.test >> 4) & 0xFF);
+  d.afail = static_cast<int>((c.test >> 12) & 3);
+  d.date = (c.test >> 14) & 1;
+  d.datm = (c.test >> 15) & 1;
+  d.ztst = ((c.test >> 16) & 1) ? static_cast<int>((c.test >> 17) & 3) : 1;
+
+  d.ba = static_cast<int>(c.alpha & 3);
+  d.bb = static_cast<int>((c.alpha >> 2) & 3);
+  d.bc = static_cast<int>((c.alpha >> 4) & 3);
+  d.bd = static_cast<int>((c.alpha >> 6) & 3);
+  d.fix = static_cast<int>((c.alpha >> 32) & 0xFF);
+  d.pabe = pabe;
+  d.colclamp = colclamp;
+  d.dthe = dthe && d.fbits == 16;
+  d.fogr = static_cast<int>(fogcol & 0xFF);
+  d.fogg = static_cast<int>((fogcol >> 8) & 0xFF);
+  d.fogb = static_cast<int>((fogcol >> 16) & 0xFF);
+  if (d.dthe)
+    for (int i = 0; i < 16; ++i) {
+      int m = static_cast<int>((dimx >> (i * 4)) & 7);
+      d.dither[i] = m >= 4 ? m - 8 : m;
+    }
+
+  if (d.tme) {
+    d.tpsm = static_cast<int>((c.tex0 >> 20) & 0x3F);
+    if (!gsmem::psm_valid(d.tpsm)) return;
+    d.tfmt = &gsmem::fmt_of(d.tpsm);
+    d.tbp = static_cast<u32>(c.tex0 & 0x3FFF);
+    d.tbw = static_cast<u32>((c.tex0 >> 14) & 0x3F);
+    d.tw = 1 << std::min<int>(10, static_cast<int>((c.tex0 >> 26) & 0xF));
+    d.th = 1 << std::min<int>(10, static_cast<int>((c.tex0 >> 30) & 0xF));
+    d.tcc = (c.tex0 >> 34) & 1;
+    d.tfx = static_cast<int>((c.tex0 >> 35) & 3);
+    d.csa = static_cast<u32>((c.tex0 >> 56) & 0x1F);
+    d.wms = static_cast<int>(c.clamp & 3);
+    d.wmt = static_cast<int>((c.clamp >> 2) & 3);
+    d.minu = static_cast<int>((c.clamp >> 4) & 0x3FF);
+    d.maxu = static_cast<int>((c.clamp >> 14) & 0x3FF);
+    d.minv = static_cast<int>((c.clamp >> 24) & 0x3FF);
+    d.maxv = static_cast<int>((c.clamp >> 34) & 0x3FF);
+    d.lcm = c.tex1 & 1;
+    d.lod_l = static_cast<int>((c.tex1 >> 19) & 3);
+    int k = static_cast<int>((c.tex1 >> 32) & 0xFFF);
+    if (k & 0x800) k -= 0x1000;
+    d.lod_k = k / 16.0;
+    const int mmag = static_cast<int>((c.tex1 >> 5) & 1), mmin = static_cast<int>((c.tex1 >> 6) & 7);
+    d.mag_lin = mmag == 1;
+    d.min_lin = mmin == 1 || mmin >= 4;
+    d.filt_differs = d.mag_lin != d.min_lin;
+    d.ta0 = static_cast<u32>(texa & 0xFF);
+    d.ta1 = static_cast<u32>((texa >> 32) & 0xFF);
+    d.aem = (texa >> 15) & 1;
+    if (clut_dirty) rebuild_clut();
+  }
+
+  const Vtx* q = vq;
+  switch (d.type) {
+    case 0: draw_point(d, q[vn - 1]); break;
+    case 1: case 2: draw_line(d, q[vn - 2], q[vn - 1]); break;
+    case 3: case 4: case 5: draw_triangle(d, q[vn - 3], q[vn - 2], q[vn - 1]); break;
+    case 6: draw_sprite(d, q[vn - 2], q[vn - 1]); break;
+    default: break;
+  }
+}
+
+}  // namespace ps2rt

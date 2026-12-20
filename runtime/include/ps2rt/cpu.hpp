@@ -47,6 +47,9 @@ public:
   virtual ~Hardware() = default;
   virtual u64 read(u32 addr, unsigned bytes);
   virtual void write(u32 addr, unsigned bytes, u64 value);
+  // Quadword accesses (lq/sq): FIFOs such as the GIF's take them whole. The default is two 64-bit accesses.
+  virtual Reg128 read128(u32 addr);
+  virtual void write128(u32 addr, const Reg128& value);
 };
 
 class Memory {
