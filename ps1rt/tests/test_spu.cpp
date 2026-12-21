@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -705,6 +706,8 @@ void test_thread_safety() {
     while (!done) {
       t.s.render(buf.data(), 512);
       frames += 512;
+      // A real audio callback runs once per buffer period; spinning here would starve the writer on the (unfair) chip mutex.
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
   });
   for (int i = 0; i < 20000; ++i) {

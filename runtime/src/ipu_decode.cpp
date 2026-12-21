@@ -91,7 +91,7 @@ constexpr u32 kCtrlAs = 1u << 20, kCtrlIvf = 1u << 21, kCtrlQst = 1u << 22, kCtr
 
 }  // namespace
 
-unsigned Ipu::quant_scale(unsigned code) const { return (ctrl_ & kCtrlQst) ? ipu_detail::kNonlinearQuant[code & 31] : (code & 31) * 2; }
+unsigned Ipu::quant_scale(unsigned code) const { return (ctrl_ & kCtrlQst) ? ipu_detail::kNonlinearQuant[code & 31] : (code & 31) * ((ctrl_ & kCtrlMp1) ? 1 : 2); }
 
 void Ipu::reset_dc_predictors() {
   const s32 v = 128 << ((ctrl_ >> 16) & 3);  // 1 << (7 + intra_dc_precision)

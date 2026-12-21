@@ -4,7 +4,7 @@ Static recompilation of PlayStation 2 games (Emotion Engine, R5900): an ELF load
 
 `identify_sdk` names the Sony SDK functions of an executable from two kinds of evidence (see `docs/adr/0001`): kernel syscall wrappers (`addiu v1,zero,N; syscall; jr ra; nop`, named from the public ps2sdk numbering, `src/syscall_table.inc`) SIF RPC binds (the function called as `sceSifBindRpc(client, 0x8000xxxx, 0)` is found by its call sites; a function that binds the id of an SDK server (pad, mc, cdvd, mtap, fileio, iopheap, loadfile) belongs to that library) SIF RPC commands (a function that calls `sceSifCallRpc` on a bound client is named by the server and command number, from `src/rpc_table.inc`, which `tools/gen_rpc_table.py` generates from the public ps2sdk sources) and library strings (`sceMtapPortOpen: rpc error` names the function that prints it; `libpad: ...`, `SceStdioReadSema`, `Libcdvd ...` tag its library). Each result carries its reason. Library functions without such evidence stay unnamed.
 
-Status: a game boots on it. Tales of Symphonia (PS2, Japan) mounts its nine archives, runs its start-up and its own IOP sound modules, shows its menus and 3D models and takes controller input. Not working yet: the video of its movies (the IPU decodes MPEG-2 in the tests, but the movie player of that game never feeds it), sound output has not been heard (the sound chip is emulated, no voice is keyed in the first minutes of the game), speed is 10 to 17 frames per second in heavy scenes. See Limits.
+Status: a game plays on it. Tales of Symphonia (PS2, Japan) mounts its nine archives, runs its start-up and its own IOP sound modules, plays its logos and its opening movies (MPEG-1 through the IPU, with sound), shows the title screen and the option menus, starts a new game and runs the first story scene (the Iselia classroom: 3D scenes, dialogue boxes, voices and music), takes controller input and keeps a virtual memory card. Not verified: battles, the world map, saving and loading, anything after the first scene. Known defects: the movies show a fine blocky pattern that the reference decoder does not (the cause is not found; the IPU itself matches a reference decoder), speed is 10 to 17 frames per second in heavy scenes. See Limits.
 
 ## What it does
 
@@ -59,7 +59,7 @@ kernel.run([&](ps2rt::Cpu& c) { ps2rt::call(c, entry); });
 | SPU2 | `spu2*.cpp` | ADPCM voices, ADSR, mixing and reverb, DMA, interrupts; its output goes to the sound device |
 | GS | `gs*.cpp`, `gif.cpp` | a software rasterizer on a thread of its own behind the GIF; textured blits are batched and drawn on several threads |
 | VIF1 / VU1 | `vif1*.cpp`, `vu1*.cpp` | unpack, MPG/MSCAL, XGKICK, the VU1 micro program interpreter |
-| IPU | `ipu*.cpp` | MPEG-2 macroblock decoding, CSC, FIFOs, DMA channels 3 and 4 |
+| IPU | `ipu*.cpp` | MPEG-1/2 macroblock decoding, CSC, FIFOs, DMA channels 3 and 4 (the channel 4 registers follow the transfer; it stops on STR=0 and resumes mid-tag) |
 | Front-end | `frontend/` | SDL2 window, game controller and keyboard, sound device (optional, `-DPS2RT_FETCH_SDL=ON` downloads SDL2) |
 
 ## Build and test
@@ -79,6 +79,7 @@ The generated project builds a `game_run` target (when `ps2recomp` is part of th
 ```
 game_run <executable.elf> --iso GAME.ISO [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen]
          [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD]
+         [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png]
          [--trace] [--trace-depth N] [--trace-first N] [--watch ADDR] [--watch-mem ADDR] [--profile] [--profile-thread N]
          [--iop-log] [--iop-cpu-log] [--sys-log] [--hw-log] [--peek ADDR WORDS]
 ```

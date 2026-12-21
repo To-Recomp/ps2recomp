@@ -17,6 +17,8 @@
 
 namespace ps1rt {
 
+void register_core(KernelState&);
+
 struct Kernel::Impl : KernelState {
   using KernelState::KernelState;
 };

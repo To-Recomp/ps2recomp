@@ -443,6 +443,17 @@ Gs::u8* Gs::vram() {
   return vram_.data();
 }
 
+void Gs::read_image(int psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& rgba) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  rgba.assign(static_cast<std::size_t>(w) * h, 0);
+  for (u32 j = 0; j < h; ++j)
+    for (u32 i = 0; i < w; ++i) {
+      u32 alpha;
+      rgba[static_cast<std::size_t>(j) * w + i] = 0xFF000000u | expand_pixel(vram_.data(), psm, bp, bw, x + i, y + j, alpha);
+    }
+}
+
 bool Gs::read_frame(Frame& out) {
   std::lock_guard<std::recursive_mutex> g(mu_);
   return impl_->frame_compose(out);

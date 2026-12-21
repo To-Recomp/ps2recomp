@@ -737,6 +737,7 @@ void test_display(Fixture& f) {
   f.gp1(0x08000000 | 1 | 4 | 0x20);
   CHECK(f.g.display(img, w, h));
   CHECK_EQ(h, 480);
+  std::fputs("png step 12\n", stderr);
   f.gp1(0x03000001);
   CHECK(!f.g.display(img, w, h));
 }
@@ -766,7 +767,9 @@ void test_png(Fixture& f) {
   std::ifstream in(path, std::ios::binary);
   std::vector<unsigned char> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   const unsigned char sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+  std::fprintf(stderr, "png %s: %zu bytes\n", path.c_str(), b.size());
   CHECK(b.size() > 8);
+  if (b.size() <= 8) return;
   bool sig_ok = b.size() > 8;
   for (int i = 0; i < 8 && sig_ok; ++i) sig_ok = b[i] == sig[i];
   CHECK(sig_ok);
@@ -789,9 +792,11 @@ void test_png(Fixture& f) {
     if (order.compare(order.size() - 4, 4, "IDAT") == 0) idat.insert(idat.end(), b.begin() + o + 8, b.begin() + o + 8 + len);
     o += 12 + len;
   }
+  std::fputs("png step 0\n", stderr);
   CHECK(crc_ok);
   CHECK(order == "IHDRIDATIEND");
   CHECK_EQ(o, b.size());
+  std::fputs("png step 1\n", stderr);
   // Inflate the stored blocks and check the first pixel and the Adler-32.
   std::vector<unsigned char> raw;
   size_t z = 2;
@@ -804,39 +809,50 @@ void test_png(Fixture& f) {
     z += 5 + n;
     if (last) break;
   }
+  std::fputs("png step 2\n", stderr);
   CHECK_EQ(raw.size(), 240u * (1 + 3 * 320));
   CHECK_EQ(raw[0], 0);
   CHECK_EQ(raw[1], (0xe0 >> 3) << 3 | (0xe0 >> 3) >> 2);  // R byte of the 0x3070e0 fill colour (R is the low byte)
   u32 a = 1, bb = 0;
   for (unsigned char c : raw) { a = (a + c) % 65521; bb = (bb + a) % 65521; }
   CHECK_EQ(be32(idat, z), (bb << 16) | a);
+  std::fputs("png step 3\n", stderr);
+  in.close();
   std::remove(path.c_str());
 
   // Whole VRAM
   CHECK(f.g.save_png(tmp_path("ps1rt_gpu_test_vram.png"), true));
   std::ifstream in2(tmp_path("ps1rt_gpu_test_vram.png"), std::ios::binary);
   std::vector<unsigned char> b2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
+  std::fputs("png step 4\n", stderr);
+  std::fprintf(stderr, "vram png %zu bytes\n", b2.size());
   CHECK_EQ(be32(b2, 16), 1024);
+  std::fputs("png step 10\n", stderr);
   CHECK_EQ(be32(b2, 20), 512);
-  std::filesystem::remove(tmp_path("ps1rt_gpu_test_vram.png"));
+  std::fputs("png step 11\n", stderr);
+  in2.close();  // Windows cannot delete a file that is still open; the throwing overload would terminate the test
+  std::error_code ec;
+  std::filesystem::remove(tmp_path("ps1rt_gpu_test_vram.png"), ec);
   // Disabled display: nothing to save
   f.gp1(0x03000001);
+  std::fputs("png step 13\n", stderr);
   CHECK(!f.g.save_png(tmp_path("ps1rt_gpu_test_none.png")));
 }
 
 }  // namespace
 
 int main() {
-  { Fixture f; test_reset_and_status(f); }
-  { Fixture f; test_transfers(f); }
-  { Fixture f; test_flat_triangles(f); }
-  { Fixture f; test_gouraud(f); }
-  { Fixture f; test_rect_semi_mask_clip(f); }
-  { Fixture f; test_textures(f); }
-  { Fixture f; test_lines(f); }
-  { Fixture f; test_timing(f); }
-  { Fixture f; test_display(f); }
-  { Fixture f; test_png(f); }
+  std::setvbuf(stderr, nullptr, _IONBF, 0);
+  { std::fputs("test_reset_and_status\n", stderr); Fixture f; test_reset_and_status(f); }
+  { std::fputs("test_transfers\n", stderr); Fixture f; test_transfers(f); }
+  { std::fputs("test_flat_triangles\n", stderr); Fixture f; test_flat_triangles(f); }
+  { std::fputs("test_gouraud\n", stderr); Fixture f; test_gouraud(f); }
+  { std::fputs("test_rect_semi_mask_clip\n", stderr); Fixture f; test_rect_semi_mask_clip(f); }
+  { std::fputs("test_textures\n", stderr); Fixture f; test_textures(f); }
+  { std::fputs("test_lines\n", stderr); Fixture f; test_lines(f); }
+  { std::fputs("test_timing\n", stderr); Fixture f; test_timing(f); }
+  { std::fputs("test_display\n", stderr); Fixture f; test_display(f); }
+  { std::fputs("test_png\n", stderr); Fixture f; test_png(f); }
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

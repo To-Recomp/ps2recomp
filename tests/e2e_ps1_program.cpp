@@ -60,6 +60,15 @@ int main(int argc, char** argv) {
   a.nop();
   out(t3);
 
+  // 1b. Two branches in a row on a path that is never run (as in data the analysis took for code): the second one sits in the delay slot of
+  // the first, so control never reaches it as a branch; its target (inside another function) must not become a label of this one.
+  a.beq(zero, zero, "pair_end");
+  a.nop();
+  a.bgtz(t1, "pair_end");
+  a.bgtz(t1, "fact_done");
+  a.nop();
+  a.label("pair_end");
+
   // 2. Recursion; a jump table with a default; an indirect call; a tail call with an argument in the slot.
   a.jal("fact");
   a.addiu(a0, zero, 5);
