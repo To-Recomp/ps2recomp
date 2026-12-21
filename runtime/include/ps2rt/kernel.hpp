@@ -214,6 +214,15 @@ private:
   bool shutdown_ = false;
   bool done_ = false;
   bool in_interrupt_ = false;
+  // DECI2 (the host debug protocol): a program that sends text through a socket waits for the manager's events. There is no host
+  // behind it: every send is accepted at once and completes.
+  struct Deci2Socket {
+    u32 protocol = 0, opt = 0, handler = 0;
+    bool send_pending = false;
+    std::vector<std::uint8_t> sent;
+  };
+  std::map<u32, Deci2Socket> deci2_;
+  u32 next_deci2_ = 1;
   int exit_code_ = 0;
   std::string fault_;
   u32 heap_start_ = 0, heap_end_ = 0, stack_base_ = 0;
