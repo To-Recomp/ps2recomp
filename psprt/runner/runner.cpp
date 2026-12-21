@@ -293,6 +293,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
         audio_drain(m);
         wav.sync();
       }
+      if (std::getenv("PSPRT_DUMP_THREADS")) dump_threads();
       std::fprintf(stderr, "stopped after %llu frames (%llu cycles)\n", static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_cycles));
       std::fflush(stderr);
       std::_Exit(0);

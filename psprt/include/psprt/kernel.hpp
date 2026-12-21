@@ -37,6 +37,8 @@ void register_all_hle();
 
 // Blocks the current thread for the vertical blank (sceDisplayWaitVblank*).
 void wait_vblank(Cpu& c);
+// Prints every thread's state to stderr (debugging; the runner calls it at the frame limit when PSPRT_DUMP_THREADS is set).
+void dump_threads();
 // Called by the HLE after waking threads or signalling: switches to a more urgent ready thread now.
 void reschedule_if_needed(Cpu& c);
 

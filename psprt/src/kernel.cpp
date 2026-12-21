@@ -234,6 +234,14 @@ void wake(Thread* t, u32 result) {
 
 void request_reschedule() { g_need_resched = true; }
 
+void dump_threads() {
+  static const char* st[] = {"dormant", "ready", "running", "waiting", "dead"};
+  static const char* wt[] = {"-", "sleep", "delay", "sema", "evf", "thread-end", "vblank"};
+  for (auto& [id, t] : g_threads)
+    std::fprintf(stderr, "[thread] %04x %-16s entry %08x prio %02x %-8s wait %-10s obj %04x timed %d  ra=%08x sp=%08x\n", id, t->name.c_str(), t->entry, t->prio,
+                 st[static_cast<int>(t->state)], wt[static_cast<int>(t->wait)], t->wait_id, t->timed, t->cpu.r[31], t->cpu.r[29]);
+}
+
 void wait_vblank(Cpu& c) { block_current(c, WaitType::Vblank, 0, false, 0); }
 
 void kernel_tick(Cpu& c) {
