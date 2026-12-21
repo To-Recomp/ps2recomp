@@ -8,12 +8,15 @@
 //    the loaded value after it. The next instruction's own write to that register wins (the load result is dropped), a second load
 //    of the same register replaces the first one's result, and lwl/lwr read the register's pending value (their pair forwards).
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 #include "ps1rt/dispatch.hpp"
 #include "ps1rt/ops.hpp"
 
 namespace ps1rt {
+
+std::vector<PcSnapshot>* g_pc_trace = nullptr;  // every instruction the interpreter runs (PS1RT_DIFF_FUNC)
 
 void bad_code(Cpu&, u32 pc, const char* what) {
   std::fprintf(stderr, "ps1rt: %s at 0x%08x\n", what, pc);
@@ -166,6 +169,7 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
   pend_ = start;
   for (;;) {
     tick(c, 1);
+    if (__builtin_expect(g_pc_trace != nullptr, 0)) { PcSnapshot s; s.pc = pc; std::memcpy(s.r, c.r, sizeof s.r); g_pc_trace->push_back(s); }
     const u32 w = rd32(c, pc);
     const u32 op = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31, rd = (w >> 11) & 31;
     if (!is_control(w)) {

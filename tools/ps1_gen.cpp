@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ps1-gen: turns a PlayStation 1 executable into C++ that runs on the ps1rt library.
-//   ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]...
+//   ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--dispatch-calls] [--trace-blocks] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]...
 //   ps1-gen - <out-dir> --iso GAME.cue --config GAME.cfg
 // The second form reads the executable and the overlays named in the config from the player's disc image. Config lines (`#` starts a
 // comment):
@@ -59,7 +59,7 @@ void write_if_changed(const std::filesystem::path& p, const std::string& text) {
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fputs("usage: ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]...\n"
+      std::fputs("usage: ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--dispatch-calls] [--trace-blocks] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]...\n"
                  "       ps1-gen - <out-dir> --iso GAME.cue --config GAME.cfg\n", stderr);
       return 2;
     }
@@ -73,6 +73,8 @@ int main(int argc, char** argv) {
       if (a == "--namespace" && i + 1 < argc) opt.ns = argv[++i];
       else if (a == "--per-file" && i + 1 < argc) opt.instructions_per_file = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       else if (a == "--stats") stats = true;
+      else if (a == "--dispatch-calls") opt.dispatch_calls = true;
+      else if (a == "--trace-blocks") opt.trace_blocks = true;
       else if (a == "--base" && i + 1 < argc) { default_base = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0)); have_default_base = true; }
       else if (a == "--overlay" && i + 1 < argc) overlay_args.push_back(argv[++i]);
       else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
@@ -164,6 +166,8 @@ int main(int argc, char** argv) {
       GenOptions oo;
       oo.ns = "ov_" + o.name;
       oo.instructions_per_file = opt.instructions_per_file;
+      oo.dispatch_calls = opt.dispatch_calls;
+      oo.trace_blocks = opt.trace_blocks;
       oo.overlay_base = o.base;
       oo.overlay_size = static_cast<std::uint32_t>(o.bytes.size());
       GenStats os;

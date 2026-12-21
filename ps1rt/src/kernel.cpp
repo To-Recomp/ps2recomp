@@ -322,6 +322,16 @@ void KernelState::internal(Cpu& c, unsigned id) {
 
 void KernelState::fatal_exception(Cpu& c, const char* what, u32 pc, u32 code) {
   std::fprintf(stderr, "ps1rt: unresolved exception: %s (code 0x%x) at 0x%08x\n", what, code, pc);
+  static const char* const kNames[32] = {"zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+                                         "s0",   "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"};
+  for (int i = 0; i < 32; i += 4)
+    std::fprintf(stderr, "  %-4s %08x  %-4s %08x  %-4s %08x  %-4s %08x\n", kNames[i], c.r[i], kNames[i + 1], c.r[i + 1], kNames[i + 2], c.r[i + 2], kNames[i + 3], c.r[i + 3]);
+  if (const char* dump = std::getenv("PS1RT_CRASH_DUMP")) {  // debugging aid: main RAM at the moment of the fault
+    if (std::FILE* f = std::fopen(dump, "wb")) {
+      std::fwrite(c.m.ram.data(), 1, c.m.ram.size(), f);
+      std::fclose(f);
+    }
+  }
   ev_deliver(c, 0xf0000010u, 0x1000);  // what the BIOS does before locking up in SystemErrorUnresolvedException
   std::fflush(stderr);
   c.m.sio.flush();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cstring>
+#include <vector>
 
 #include "ps1rt/gte.hpp"
 #include "ps1rt/types.hpp"
@@ -68,9 +69,26 @@ PS1RT_RAM_OR_SCRATCH(rd16, u16, 2)
 PS1RT_RAM_OR_SCRATCH(rd32, u32, 4)
 #undef PS1RT_RAM_OR_SCRATCH
 
+// Debugging aid (PS1RT_DIFF_FUNC, dispatch.cpp): when set, every store to main RAM or the scratchpad is appended here.
+struct StoreRecord { u32 addr, value; u8 size; };
+extern std::vector<StoreRecord>* g_store_trace;
+struct PcSnapshot { u32 pc, r[32]; };
+extern std::vector<PcSnapshot>* g_block_trace;  // block entries (and registers) of generated code built with `ps1-gen --trace-blocks`
+extern std::vector<PcSnapshot>* g_pc_trace;     // every instruction (and registers) the interpreter runs
+inline void trace_block(const Cpu& c, u32 pc) {
+  if (__builtin_expect(g_block_trace != nullptr, 0)) {
+    PcSnapshot s;
+    s.pc = pc;
+    std::memcpy(s.r, c.r, sizeof s.r);
+    g_block_trace->push_back(s);
+  }
+}
+
 #define PS1RT_STORE(NAME, T, SIZE)                                                                            \
   inline void NAME(Cpu& c, u32 a, T v) {                                                                      \
     const u32 p = detail::phys(a);                                                                            \
+    if (__builtin_expect(g_store_trace != nullptr, 0) && (p < 0x800000u || p - 0x1f800000u < 0x400u))         \
+      g_store_trace->push_back({a, static_cast<u32>(v), SIZE});                                               \
     if (p < 0x800000u) {                                                                                      \
       if (c.cop0[12] & Cpu::kSrIsolateCache) return;                                                          \
       const u32 q = p & 0x1fffffu;                                                                            \

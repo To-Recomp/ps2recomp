@@ -210,6 +210,7 @@ struct Reach {
 
 class Generator {
 public:
+  bool dispatch_calls = false, trace_blocks = false;
   Generator(const Elf& elf, const Analysis& a, GenStats& stats) : elf_(elf), an_(a), stats_(stats) {}
 
   // C++ for the function starting at `entry`.
@@ -334,7 +335,7 @@ private:
   // Calls `target` (direct, so its first instruction is known) with the load of `y` in flight: the callee's first instruction must not
   // see the loaded value, so when it touches the register the run-time helper takes over.
   std::string invoke(std::uint32_t target, unsigned y) {
-    const std::string callee = is_entry(target) ? func_name(target) + "(c);" : "call(c, " + addr(target) + ");";
+    const std::string callee = is_entry(target) && !dispatch_calls ? func_name(target) + "(c);" : "call(c, " + addr(target) + ");";
     if (!y) return callee;
     std::uint32_t w = 0;
     if (in_code(target) && elf_.word(target, w) && !touches(w, y)) return commit(y) + " " + callee;
@@ -444,6 +445,12 @@ private:
     labels_ = r.labels;
     labels_.insert(extra.begin(), extra.end());
     std::string body;
+    // The instructions are emitted in address order, but a function reached by a tail call can have code below its entry (a loop whose head
+    // precedes the point the tail call lands on): start at the entry.
+    if (!r.insns.empty() && r.insns.begin()->first != entry && r.insns.count(entry)) {
+      labels_.insert(entry);
+      body += "  goto " + label(entry) + ";\n";
+    }
     std::set<std::uint32_t> consumed;
     unsigned carry = 0;  // a load in flight into the instruction about to be emitted (never into a label)
 
@@ -465,7 +472,7 @@ private:
       const Insn& i = it->second;
       if (consumed.count(pc)) continue;
       if (labels_.count(pc)) {
-        body += label(pc) + ":;\n";
+        body += label(pc) + ":;\n" + (trace_blocks ? fmt("  trace_block(c, %s);\n", addr(pc).c_str()) : std::string());
         if (r.back.count(pc)) body += fmt("  tick(c, %u);\n", block_len(r, pc));
       }
       count(i);
@@ -584,6 +591,8 @@ std::string cmake_text(const GenOptions& o, const std::vector<std::string>& sour
 std::vector<GenFile> generate(const Elf& elf, const Analysis& analysis, const GenOptions& options, GenStats* stats_out) {
   GenStats stats;
   Generator g(elf, analysis, stats);
+  g.dispatch_calls = options.dispatch_calls;
+  g.trace_blocks = options.trace_blocks;
   std::vector<std::uint32_t> entries;
   for (const auto& f : analysis.functions) entries.push_back(f.first);
   std::sort(entries.begin(), entries.end());

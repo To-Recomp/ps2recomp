@@ -231,6 +231,12 @@ int main(int argc, char** argv) {
   a.sh(t1, s7, 0x2f6);
   a.sb(t1, s7, 0x2f9);
 
+  // 5b. A function whose loop head lies below the entry it is called at (the generated function must start at its entry, not at its lowest address).
+  a.li(t8, 30);  // already past the bound: the head must not run
+  a.jal("loop_entry");
+  a.nop();
+  out(t8);
+
   // 6. Calls that link and branch-and-link that does not call.
   a.addiu(a0, zero, 6);
   a.bltzal(zero, "callee_skips");  // not taken, ra is written
@@ -346,6 +352,15 @@ int main(int argc, char** argv) {
   a.label("callee_skips");
   a.addiu(v1, zero, 3);
   a.addu(v0, a0, zero);
+  a.jr(ra);
+  a.nop();
+
+  a.label("loop_head");
+  a.addiu(t8, t8, 10);
+  a.label("loop_entry");
+  a.slti(t9, t8, 25);
+  a.bne(t9, zero, "loop_head");
+  a.nop();
   a.jr(ra);
   a.nop();
 
