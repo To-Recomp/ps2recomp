@@ -436,6 +436,8 @@ std::string disassemble(const Insn& i) {
     case Fmt::FdFsFt: std::snprintf(b, sizeof b, "%s $f%u,$f%u,$f%u", n, i.sa(), i.rd(), i.rt()); break;
     case Fmt::FdFs: std::snprintf(b, sizeof b, "%s $f%u,$f%u", n, i.sa(), i.rd()); break;
     case Fmt::FsFt: std::snprintf(b, sizeof b, "%s $f%u,$f%u", n, i.rd(), i.rt()); break;
+    case Fmt::Vfpu:
+    case Fmt::Bitfield: std::snprintf(b, sizeof b, "%s", n); break;  // printed by allegrex::disassemble
     case Fmt::Hint: std::snprintf(b, sizeof b, "%s %u,%d(%s)", n, i.rt(), i.simm(), rs); break;
     case Fmt::Vu0: {
       const char* dest[16] = {"", "w", "z", "zw", "y", "yw", "yz", "yzw", "x", "xw", "xz", "xzw", "xy", "xyw", "xyz", "xyzw"};

@@ -104,6 +104,8 @@ std::string statement(const Insn& i) {
     case Fmt::Hint:
     case Fmt::Code:
     case Fmt::Cop2Cmd:  // R3000A only: the PS1 back end has its own code generator
+    case Fmt::Vfpu:  // Allegrex only: the PSP back end has its own code generator
+    case Fmt::Bitfield:
     case Fmt::C2Mem:
     case Fmt::Target:
     case Fmt::RsRtTarget:
