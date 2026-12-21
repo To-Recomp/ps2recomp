@@ -161,6 +161,8 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   }
   if (!o.memcard_a.empty()) m.sio.set_memcard(0, o.memcard_a);
   if (!o.memcard_b.empty()) m.sio.set_memcard(1, o.memcard_b);
+  // Always a DualShock: the libpad of Tales of Eternia only settles on a pad that answers the configuration commands.
+  m.sio.set_pad(0, 0xffff, 128, 128, 128, 128, true);
   m.spu.cd_audio = [&m](s16& l, s16& r) { return m.cdrom.audio_frame(l, r); };
 
   std::memcpy(m.ram.data() + phys, exe.data() + 0x800, size);
@@ -198,7 +200,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
       for (u32 k = 0; k < pk.second; ++k) std::fprintf(stderr, " %08x", rd32(m.cpu, pk.first + 4 * k));
       std::fputc('\n', stderr);
     }
-    if (!o.presses.empty()) m.sio.set_pad(0, static_cast<u16>(~held));  // scripted input; a window feeds the pad itself
+    if (!o.presses.empty()) m.sio.set_pad(0, static_cast<u16>(~held), 128, 128, 128, 128, true);  // scripted input; a window feeds the pad itself
 #ifdef PS1RT_SDL
     if (window) window->publish_frame();
 #endif

@@ -132,7 +132,7 @@ void SdlFrontend::run(const std::atomic<bool>& stop) {
       if (SDL_GameControllerGetAxis(s.pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 8000) pad &= static_cast<u16>(~(1u << 8));
       if (SDL_GameControllerGetAxis(s.pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 8000) pad &= static_cast<u16>(~(1u << 9));
     }
-    s.m.sio.set_pad(0, pad, rx, ry, lx, ly, s.pad != nullptr);
+    s.m.sio.set_pad(0, pad, rx, ry, lx, ly, true);  // always a DualShock: see runner.cpp
 
     std::vector<u32> pic;
     int w = 0, h = 0;
