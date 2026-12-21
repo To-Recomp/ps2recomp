@@ -58,6 +58,16 @@ public:
   int width() const;
   int height() const;
 
+  // Streaming use (sceMpeg): the program stream arrives in pieces. open_stream() takes the PSMF header when there is one (else the usual
+  // video 0xE0 + audio 0xBD layout is assumed); append() adds program stream bytes (the first byte is the start of a pack, the
+  // header itself is not appended); end_of_data() says that nothing more will come. next_video/next_audio return false while the
+  // access unit or frame needs bytes that have not arrived yet.
+  bool open_stream(const u8* header, size_t size);
+  void append(const u8* data, size_t size);
+  void end_of_data() { final_ = true; }
+  // Offset in the appended bytes below which everything has been used by the demuxing of the selected streams.
+  size_t consumed(bool video, bool audio) const;
+
   // Duration of one video frame in 90 kHz ticks as seen in the stream (3003 for 29.97 Hz).
   s64 frame_duration() const { return frame_dur_; }
 
@@ -77,8 +87,11 @@ private:
     s64 pts = 0, dts = 0;
   };
   // Finds the next PES packet of stream id `want` (0xE0..0xEF or 0xBD) at or after pos; false at the end of the stream.
+  bool parse_header(const u8* data, size_t size, bool need_body);
   bool find_packet(size_t& pos, int want, Packet& out) const;
 
+  std::vector<u8> own_;  // the appended bytes in streaming mode
+  bool streaming_ = false, final_ = true;
   const u8* data_ = nullptr;
   size_t size_ = 0;
   std::string version_;

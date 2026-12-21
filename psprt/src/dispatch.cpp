@@ -116,6 +116,7 @@ void register_all_hle() {
   register_hle_audio();
   register_hle_atrac();
   register_hle_sas();
+  register_hle_mpeg();
 }
 
 }  // namespace psprt

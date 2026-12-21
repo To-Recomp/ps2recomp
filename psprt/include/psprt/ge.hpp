@@ -72,6 +72,7 @@ class Ge {
     u32 addr = 0;
     int bufw = 0, w = 0, h = 0, fmt = 0;
     bool swizzle = false, clamp_u = false, clamp_v = false, linear = false;
+    int vrows = 0;
     int clut_fmt = 0, clut_shift = 0, clut_mask = 0xff, clut_start = 0;
     const u8* mem = nullptr;
   };

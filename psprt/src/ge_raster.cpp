@@ -137,15 +137,25 @@ bool Ge::setup_tex(Cpu& c) {
   const int bits = X.fmt == 3 || X.fmt == 7 ? 32 : X.fmt == 5 ? 8 : X.fmt == 4 ? 4 : X.fmt == 8 ? 4 : X.fmt >= 9 ? 8 : 16;
   const u32 rows = static_cast<u32>(X.fmt >= 8 ? (X.h + 3) & ~3 : X.h);
   X.mem = ge_mem(c, X.addr, static_cast<u32>(X.bufw) * rows * bits / 8);
+  X.vrows = static_cast<int>(rows);
   if (!X.mem) {
     // The buffer width of a texture can exceed what is mapped for the last row: fall back to the visible part.
     X.mem = ge_mem(c, X.addr, static_cast<u32>(std::max(X.w, 1)) * rows * bits / 8);
+  }
+  if (!X.mem) {
+    // A texture that runs past the end of VRAM (e.g. a 512x512 texture at 0x04154000 of which only the first rows are used): keep the rows that fit.
+    const u32 rowbytes = static_cast<u32>(std::max(X.bufw, 1)) * bits / 8;
+    for (u32 r = rows; r > 0 && !X.mem; r = r > 16 ? r - 16 : 0) {
+      X.mem = ge_mem(c, X.addr, rowbytes * r);
+      X.vrows = static_cast<int>(r);
+    }
   }
   return X.mem != nullptr;
 }
 
 u32 Ge::tex_texel(int x, int y) const {
   const Tex& T = tex_;
+  if (y >= T.vrows && T.vrows > 0) y = T.vrows - 1;
   const u8* m = T.mem;
   auto off = [&](u32 bx, u32 rowbytes) -> u32 {
     if (!T.swizzle) return static_cast<u32>(y) * rowbytes + bx;

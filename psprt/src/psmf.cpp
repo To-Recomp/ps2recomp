@@ -20,14 +20,13 @@ const int kSampleRates[8] = {32000, 44100, 48000, 88200, 96000, 0, 0, 0};
 
 }  // namespace
 
-bool Psmf::open(const u8* data, size_t size) {
-  data_ = nullptr;
+bool Psmf::parse_header(const u8* data, size_t size, bool need_body) {
   streams_.clear();
   if (!data || size < 0x84 || std::memcmp(data, "PSMF", 4) != 0) return false;
   version_.assign(reinterpret_cast<const char*>(data) + 4, 4);
   stream_offset_ = be32(data + 8);
   stream_size_ = be32(data + 12);
-  if (stream_offset_ < 0x84 || stream_offset_ >= size) return false;
+  if (stream_offset_ < 0x84 || (need_body ? stream_offset_ >= size : stream_offset_ > size)) return false;
   start_pts_ = be32(data + 0x56);
   end_pts_ = be32(data + 0x5c);
   u32 n = be16(data + 0x80);
@@ -47,6 +46,14 @@ bool Psmf::open(const u8* data, size_t size) {
     }
     streams_.push_back(s);
   }
+  return true;
+}
+
+bool Psmf::open(const u8* data, size_t size) {
+  data_ = nullptr;
+  streaming_ = false;
+  final_ = true;
+  if (!parse_header(data, size, true)) return false;
   data_ = data;
   size_ = size;
   size_t end = stream_size_ ? size_t(stream_offset_) + stream_size_ : size;
@@ -99,6 +106,51 @@ int Psmf::height() const {
   return v ? v->height : 0;
 }
 
+bool Psmf::open_stream(const u8* header, size_t size) {
+  data_ = nullptr;
+  streams_.clear();
+  start_pts_ = end_pts_ = 0;
+  stream_offset_ = stream_size_ = 0;
+  if (header && size) {
+    if (!parse_header(header, size, false)) return false;
+    stream_offset_ = 0;  // the program stream is what append() delivers
+    stream_size_ = 0;
+  } else {
+    Stream v;
+    v.kind = kVideoAvc;
+    v.stream_id = 0xE0;
+    v.width = 480;
+    v.height = 272;
+    Stream a;
+    a.kind = kAudioAtrac3plus;
+    a.stream_id = 0xBD;
+    a.channels = 2;
+    streams_ = {v, a};
+    version_ = "0000";
+  }
+  streaming_ = true;
+  final_ = false;
+  own_.clear();
+  data_ = own_.data();
+  size_ = end_ = 0;
+  frame_dur_ = 3003;
+  rewind();
+  return true;
+}
+
+void Psmf::append(const u8* d, size_t n) {
+  if (!streaming_ || !n) return;
+  final_ = false;  // more data after an end_of_data() reopens the stream
+  own_.insert(own_.end(), d, d + n);
+  data_ = own_.data();
+  size_ = end_ = own_.size();
+}
+
+size_t Psmf::consumed(bool video, bool audio) const {
+  size_t v = video ? vpos_ : end_, a = audio ? apos_ : end_;
+  return std::min(v, a);
+}
+
 void Psmf::rewind() {
   vpos_ = apos_ = stream_offset_;
   vbuf_.clear();
@@ -129,13 +181,17 @@ bool Psmf::find_packet(size_t& pos, int want, Packet& out) const {
       // lost sync: look for the next start code
       size_t k = pos + 1;
       while (k + 3 <= end && !(d[k] == 0 && d[k + 1] == 0 && d[k + 2] == 1)) ++k;
-      if (k + 3 > end) return false;
+      if (k + 3 > end) {
+        if (!final_ && end > 2) pos = std::max(pos, end - 2);  // the last bytes may begin a start code
+        return false;
+      }
       pos = k;
       continue;
     }
     const int id = d[pos + 3];
     if (id == 0xB9) return false;
     if (id == 0xBA) {
+      if (!final_ && pos + 14 > end) return false;
       if (pos + 14 <= end && (d[pos + 4] >> 6) == 1) pos += 14 + (d[pos + 13] & 7);
       else pos += 12;
       continue;
@@ -147,10 +203,12 @@ bool Psmf::find_packet(size_t& pos, int want, Packet& out) const {
     if (pos + 6 > end) return false;
     const u32 plen = be16(d + pos + 4);
     size_t next;
+    if (!final_ && plen != 0 && pos + 6 + plen > end) return false;  // the packet is still arriving
     if (plen == 0) {
       // unbounded PES packet: up to the next pack or packet start code
       size_t k = pos + 6;
       while (k + 4 <= end && !(d[k] == 0 && d[k + 1] == 0 && d[k + 2] == 1 && d[k + 3] >= 0xB9)) ++k;
+      if (!final_ && k + 4 > end) return false;
       next = k + 4 <= end ? k : end;
     } else {
       next = std::min(pos + 6 + plen, end);
@@ -235,6 +293,7 @@ bool Psmf::pull_video(AccessUnit& out) {
     scan = vbuf_.size() > 4 ? vbuf_.size() - 4 : s + 4;
     if (scan < s + 4) scan = s + 4;
     if (!load_video_packet()) {
+      if (!final_) return false;  // the access unit may continue in data that has not arrived yet
       e = vbuf_.size();
       break;
     }
