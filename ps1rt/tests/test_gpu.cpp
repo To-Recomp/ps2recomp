@@ -766,7 +766,9 @@ void test_png(Fixture& f) {
   std::ifstream in(path, std::ios::binary);
   std::vector<unsigned char> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   const unsigned char sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+  std::fprintf(stderr, "png %s: %zu bytes\n", path.c_str(), b.size());
   CHECK(b.size() > 8);
+  if (b.size() <= 8) return;
   bool sig_ok = b.size() > 8;
   for (int i = 0; i < 8 && sig_ok; ++i) sig_ok = b[i] == sig[i];
   CHECK(sig_ok);
