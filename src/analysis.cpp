@@ -6,6 +6,7 @@
 #include <string>
 #include <utility>
 
+#include "ps2recomp/allegrex.hpp"
 #include "ps2recomp/r3000.hpp"
 
 namespace ps2recomp {
@@ -30,7 +31,12 @@ struct Ctx {
     if (out.invalid_at.insert(a).second) walk_invalid.push_back(a);
   }
 
-  Insn decode(std::uint32_t w, std::uint32_t pc) const { return isa == Isa::R3000 ? r3000::decode(w, pc) : r5900::decode(w, pc); }
+  Insn decode(std::uint32_t w, std::uint32_t pc) const { switch (isa) {
+      case Isa::R3000: return r3000::decode(w, pc);
+      case Isa::Allegrex: return allegrex::decode(w, pc);
+      default: return r5900::decode(w, pc);
+    }
+  }
 
   bool in_code(std::uint32_t a) const { return a >= lo && a + 4 <= hi && (a & 3) == 0; }
   std::uint32_t& own(std::uint32_t a) { return owner[(a - lo) >> 2]; }
