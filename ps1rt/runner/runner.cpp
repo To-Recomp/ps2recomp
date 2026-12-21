@@ -25,9 +25,9 @@ namespace {
 struct Press { u64 frame; u16 mask; u64 hold; };
 
 struct Options {
-  std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram;
+  std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram, hash_log, title = "PlayStation";
   u64 frames = 0, shot_every = 0;
-  bool realtime = false, window = true, trace = false;
+  bool realtime = false, window = true, trace = false, interpret = false;
   u32 cpi = 0;
   std::vector<Press> presses;
   std::vector<std::pair<u32, u32>> peeks;  // --peek ADDR[:WORDS]
@@ -87,6 +87,9 @@ bool parse(int argc, char** argv, Options& o) {
     } else if (a == "--realtime") o.realtime = true;
     else if (a == "--no-window") o.window = false;
     else if (a == "--trace") o.trace = true;
+    else if (a == "--interpret") o.interpret = true;
+    else if (a == "--hash-log" && (v = next())) o.hash_log = v;
+    else if (a == "--title" && (v = next())) o.title = v;
     else if (a == "--cpi" && (v = next())) o.cpi = static_cast<u32>(std::strtoul(v, nullptr, 10));
     else if (a == "--peek" && (v = next())) {
       const std::string t = v;
@@ -153,7 +156,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   }
 
   Machine m;
-  register_game();
+  if (!o.interpret) register_game();
   std::string err;
   if (!m.cdrom.open(o.disc, &err)) {
     std::fprintf(stderr, "cdrom: %s\n", err.c_str());
@@ -161,7 +164,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   }
   if (!o.memcard_a.empty()) m.sio.set_memcard(0, o.memcard_a);
   if (!o.memcard_b.empty()) m.sio.set_memcard(1, o.memcard_b);
-  // Always a DualShock: the libpad of Tales of Eternia only settles on a pad that answers the configuration commands.
+  // Always a DualShock: a game's libpad may only settles on a pad that answers the configuration commands.
   m.sio.set_pad(0, 0xffff, 128, 128, 128, 128, true);
   m.spu.cd_audio = [&m](s16& l, s16& r) { return m.cdrom.audio_frame(l, r); };
 
@@ -182,10 +185,15 @@ int run_game(int argc, char** argv, void (*register_game)()) {
 #ifdef PS1RT_SDL
   std::unique_ptr<SdlFrontend> window;
   if (o.window) {
-    window = std::make_unique<SdlFrontend>(m, "Tales of Eternia", 3, false);
+    window = std::make_unique<SdlFrontend>(m, o.title.c_str(), 3, false);
     o.realtime = true;
   }
 #endif
+  std::FILE* hash_file = o.hash_log.empty() ? nullptr : std::fopen(o.hash_log.c_str(), "w");
+  if (!o.hash_log.empty() && !hash_file) {
+    std::fprintf(stderr, "cannot write %s\n", o.hash_log.c_str());
+    return 1;
+  }
   m.on_event = [&] {
     const u64 f = m.gpu.frames();
     if (f == last_frame) return;
@@ -204,6 +212,17 @@ int run_game(int argc, char** argv, void (*register_game)()) {
 #ifdef PS1RT_SDL
     if (window) window->publish_frame();
 #endif
+    if (hash_file) {
+      // One line per frame: the picture, the 735 audio frames of the frame period, the cycle count and the CPU state.
+      std::vector<u32> px;
+      int w = 0, h = 0;
+      u64 vh = 0xcbf29ce484222325ull;
+      if (m.gpu.display(px, w, h)) vh = fnv1a(reinterpret_cast<const u8*>(px.data()), px.size() * 4) ^ (static_cast<u64>(w) << 32 | static_cast<u32>(h));
+      std::vector<s16> audio(735 * 2);
+      m.spu.render(audio.data(), 735);
+      std::fprintf(hash_file, "%llu video=%016llx audio=%016llx cycles=%llu pc_ra=%08x\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(vh),
+                   static_cast<unsigned long long>(fnv1a(reinterpret_cast<const u8*>(audio.data()), audio.size() * 2)), static_cast<unsigned long long>(m.cpu.cycles), m.cpu.r[31]);
+    }
     if (o.shot_every && f % o.shot_every == 0) m.gpu.save_png(o.shot_prefix + std::to_string(f) + ".png");
     if (o.realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(f * 1000000 / 60));
     if (o.frames && f >= o.frames) {
@@ -219,6 +238,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
         }
       }
       m.sio.flush();
+      if (hash_file) std::fclose(hash_file);
       std::fprintf(stderr, "stopped after %llu frames (%llu cycles)\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(m.cpu.cycles));
       std::exit(0);
     }
