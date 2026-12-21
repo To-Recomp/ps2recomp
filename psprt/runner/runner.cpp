@@ -220,6 +220,10 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
         return 2;
       }
       presses.push_back({std::strtoull(v.c_str(), nullptr, 10), button_mask(v.substr(c1 + 1, c2 - c1 - 1)), std::strtoull(v.c_str() + c2 + 1, nullptr, 10)});
+    } else if (a == "--peek") {
+      const std::string v = next();
+      const auto colon = v.find(':');
+      peeks.push_back({static_cast<u32>(std::strtoul(v.c_str(), nullptr, 0)), colon == std::string::npos ? 1u : static_cast<u32>(std::strtoul(v.c_str() + colon + 1, nullptr, 0))});
     } else if (a == "--no-window") {
     } else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());

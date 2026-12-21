@@ -85,20 +85,20 @@ private:
   bool v_have_next_ = false;
   Packet v_next_;  // the first packet of the next access unit, found while finishing the previous one
 
-  // audio state
+  // audio state: the payload bytes of the audio packets are concatenated in abuf_ (consumed up to aoff_)
   size_t apos_ = 0;
   std::vector<u8> abuf_;
-  size_t abuf_base_ = 0;  // stream offset of abuf_[0] (counted over the audio payload bytes)
+  size_t aoff_ = 0;
+  size_t abase_ = 0;   // stream offset (over the audio payload) of abuf_[aoff_]
+  size_t atotal_ = 0;  // audio payload bytes loaded so far
   struct PtsMark {
-    size_t offset;
+    size_t offset;  // stream offset of the first frame that starts in a packet
     s64 pts;
   };
   std::vector<PtsMark> amarks_;
-  size_t a_total_ = 0;  // audio payload bytes loaded so far
-  bool a_have_last_ = false;
-  s64 a_last_pts_ = 0;
-  int a_last_rate_ = 44100;
-  bool a_eof_ = false;
+  s64 a_base_pts_ = 0;
+  s64 a_k_ = 0;  // frames since the last time stamp
+  bool a_have_pts_ = false;
   bool load_audio_packet();
 };
 
