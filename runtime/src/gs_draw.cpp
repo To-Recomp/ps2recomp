@@ -2,8 +2,9 @@
 // GS drawing: vertex queue, primitive set-up, rasterization and the per-pixel pipeline (texture, fog, tests, blend, dither, write).
 //
 // Conventions (document of what this software GS does, in the terms of the GS manual):
-//  * Vertex coordinates are 12.4 fixed point. XYOFFSET is subtracted, the result is in 1/16 pixel units. Pixel (ix, iy) covers the
-//    square [ix, ix+1) x [iy, iy+1) and is sampled at its centre (ix + 0.5, iy + 0.5), i.e. at 12.4 coordinate 16*ix + 8.
+//  * Vertex coordinates are 12.4 fixed point. XYOFFSET is subtracted, the result is in 1/16 pixel units, and a vertex at an integer
+//    coordinate lies on the centre of a pixel: pixel (ix, iy) is sampled at 12.4 coordinate 16*ix (after the offset). The code below
+//    works with the unit square [ix, ix+1) x [iy, iy+1) sampled at its centre 16*ix + 8, so half a pixel is added to every vertex.
 //  * Triangles: a pixel is drawn when its centre is inside; a centre exactly on an edge is drawn only for top and left edges (top:
 //    horizontal edge with the interior below it, left: edge with the interior to its right), so shared edges are drawn exactly once.
 //    Degenerate (zero area) triangles are not drawn. Attributes are interpolated at the pixel centre (exact plane equations in double
@@ -21,6 +22,8 @@
 //  * Fog: Cv = (C*F + FOGCOL*(256-F)) >> 8. Alpha blend: Cv = ((A-B)*C >> 7) + D. FBMSK on 16-bit frames: the 32-bit mask is
 //    interpreted in RGBA8888 and reduced bit-wise to RGBA5551. A frame/Z buffer with ZTE=0 is treated as ZTST=ALWAYS.
 //  * PSMCT24/PSMZ24 destinations read back with alpha 0x80; their top byte is never modified.
+#include <cstdint>
+#include <vector>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -456,19 +459,64 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb) {
   Frag base;
   to_frag(d, a, base);
   base.q = vb.q;
-  // The common blit: a textured sprite with nearest sampling into a 32-bit frame, without tests, blending or fog. Same arithmetic as
-  // pixel() for these states, without its generality.
-  const bool fast = d.tme && d.fst && !d.mag_lin && !d.filt_differs && !d.abe && !d.ate && !d.date && !d.fge && d.ztst == 1 && d.zmsk && d.fbits == 32 &&
+  // The common blit: a textured sprite into a 32-bit frame, with or without alpha blending, without alpha test, fog or a destination
+  // alpha test. Same arithmetic as pixel() for these states, without its generality.
+  const bool fast = d.tme && d.fst && !d.filt_differs && !d.ate && !d.date && !d.fge && d.ztst >= 1 && d.zmsk && d.fbits == 32 &&
                     (d.tfx == 0 || d.tfx == 1) && (d.tpsm == gsmem::kCT32 || d.tpsm == gsmem::kCT24);
   if (fast) {
     const int cr = to8(base.r), cg = to8(base.g), cb = to8(base.b), ca = to8(base.a);
     const u32 wmask = d.fbmsk | (d.fpsm == gsmem::kCT24 ? 0xFF000000u : 0u);
+    // A bilinear 1:1 blit (the texel grid moves one texel per pixel): the filter weights are the same for every pixel, and each row of
+    // texels is read once for the two pixel rows that use it.
+    const bool unit = d.mag_lin && std::fabs((u1 - u0) * rw - 1.0) < 1e-9 && std::fabs((v1 - v0) * rh - 1.0) < 1e-9;
+    const int cols = static_cast<int>(ix1 - ix0) + 2;
+    thread_local std::vector<u32> rows[2];
+    int fu0 = 0, wu = 0, iu0 = 0, have_row = INT32_MIN, cur = 0;
+    if (unit) {
+      rows[0].resize(static_cast<std::size_t>(cols));
+      rows[1].resize(static_cast<std::size_t>(cols));
+      fu0 = ifloor((u0 + (static_cast<double>(ix0) + 0.5 - X0)) * 16.0) - 8;
+      wu = fu0 & 15;
+      iu0 = fu0 >> 4;
+    }
     for (i64 y = iy0; y <= iy1; ++y) {
       const double tv = ((static_cast<double>(y) + 0.5) - Y0) * rh;
-      const int tvi = ifloor(v0 + (v1 - v0) * tv);
+      int wv = 0;
+      if (unit) {
+        const int fv = ifloor((v0 + (static_cast<double>(y) + 0.5 - Y0)) * 16.0) - 8;
+        wv = fv & 15;
+        const int iv = fv >> 4;
+        if (have_row == iv - 1) {
+          cur ^= 1;  // the lower row of the previous pixel row is the upper row of this one
+        } else if (have_row != iv) {
+          for (int i = 0; i < cols; ++i) rows[cur][static_cast<std::size_t>(i)] = tex_fetch(d, iu0 + i, iv);
+        }
+        if (have_row != iv) {
+          for (int i = 0; i < cols; ++i) rows[cur ^ 1][static_cast<std::size_t>(i)] = tex_fetch(d, iu0 + i, iv + 1);
+          have_row = iv;
+        }
+      }
       for (i64 x = ix0; x <= ix1; ++x) {
+        if (d.ztst != 1) {  // depth test against the frame's constant sprite depth; Z writes are masked on this path
+          const u8* zp = vram + static_cast<std::size_t>(gsmem::index_of(*d.zfmt, d.zbp, d.fbw, static_cast<u32>(x), static_cast<u32>(y))) * static_cast<std::size_t>(d.zbits / 8);
+          const u32 zraw = d.zbits == 16 ? rd16(zp) : rd32(zp);
+          const u32 zold = d.zpsm == gsmem::kZ24 ? (zraw & 0xFFFFFFu) : zraw;
+          if (!(d.ztst == 2 ? base.z >= zold : base.z > zold)) continue;
+        }
         const double tu = ((static_cast<double>(x) + 0.5) - X0) * rw;
-        const u32 t = tex_fetch(d, ifloor(u0 + (u1 - u0) * tu), tvi);
+        u32 t;
+        if (unit) {
+          const std::size_t i = static_cast<std::size_t>(x - ix0);
+          const u32 c00 = rows[cur][i], c10 = rows[cur][i + 1], c01 = rows[cur ^ 1][i], c11 = rows[cur ^ 1][i + 1];
+          t = 0;
+          for (int sh = 0; sh < 32; sh += 8) {
+            const int top = static_cast<int>((c00 >> sh) & 0xFF) * (16 - wu) + static_cast<int>((c10 >> sh) & 0xFF) * wu;
+            const int bot = static_cast<int>((c01 >> sh) & 0xFF) * (16 - wu) + static_cast<int>((c11 >> sh) & 0xFF) * wu;
+            t |= static_cast<u32>((top * (16 - wv) + bot * wv) >> 8) << sh;
+          }
+        } else {
+          t = tex_sample(d, u0 + (u1 - u0) * tu, v0 + (v1 - v0) * tv, d.mag_lin);
+        }
         int r = static_cast<int>(t & 0xFF), g = static_cast<int>((t >> 8) & 0xFF), b = static_cast<int>((t >> 16) & 0xFF), a2 = static_cast<int>(t >> 24);
         if (d.tfx == 0) {
           r = std::min(255, (r * cr) >> 7); g = std::min(255, (g * cg) >> 7); b = std::min(255, (b * cb) >> 7);
@@ -476,9 +524,25 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb) {
         } else if (!d.tcc) {
           a2 = ca;
         }
-        const u32 val = static_cast<u32>(r) | (static_cast<u32>(g) << 8) | (static_cast<u32>(b) << 16) | ((static_cast<u32>(a2) | (d.fba << 7)) << 24);
         u8* fp = vram + static_cast<std::size_t>(gsmem::index_of(*d.ffmt, d.fbp, d.fbw, static_cast<u32>(x), static_cast<u32>(y))) * 4;
-        wr32(fp, (rd32(fp) & wmask) | (val & ~wmask));
+        const u32 old = rd32(fp);
+        if (d.abe && !(d.pabe && !(a2 & 0x80))) {
+          const int cd[3] = {static_cast<int>(old & 0xFF), static_cast<int>((old >> 8) & 0xFF), static_cast<int>((old >> 16) & 0xFF)};
+          const int cs[3] = {r, g, b};
+          const int ad = d.fpsm == gsmem::kCT24 ? 0x80 : static_cast<int>(old >> 24);
+          const int C = d.bc == 0 ? a2 : (d.bc == 1 ? ad : d.fix);
+          int res[3];
+          for (int k = 0; k < 3; ++k) {
+            const int A = d.ba == 0 ? cs[k] : (d.ba == 1 ? cd[k] : 0);
+            const int B = d.bb == 0 ? cs[k] : (d.bb == 1 ? cd[k] : 0);
+            const int D = d.bd == 0 ? cs[k] : (d.bd == 1 ? cd[k] : 0);
+            const int v = (((A - B) * C) >> 7) + D;
+            res[k] = d.colclamp ? (v < 0 ? 0 : (v > 255 ? 255 : v)) : (v & 0xFF);
+          }
+          r = res[0]; g = res[1]; b = res[2];
+        }
+        const u32 val = static_cast<u32>(r) | (static_cast<u32>(g) << 8) | (static_cast<u32>(b) << 16) | ((static_cast<u32>(a2) | (d.fba << 7)) << 24);
+        wr32(fp, (old & wmask) | (val & ~wmask));
       }
     }
     stat_pixels += static_cast<u64>(ix1 - ix0 + 1) * static_cast<u64>(iy1 - iy0 + 1);
@@ -619,8 +683,10 @@ void Impl::draw_primitive() {
   d.sx1 = static_cast<int>((c.scissor >> 16) & 0x7FF);
   d.sy0 = static_cast<int>((c.scissor >> 32) & 0x7FF);
   d.sy1 = static_cast<int>((c.scissor >> 48) & 0x7FF);
-  d.ofx = static_cast<i32>(c.xyoffset & 0xFFFF);
-  d.ofy = static_cast<i32>((c.xyoffset >> 32) & 0xFFFF);
+  // A vertex at an integer coordinate hits the centre of a pixel (a sprite from x to x+63.5 covers 64 pixels, which is how games lay
+  // out their tiles). The rasterizer below samples a pixel at the centre of its unit square, so the origin moves by half a pixel.
+  d.ofx = static_cast<i32>(c.xyoffset & 0xFFFF) - 8;
+  d.ofy = static_cast<i32>((c.xyoffset >> 32) & 0xFFFF) - 8;
 
   d.fpsm = static_cast<int>((c.frame >> 24) & 0x3F);
   if (d.fpsm != gsmem::kCT32 && d.fpsm != gsmem::kCT24 && d.fpsm != gsmem::kCT16 && d.fpsm != gsmem::kCT16S) return;

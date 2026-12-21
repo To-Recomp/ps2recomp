@@ -437,17 +437,20 @@ struct Helpers {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
   cfg.vblank_hz = 59.94;
-  double timeout = 0, shot_at = 0;
+  double timeout = 0;
+  std::vector<std::pair<double, std::string>> shots;  // --screenshot SECONDS FILE.png, repeatable
+  struct Press { std::string button; double at, hold; };
+  std::vector<Press> presses;  // --press BUTTON SECONDS HOLD: scripted pad input
   std::size_t trace_depth = 40;
   int profile_thread = 0;  // --profile-thread N: where thread N spends its time
   std::uint32_t watch_mem = 0;  // --watch-mem: report every change of this word, with the code running at the time
   std::vector<std::pair<std::uint32_t, std::uint32_t>> peeks;  // memory ranges to print when the program stops
-  std::string iso, shot_path;
+  std::string iso;
   bool iop_log = false, hw_log = false, profile = false;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -470,8 +473,15 @@ int main(int argc, char** argv) {
     else if (a == "--timeout" && i + 1 < argc) timeout = std::atof(argv[++i]);
     else if (a == "--iso" && i + 1 < argc) iso = argv[++i];
     else if (a == "--screenshot" && i + 2 < argc) {
-      shot_at = std::atof(argv[++i]);
-      shot_path = argv[++i];
+      const double at = std::atof(argv[++i]);
+      shots.push_back({at, argv[++i]});
+    }
+    else if (a == "--press" && i + 3 < argc) {
+      Press p;
+      p.button = argv[++i];
+      p.at = std::atof(argv[++i]);
+      p.hold = std::atof(argv[++i]);
+      presses.push_back(p);
     }
   }
   auto mem = std::make_unique<ps2rt::Memory>();
@@ -567,8 +577,26 @@ int main(int argc, char** argv) {
         std::_Exit(3);
       });
     }
-    if (!shot_path.empty()) {
-      helpers.threads.emplace_back([&] {
+    for (const auto& press : presses) {
+      // bit of the pad's 16-bit word, active low: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square
+      static const char* const names[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+      int bit = -1;
+      for (int b = 0; b < 16; ++b) {
+        if (press.button == names[b]) bit = b;
+      }
+      if (bit < 0) throw std::runtime_error("--press: unknown button " + press.button);
+      helpers.threads.emplace_back([&, bit, press] {
+        helpers.sleep_unless_finished(press.at);
+        if (helpers.finished) return;
+        iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit));
+        helpers.sleep_unless_finished(press.hold);
+        iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit);
+      });
+    }
+    for (const auto& shot : shots) {
+      const double shot_at = shot.first;
+      const std::string shot_path = shot.second;
+      helpers.threads.emplace_back([&, shot_at, shot_path] {
         helpers.sleep_unless_finished(shot_at);
         if (helpers.finished) return;
         gif.flush();

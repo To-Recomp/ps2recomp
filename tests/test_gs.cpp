@@ -87,7 +87,7 @@ struct Rig {
   void setup(u32 psm = 0, u32 fbmsk = 0) {
     ad(0x4C, 0 | (1ull << 16) | (static_cast<u64>(psm) << 24) | (static_cast<u64>(fbmsk) << 32));
     ad(0x4E, 1);
-    ad(0x18, 0);
+    ad(0x18, 8 | (8ull << 32));  // half a pixel: the tests give coordinates of pixel corners, a vertex at an integer sits on a pixel centre
     ad(0x40, SCISSOR(0, 63, 0, 31));
     ad(0x47, TEST(0, 1, 0, 0, 0, 0, 1, 1));
     ad(0x46, 1);
@@ -383,10 +383,26 @@ void test_flat_triangle() {
       }
     CHECK(ok);
   }
+  {  // a vertex at an integer coordinate is the centre of a pixel: a sprite from 0 to 63.5 covers 64 columns (tiles laid out
+     // side by side leave no seam) and one from 2 to 4.5 covers pixels 2, 3 and 4
+    Rig r;
+    r.setup();
+    r.ad(0x18, 0);
+    r.ad(0x00, P_SPRITE);
+    r.ad(0x01, RGBAQ(5, 6, 7, 8));
+    r.ad(0x05, V(2, 1));
+    r.ad(0x05, V(4.5, 2.5));
+    r.flush();
+    CHECK_EQ(r.px(1, 1), 0);
+    CHECK_EQ(r.px(2, 1), C(5, 6, 7, 8));
+    CHECK_EQ(r.px(4, 2), C(5, 6, 7, 8));
+    CHECK_EQ(r.px(5, 2), 0);
+    CHECK_EQ(r.px(4, 3), 0);
+  }
   {  // XYOFFSET is subtracted
     Rig r;
     r.setup();
-    r.ad(0x18, static_cast<u64>(100 * 16) | (static_cast<u64>(50 * 16) << 32));
+    r.ad(0x18, static_cast<u64>(100 * 16 + 8) | (static_cast<u64>(50 * 16 + 8) << 32));
     r.ad(0x00, P_SPRITE);
     r.ad(0x01, RGBAQ(5, 6, 7, 8));
     r.ad(0x05, V(103, 52));
@@ -981,6 +997,29 @@ void test_texture_filter() {
     CHECK_EQ(r.px(0, 2), C(120, 0, 0, 255));
     CHECK_EQ(r.px(0, 3), C(160, 0, 0, 255));
   }
+  {  // a bilinear blit at one texel per pixel (the case games use for copies) reads each texel row once; the weights are those of
+     // the half-texel offset: u = i + 1 and v = 1 sample the middle of the 2x2 texels around (i + 1, 1), weights 8/16 each
+    Rig r;
+    r.setup();
+    auto R = [](u32 v) { return C(v, 0, 0, 255); };
+    r.ad(0x18, 0);  // vertices on pixel centres: pixel i has u = u0 + i
+    r.upload32(kTbp, 1, 0, 0, 4, 2, {R(0), R(32), R(64), R(96), R(16), R(48), R(80), R(112)});
+    r.ad(0x06, TEX0(kTbp, 1, kCT32, 2, 1, 1, 1));
+    r.ad(0x08, 5);
+    r.ad(0x14, (1ull << 5) | (1ull << 6));
+    r.ad(0x00, P_SPRITE | F_TME | F_FST);
+    r.ad(0x01, RGBAQ(0x80, 0x80, 0x80, 0x80));
+    r.ad(0x03, UV(1, 1));
+    r.ad(0x05, V(0, 0));
+    r.ad(0x03, UV(4, 2));
+    r.ad(0x05, V(3, 1));
+    r.flush();
+    CHECK_EQ(r.px(0, 0), R(24));
+    CHECK_EQ(r.px(1, 0), R(56));
+    CHECK_EQ(r.px(2, 0), R(88));
+    CHECK_EQ(r.px(3, 0), 0);
+    CHECK_EQ(r.px(0, 1), 0);
+  }
 }
 
 void test_texture_wrap() {
@@ -1213,7 +1252,7 @@ void test_stream_split() {
     s.push_back(0xE);
     for (auto& p : regs) { s.push_back(p.second); s.push_back(p.first); }
   };
-  tagad({{0x4C, 1ull << 16}, {0x4E, 1}, {0x18, 0}, {0x40, SCISSOR(0, 63, 0, 31)}, {0x47, TEST(0, 1, 0, 0, 0, 0, 1, 2)}, {0x1A, 1},
+  tagad({{0x4C, 1ull << 16}, {0x4E, 1}, {0x18, 8 | (8ull << 32)}, {0x40, SCISSOR(0, 63, 0, 31)}, {0x47, TEST(0, 1, 0, 0, 0, 0, 1, 2)}, {0x1A, 1},
          {0x50, (static_cast<u64>(kTbp) << 32) | (1ull << 48)}, {0x51, 0}, {0x52, 4ull | (4ull << 32)}, {0x53, 0}});
   s.push_back(4ull | (1ull << 15) | (2ull << 58));  // IMAGE, 4 qwords
   s.push_back(0);

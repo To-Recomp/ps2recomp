@@ -403,7 +403,7 @@ bool Impl::frame_compose(Frame& out) {
       }
       u32 base = (has[0] && !slbg) ? col[0] : bg;
       u32 res = base;
-      if (has[1]) {
+      if (has[1] && c[0].on) {  // with a single read circuit enabled its picture is shown as it is, without blending
         u32 a = mmod ? alp : (amod ? al[1] : al[0]);
         if (a > 0x80) a = 0x80;
         res = 0;
@@ -411,6 +411,8 @@ bool Impl::frame_compose(Frame& out) {
           u32 s = (col[1] >> sh) & 0xFF, d = (base >> sh) & 0xFF;
           res |= ((s * a + d * (128 - a)) >> 7) << sh;
         }
+      } else if (has[1]) {
+        res = col[1];
       } else if (has[0]) {
         res = col[0];
       }
