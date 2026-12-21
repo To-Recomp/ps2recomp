@@ -283,6 +283,7 @@ const HleEntry* hle_find_nid(const std::string& library, u32 nid);
 void bind_imports(Machine& m, const ModuleDesc& module);
 // Called by the generated import stubs: runs the HLE function bound to import `index`.
 void import_call(Cpu& c, u32 index);
+void print_hle_stats();
 
 #define ARG(n) (c.r[4 + (n)])
 #define RETV(v) (c.r[2] = static_cast<u32>(v))

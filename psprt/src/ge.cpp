@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "psprt/machine.hpp"
@@ -74,8 +75,15 @@ float Ge::fget(u32 arg) const {
 
 u8* Ge::mem(u32 addr, u32 len) const { return m_.host_ptr(addr, len); }
 
-u32 Ge::fb_addr() const { return (reg_[FRAMEBUFPTR] & 0x00ffffffu) | ((reg_[FRAMEBUFWIDTH] & 0xff0000u) << 8); }
-u32 Ge::zb_addr() const { return (reg_[ZBUFPTR] & 0x00ffffffu) | ((reg_[ZBUFWIDTH] & 0xff0000u) << 8); }
+// The draw and depth buffer pointers name VRAM: with no address byte given (pspgu passes offsets) the buffer lies at the start of VRAM plus the offset.
+u32 Ge::fb_addr() const {
+  const u32 a = (reg_[FRAMEBUFPTR] & 0x00ffffffu) | ((reg_[FRAMEBUFWIDTH] & 0xff0000u) << 8);
+  return a & 0xff000000u ? a : a | kVramBase;
+}
+u32 Ge::zb_addr() const {
+  const u32 a = (reg_[ZBUFPTR] & 0x00ffffffu) | ((reg_[ZBUFWIDTH] & 0xff0000u) << 8);
+  return a & 0xff000000u ? a : a | kVramBase;
+}
 
 // ---- Lists -------------------------------------------------------------------------------------------------------------------------
 u32 Ge::enqueue(u32 list_addr, u32 stall, u32 cbid, u32 arg, bool head) {
@@ -331,6 +339,13 @@ bool Ge::read_vertex(u32 addr, Vertex& out, bool&) {
 
 void Ge::prim(u32 type, u32 count) {
   ++prims;
+  static const bool trace = std::getenv("PSPRT_GE_TRACE") != nullptr;
+  if (trace && m_.frames_shown >= static_cast<u64>(std::strtoull(std::getenv("PSPRT_GE_TRACE"), nullptr, 10))) {
+    std::fprintf(stderr, "[ge] f%llu prim type %u count %u vtype %06x fb %08x fmt %u z %08x tex %u@%08x fmt %u size %02x blend %u/%08x atest %u/%08x ztest %u clear %u vaddr %08x\n",
+                 static_cast<unsigned long long>(m_.frames_shown), type, count, reg_[VERTEXTYPE], fb_addr(), reg_[FRAMEBUFPIXFORMAT] & 3, zb_addr(), reg_[TEXTUREMAPENABLE] & 1,
+                 (reg_[TEXADDR0] & 0xffffff) | ((reg_[TEXBUFWIDTH0] & 0xf0000) << 8), reg_[TEXFORMAT] & 15, reg_[TEXSIZE0] & 0xffff, reg_[ALPHABLENDENABLE] & 1, reg_[BLENDMODE],
+                 reg_[ALPHATESTENABLE] & 1, reg_[ALPHATEST], reg_[ZTESTENABLE] & 1, reg_[CLEARMODE] & 1, vaddr_);
+  }
   const VType t = decode_type(reg_[VERTEXTYPE]);
   const u32 size = vertex_size(t) * t.nmorph;
   if (!vaddr_ || !size) return;

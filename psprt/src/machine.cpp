@@ -296,6 +296,13 @@ int Machine::run() {
   }
   for (auto& [id, th] : threads)
     if (th->host.joinable()) th->host.join();
+  if (std::getenv("PSPRT_STATS")) {
+    std::fprintf(stderr, "psprt: %llu frames, %llu prims (%llu triangles, %llu sprites), %llu instructions\n", static_cast<unsigned long long>(frames_shown),
+                 static_cast<unsigned long long>(ge->prims), static_cast<unsigned long long>(ge->triangles), static_cast<unsigned long long>(ge->sprites),
+                 static_cast<unsigned long long>(clock));
+    for (const auto& [cmd, n] : ge->command_counts) std::fprintf(stderr, "  ge cmd 0x%02x: %llu\n", cmd, static_cast<unsigned long long>(n));
+    print_hle_stats();
+  }
   if (!opt.dump_ram.empty()) {
     if (std::FILE* f = std::fopen(opt.dump_ram.c_str(), "wb")) {
       std::fwrite(ram.data(), 1, ram.size(), f);

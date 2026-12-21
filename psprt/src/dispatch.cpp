@@ -116,6 +116,14 @@ void import_call(Cpu& c, u32 index) {
   if (__builtin_expect(*c.clock >= *c.next_event, 0)) service(c);
 }
 
+void print_hle_stats() {
+  std::vector<const Bound*> v;
+  for (const Bound& b : g_bound)
+    if (b.calls) v.push_back(&b);
+  std::sort(v.begin(), v.end(), [](const Bound* a, const Bound* b) { return a->calls > b->calls; });
+  for (const Bound* b : v) std::fprintf(stderr, "  hle %-40s %10llu%s\n", (b->library + ":" + b->name).c_str(), static_cast<unsigned long long>(b->calls), b->fn ? "" : "  (not implemented)");
+}
+
 void call(Cpu& c, u32 addr) {
   addr &= 0x1fffffffu;  // the cached, uncached and kernel views of RAM are one
   const auto stub = g_stub_index.find(addr);
