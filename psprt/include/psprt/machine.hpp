@@ -141,6 +141,7 @@ struct Press { u64 frame; u32 mask; u64 hold; };
 
 struct Options {
   std::string disc, module_path = "PSP_GAME/SYSDIR/BOOT.BIN", ms_root;
+  std::string module_file;       // a host file to load the module from instead of the disc (tests, a decrypted ELF kept outside the image)
   u64 frames = 0;                // stop after this many frames (0: run until the game exits)
   bool realtime = false;
   bool trace = false;
@@ -185,7 +186,8 @@ public:
   u32 alloc(u32 size, u32 align, bool top, const std::string& name, u32* uid = nullptr, u32 fixed = 0);
   void free_block(u32 uid);
   std::map<u32, MemBlock> blocks;
-  u32 heap_lo = 0, heap_hi = 0;  // user partition free range [lo, hi) before fragmentation (bump from both ends + free list)
+  u32 heap_lo = 0, heap_hi = 0;  // the user partition's range [lo, hi) the allocator starts with
+  std::map<u32, u32> free_ranges;  // the allocator's free list: lo -> hi
 
   // ---- time -------------------------------------------------------------------------------------------------------------------------
   u64 us_to_clock(u64 us) const { return us * opt.clock_per_us; }
@@ -277,6 +279,8 @@ extern Machine* g_machine;
 // HLE: every imported function is `void fn(Cpu&)`: arguments in a0..a3, t0..t3 (r4..r11), result in v0 (v1 for the high word of a 64-bit one).
 using HleFn = void (*)(Cpu&);
 struct HleEntry { const char* library; const char* name; HleFn fn; };
+// Registers every HLE table (once).
+void hle_init_all();
 void hle_register_table(const HleEntry* entries, std::size_t count);
 const HleEntry* hle_find(const std::string& library, const std::string& name);
 const HleEntry* hle_find_nid(const std::string& library, u32 nid);

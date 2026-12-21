@@ -15,12 +15,6 @@
 
 namespace psprt {
 
-void hle_init_kernel();
-void hle_init_io();
-void hle_init_display();
-void hle_init_misc();
-void hle_init_mpeg();
-
 namespace {
 
 u32 button_bit(const std::string& n) {
@@ -61,6 +55,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     const char* v = nullptr;
     if (a == "--disc" && (v = next())) o.disc = v;
     else if (a == "--module" && (v = next())) o.module_path = v;
+    else if (a == "--module-file" && (v = next())) o.module_file = v;
     else if (a == "--ms-root" && (v = next())) o.ms_root = v;
     else if (a == "--frames" && (v = next())) o.frames = std::strtoull(v, nullptr, 10);
     else if (a == "--shot" && (v = next())) o.shot = v;
@@ -84,15 +79,11 @@ int run_game(int argc, char** argv, void (*register_game)()) {
       return 2;
     }
   }
-  if (o.disc.empty()) {
+  if (o.disc.empty() && o.module_file.empty()) {
     std::fprintf(stderr, "usage: %s --disc GAME.iso [--frames N] [--shot out.png] [--press FRAME:BUTTONS:HOLD]...\n", argv[0]);
     return 2;
   }
-  hle_init_kernel();
-  hle_init_io();
-  hle_init_display();
-  hle_init_misc();
-  hle_init_mpeg();
+  hle_init_all();
   register_game();
   (void)window;
   Machine machine(o);

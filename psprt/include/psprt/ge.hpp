@@ -59,6 +59,7 @@ private:
   u32 sample_texture(float u, float v) const;
   u32 texel(int x, int y) const;
   void load_clut();
+  u32 clut_entry(u32 index) const;
   void block_transfer();
   u8* mem(u32 addr, u32 len) const;
   u32 fb_addr() const;
@@ -74,7 +75,7 @@ private:
   float bone_[8][12] = {};
   u32 world_idx_ = 0, view_idx_ = 0, proj_idx_ = 0, tgen_idx_ = 0, bone_idx_ = 0;
   u32 vaddr_ = 0, iaddr_ = 0;
-  std::vector<u32> clut_;  // 32 bit entries, converted at load
+  std::vector<u32> clut_;  // the palette as loaded: 1024 words (up to 1024 32 bit entries or 2048 16 bit ones)
   bool in_signal_ = false;
 };
 

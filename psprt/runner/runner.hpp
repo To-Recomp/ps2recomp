@@ -8,6 +8,7 @@ namespace psprt {
 // `register_game` is the generated `register_<ns>()`. Arguments (all optional except --disc):
 //   --disc IMAGE.iso          the player's UMD image
 //   --module PATH             the module on the disc (default PSP_GAME/SYSDIR/BOOT.BIN)
+//   --module-file FILE        a host file holding the module instead (no disc needed; for plain ELF/PRX files kept outside the image)
 //   --ms-root DIR             host directory standing for the memory stick (ms0:); save data lives in DIR/PSP/SAVEDATA
 //   --frames N                stop after N video frames (default: run until the game exits)
 //   --shot PATH               write the final picture as PNG

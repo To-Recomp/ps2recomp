@@ -94,15 +94,8 @@ std::string Machine::cstr(u32 addr, u32 max) {
 
 // ---- Allocator ---------------------------------------------------------------------------------------------------------------------
 // A free list over [heap_lo, heap_hi): first fit from the bottom, or last fit from the top. Blocks are remembered by uid.
-namespace {
-std::map<u32, u32>& free_list() {
-  static std::map<u32, u32> f;  // lo -> hi
-  return f;
-}
-}  // namespace
-
 u32 Machine::alloc(u32 size, u32 align, bool top, const std::string& name, u32* uid, u32 fixed) {
-  auto& fl = free_list();
+  auto& fl = free_ranges;
   if (fl.empty() && heap_hi > heap_lo && blocks.empty()) fl[heap_lo] = heap_hi;
   if (align < 4) align = 4;
   size = (size + 63u) & ~63u;  // the kernel rounds blocks up
@@ -146,7 +139,7 @@ u32 Machine::alloc(u32 size, u32 align, bool top, const std::string& name, u32* 
 void Machine::free_block(u32 uid) {
   const auto it = blocks.find(uid);
   if (it == blocks.end()) return;
-  auto& fl = free_list();
+  auto& fl = free_ranges;
   u32 lo = it->second.addr, hi = lo + it->second.size;
   blocks.erase(it);
   auto next = fl.lower_bound(lo);
@@ -219,13 +212,24 @@ int Machine::run() {
     std::fprintf(stderr, "psprt: no generated module registered\n");
     return 2;
   }
-  disc = std::make_unique<ps2rt::Disc>();
-  if (!disc->open(opt.disc)) {
-    std::fprintf(stderr, "psprt: cannot open the disc image %s\n", opt.disc.c_str());
-    return 2;
-  }
   std::vector<u8> bytes;
-  if (!disc->read_file(opt.module_path, bytes)) {
+  if (!opt.disc.empty()) {
+    disc = std::make_unique<ps2rt::Disc>();
+    if (!disc->open(opt.disc)) {
+      std::fprintf(stderr, "psprt: cannot open the disc image %s\n", opt.disc.c_str());
+      return 2;
+    }
+  }
+  if (!opt.module_file.empty()) {
+    std::FILE* f = std::fopen(opt.module_file.c_str(), "rb");
+    if (!f) {
+      std::fprintf(stderr, "psprt: cannot read %s\n", opt.module_file.c_str());
+      return 2;
+    }
+    u8 buf[65536];
+    for (std::size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) bytes.insert(bytes.end(), buf, buf + n);
+    std::fclose(f);
+  } else if (!disc || !disc->read_file(opt.module_path, bytes)) {
     std::fprintf(stderr, "psprt: %s is not on the disc\n", opt.module_path.c_str());
     return 2;
   }

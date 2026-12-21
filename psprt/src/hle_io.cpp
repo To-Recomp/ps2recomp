@@ -53,7 +53,7 @@ s32 do_open(Machine& m, const std::string& path, u32 flags) {
   f.path = path;
   if (on_disc) {
     ps2rt::Disc::Entry e;
-    if (!m.disc->find(p, e)) return kErrIoNoEnt;
+    if (!m.disc || !m.disc->find(p, e)) return kErrIoNoEnt;
     f.disc = true;
     f.lsn = e.lsn;
     f.size = e.size;

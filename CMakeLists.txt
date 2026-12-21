@@ -131,6 +131,22 @@ if(BUILD_TESTING)
     target_link_libraries(ps1rt_${tname} PRIVATE ps1rt)
     add_test(NAME ps1rt_${tname} COMMAND ps1rt_${tname})
   endforeach()
+  # End to end for the PSP: the synthetic program runs as generated code and in the interpreter.
+  set(E2E_PSP_DIR ${CMAKE_CURRENT_BINARY_DIR}/e2e_psp)
+  add_executable(e2e_psp_program tests/e2e_psp_program.cpp)
+  target_link_libraries(e2e_psp_program PRIVATE ps2recomp)
+  add_custom_command(OUTPUT ${E2E_PSP_DIR}/e2e.elf
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${E2E_PSP_DIR}
+    COMMAND e2e_psp_program ${E2E_PSP_DIR}/e2e.elf
+    DEPENDS e2e_psp_program)
+  add_custom_command(OUTPUT ${E2E_PSP_DIR}/game/game.hpp ${E2E_PSP_DIR}/game/game_000.cpp ${E2E_PSP_DIR}/game/game_table.cpp
+    COMMAND psp-gen ${E2E_PSP_DIR}/e2e.elf ${E2E_PSP_DIR}/game
+    DEPENDS psp-gen ${E2E_PSP_DIR}/e2e.elf)
+  add_executable(psp_e2e tests/e2e_psp_run.cpp ${E2E_PSP_DIR}/game/game_000.cpp ${E2E_PSP_DIR}/game/game_table.cpp)
+  target_include_directories(psp_e2e PRIVATE ${E2E_PSP_DIR}/game tests)
+  target_link_libraries(psp_e2e PRIVATE psprt)
+  add_test(NAME psp_e2e COMMAND psp_e2e ${E2E_PSP_DIR}/e2e.elf)
+
   add_executable(psp_tests tests/test_psp.cpp)
   target_link_libraries(psp_tests PRIVATE ps2recomp)
   add_test(NAME psp_tests COMMAND psp_tests)

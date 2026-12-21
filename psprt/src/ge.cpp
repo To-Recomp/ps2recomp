@@ -199,22 +199,22 @@ void Ge::exec(GeList& l, u32 op, u32 arg) {
 }
 
 // ---- CLUT and block transfer -------------------------------------------------------------------------------------------------------
+// LOADCLUT copies the palette as the game wrote it; the entries are interpreted with the CLUTFORMAT that is current when a texel is sampled.
 void Ge::load_clut() {
   const u32 addr = (reg_[CLUTADDR] & 0x00ffffffu) | ((reg_[CLUTADDRUPPER] & 0x00ff0000u) << 8);
   const u32 blocks = reg_[LOADCLUT] & 0x3f;
-  const u32 fmt = reg_[CLUTFORMAT] & 3;
-  const u32 bytes = blocks * 32;
+  const u32 bytes = std::min<u32>(blocks * 32, static_cast<u32>(clut_.size() * 4));
   const u8* p = mem(addr, bytes);
   if (!p) return;
   std::fill(clut_.begin(), clut_.end(), 0u);
-  if (fmt == 3) {
-    for (u32 i = 0; i < bytes / 4 && i < clut_.size(); ++i) clut_[i] = rd32(p + 4 * i);
-  } else {
-    for (u32 i = 0; i < bytes / 2 && i < clut_.size(); ++i) {
-      const u16 v = rd16(p + 2 * i);
-      clut_[i] = fmt == 0 ? expand565(v) : fmt == 1 ? expand5551(v) : expand4444(v);
-    }
-  }
+  std::memcpy(clut_.data(), p, bytes);
+}
+
+u32 Ge::clut_entry(u32 index) const {
+  const u32 fmt = reg_[CLUTFORMAT] & 3;
+  if (fmt == 3) return clut_[index & 1023];
+  const u16 v = static_cast<u16>(clut_[(index & 2047) >> 1] >> (16 * (index & 1)));
+  return fmt == 0 ? expand565(v) : fmt == 1 ? expand5551(v) : expand4444(v);
 }
 
 void Ge::block_transfer() {
@@ -341,10 +341,10 @@ void Ge::prim(u32 type, u32 count) {
   ++prims;
   static const bool trace = std::getenv("PSPRT_GE_TRACE") != nullptr;
   if (trace && m_.frames_shown >= static_cast<u64>(std::strtoull(std::getenv("PSPRT_GE_TRACE"), nullptr, 10))) {
-    std::fprintf(stderr, "[ge] f%llu prim type %u count %u vtype %06x fb %08x fmt %u z %08x tex %u@%08x fmt %u size %02x blend %u/%08x atest %u/%08x ztest %u clear %u vaddr %08x\n",
+    std::fprintf(stderr, "[ge] f%llu prim type %u count %u vtype %06x fb %08x fmt %u z %08x tex %u@%08x fmt %u size %02x blend %u/%08x atest %u/%08x ztest %u clear %u vaddr %08x clutfmt %06x texmode %x func %06x filter %x\n",
                  static_cast<unsigned long long>(m_.frames_shown), type, count, reg_[VERTEXTYPE], fb_addr(), reg_[FRAMEBUFPIXFORMAT] & 3, zb_addr(), reg_[TEXTUREMAPENABLE] & 1,
                  (reg_[TEXADDR0] & 0xffffff) | ((reg_[TEXBUFWIDTH0] & 0xf0000) << 8), reg_[TEXFORMAT] & 15, reg_[TEXSIZE0] & 0xffff, reg_[ALPHABLENDENABLE] & 1, reg_[BLENDMODE],
-                 reg_[ALPHATESTENABLE] & 1, reg_[ALPHATEST], reg_[ZTESTENABLE] & 1, reg_[CLEARMODE] & 1, vaddr_);
+                 reg_[ALPHATESTENABLE] & 1, reg_[ALPHATEST], reg_[ZTESTENABLE] & 1, reg_[CLEARMODE] & 1, vaddr_, reg_[CLUTFORMAT], reg_[TEXMODE], reg_[TEXFUNC], reg_[TEXFILTER]);
   }
   const VType t = decode_type(reg_[VERTEXTYPE]);
   const u32 size = vertex_size(t) * t.nmorph;
@@ -406,7 +406,7 @@ u32 Ge::texel(int x, int y) const {
   auto from_clut = [&](u32 idx) {
     const u32 cf = reg_[CLUTFORMAT];
     const u32 shift = (cf >> 2) & 31, mask = (cf >> 8) & 255, start = (cf >> 16) & 31;
-    return clut_[(((idx >> shift) & mask) | (start << 4)) & 1023];
+    return clut_entry(((idx >> shift) & mask) | (start << 4));
   };
   switch (fmt) {
     case 0: return expand565(rd16(p));
@@ -633,7 +633,7 @@ void Ge::draw_sprite(const Vertex& a, const Vertex& b) {
     for (int x = std::max(x0, 0); x < std::min(x1, 1024); ++x) {
       const float fx = dx != 0 ? (x + 0.5f - a.x) / dx : 0, fy = dy != 0 ? (y + 0.5f - a.y) / dy : 0;
       const float u = a.u + (b.u - a.u) * fx, v = a.v + (b.v - a.v) * fy;
-      plot(x, y, clear ? 0 : z, b.color, u, v, b.color, textured);
+      plot(x, y, z, b.color, u, v, b.color, textured);
     }
   }
 }
