@@ -16,9 +16,11 @@ u8* ge_mem(Cpu& c, u32 a, u32 len) {
   const u32 p = a & 0x3fffffffu;
   if (p - kVramBase < 0x00800000u) {
     const u32 o = (p - kVramBase) & (kVramSize - 1);
-    return o + len <= kVramSize ? c.vram + o : nullptr;
+    return len <= kVramSize && o <= kVramSize - len ? c.vram + o : nullptr;
   }
-  return detail::host(c, a, len);
+  if (p >= kRamBase && p - kRamBase < kRamSize) return len <= kRamSize - (p - kRamBase) ? c.ram + (p - kRamBase) : nullptr;
+  if (p >= kScratchBase && p - kScratchBase < kScratchSize) return len <= kScratchSize - (p - kScratchBase) ? c.scratch + (p - kScratchBase) : nullptr;
+  return nullptr;
 }
 
 Ge& ge() {

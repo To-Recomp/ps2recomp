@@ -49,9 +49,12 @@ inline void store(u8* p, T v) {
 // Host pointer for `len` bytes at the PSP address `a`, or nullptr when the range is not backed by memory.
 inline u8* host(Cpu& c, u32 a, u32 len) {
   const u32 p = a & 0x3fffffffu;
-  if (p - kRamBase <= kRamSize - len && p >= kRamBase) return c.ram + (p - kRamBase);
-  if (p - kVramBase < 0x00800000u) return c.vram + ((p - kVramBase) & (kVramSize - 1));
-  if (p - kScratchBase <= kScratchSize - len && p >= kScratchBase) return c.scratch + (p - kScratchBase);
+  if (p >= kRamBase && p - kRamBase < kRamSize && len <= kRamSize - (p - kRamBase)) return c.ram + (p - kRamBase);
+  if (p >= kVramBase && p - kVramBase < 0x00800000u) {
+    const u32 off = (p - kVramBase) & (kVramSize - 1);
+    return len <= kVramSize - off ? c.vram + off : nullptr;
+  }
+  if (p >= kScratchBase && p - kScratchBase < kScratchSize && len <= kScratchSize - (p - kScratchBase)) return c.scratch + (p - kScratchBase);
   return nullptr;
 }
 

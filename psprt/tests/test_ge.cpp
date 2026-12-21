@@ -290,6 +290,29 @@ void test_blend() {
   CHECK_EQ(f.px(0, 0) & 255, 116u);
 }
 
+// Buffer pointers without the VRAM upper byte (as the game sets them) still address VRAM; oversized scissors must not touch foreign memory.
+void test_vram_offsets() {
+  Env e;
+  rect_col(e, kVerts, 0xff112233, 0, 0, 4, 4, 7);
+  List l(e);
+  l.cmd(0x9c, 0x1000).cmd(0x9d, 512).cmd(0x9e, 0x90000).cmd(0x9f, 512).cmd(0xd2, 3).cmd(0xd4, 0).cmd(0xd5, (1023 << 10) | 1023);
+  l.cmd(0x10, 0x080000).cmd(0x23, 1).cmd(0xde, 1).cmd(0x12, kVtCol).prim(6, 2, kVerts).end();
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  u32 v;
+  std::memcpy(&v, e.vram.data() + 0x1000, 4);
+  CHECK_EQ(v, 0xff112233u);
+  u16 z;
+  std::memcpy(&z, e.vram.data() + 0x90000, 2);
+  CHECK_EQ(z, 7u);
+  // A huge frame buffer that does not fit anywhere draws nothing (and does not crash).
+  Env f;
+  List lf(f);
+  lf.cmd(0x9c, 0x1f0000).cmd(0x9d, 2000).cmd(0xd4, 0).cmd(0xd5, 0).cmd(0x12, kVtCol).cmd(0x10, 0x080000);
+  rect_col(f, kVerts, 0xffffffff, 0, 0, 1, 1);
+  lf.prim(6, 2, kVerts).end();
+  f.ge.enqueue(f.c, kList, 0, 0, false);
+}
+
 void test_gouraud_triangle() {
   Env e;
   vcol(e, kVerts, 0xff0000ff, 0, 0);
@@ -529,6 +552,7 @@ int main() {
   test_fill_and_scissor();
   test_textures();
   test_blend();
+  test_vram_offsets();
   test_gouraud_triangle();
   test_3d_triangle();
   test_flow();

@@ -71,7 +71,8 @@ bool Ge::setup_target(Cpu& c) {
   T.fmt = reg_[0xd2] & 3;
   const int bpp = T.fmt == 3 ? 4 : 2;
   T.fb_stride = static_cast<int>(reg_[0x9d] & 0x7ff);
-  const u32 fb = (reg_[0x9c] & 0x00ffffffu) | ((reg_[0x9d] & 0x00ff0000u) << 8);
+  // The frame and depth buffers always live in VRAM, whatever the upper address byte says.
+  const u32 fb = kVramBase | (reg_[0x9c] & 0x001fffffu);
   T.sx1 = static_cast<int>(reg_[0xd4] & 0x3ff);
   T.sy1 = static_cast<int>((reg_[0xd4] >> 10) & 0x3ff);
   T.sx2 = static_cast<int>(reg_[0xd5] & 0x3ff) + 1;
@@ -94,7 +95,7 @@ bool Ge::setup_target(Cpu& c) {
   T.zwrite = T.ztest && !(reg_[0xe7] & 1);
   T.z_stride = static_cast<int>(reg_[0x9f] & 0x7ff);
   if (T.ztest || T.clear_depth) {
-    const u32 zb = (reg_[0x9e] & 0x00ffffffu) | ((reg_[0x9f] & 0x00ff0000u) << 8);
+    const u32 zb = kVramBase | (reg_[0x9e] & 0x001fffffu);
     if (T.z_stride) T.zb = ge_mem(c, zb, static_cast<u32>(T.sy2 * T.z_stride * 2));
     if (!T.zb) {
       T.ztest = T.zwrite = false;
