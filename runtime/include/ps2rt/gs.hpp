@@ -56,6 +56,10 @@ public:
     std::vector<u32> rgba;  // 0xAABBGGRR per pixel (R in the low byte), alpha 0xFF
   };
   bool read_frame(Frame& out);
+  // A rectangle of local memory as the drawing pipeline reads it: pixel format `psm` (0 CT32, 1 CT24, 2 CT16, 10 CT16S), buffer base
+  // `bp` in blocks of 64 words (TBP0, or FBP * 32), buffer width `bw` in units of 64 pixels. Same 0xAABBGGRR layout as Frame, alpha
+  // 0xFF. For diagnostics (runner --dump-vram).
+  void read_image(int psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& rgba);
 
   // What the program sent so far (diagnostics): bytes of image data and writes per drawing register (decimal register addresses).
   std::string stats() const;
