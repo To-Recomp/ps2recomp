@@ -4,7 +4,7 @@ Static recompilation of PlayStation 2 games (Emotion Engine, R5900): an ELF load
 
 `identify_sdk` names the Sony SDK functions of an executable from two kinds of evidence (see `docs/adr/0001`): kernel syscall wrappers (`addiu v1,zero,N; syscall; jr ra; nop`, named from the public ps2sdk numbering, `src/syscall_table.inc`) SIF RPC binds (the function called as `sceSifBindRpc(client, 0x8000xxxx, 0)` is found by its call sites; a function that binds the id of an SDK server (pad, mc, cdvd, mtap, fileio, iopheap, loadfile) belongs to that library) SIF RPC commands (a function that calls `sceSifCallRpc` on a bound client is named by the server and command number, from `src/rpc_table.inc`, which `tools/gen_rpc_table.py` generates from the public ps2sdk sources) and library strings (`sceMtapPortOpen: rpc error` names the function that prints it; `libpad: ...`, `SceStdioReadSema`, `Libcdvd ...` tag its library). Each result carries its reason. Library functions without such evidence stay unnamed.
 
-Status: the generator and the EE kernel work (see the end-to-end test); the SIF/IOP services, DMA, VU1/GIF and the GS, the SPU2 and the movie decoder do not exist yet, so a game cannot run.
+Status: a game boots on it. Tales of Symphonia (PS2, Japan) mounts its nine archives, runs its start-up and its own IOP sound modules, shows its menus and 3D models and takes controller input. Not working yet: the video of its movies (the IPU decodes MPEG-2 in the tests, but the movie player of that game never feeds it), sound output has not been heard (the sound chip is emulated, no voice is keyed in the first minutes of the game), speed is 10 to 17 frames per second in heavy scenes. See Limits.
 
 ## What it does
 
@@ -22,10 +22,15 @@ ps2-analyze sdk <elf>
 ## Generating and running code
 
 ```
-ps2-gen <elf> <out-dir> [--namespace game] [--per-file 12000] [--stats]
+ps2-gen <elf> <out-dir> [--namespace game] [--per-file 12000] [--stats] [--overlay NAME=FILE[@ADDRESS]]...
+ps2-gen - <out-dir> --iso GAME.ISO --config config/SLPS_254.00.cfg
 ```
 
-writes `game.hpp`, `game_table.cpp`, `game_NNN.cpp` and a `CMakeLists.txt` defining the static library `game_recomp`, which links `ps2rt`. Each function becomes `void f_XXXXXXXX(ps2rt::Cpu&)`; direct calls are C++ calls, branches are `goto`s, delay slots are copied beside the branch (the condition is evaluated before the slot when the slot could change it), jump tables become a `switch`, a branch or `j` to another function's entry becomes a tail call, and anything that needs a run-time lookup (`jalr`, `jr` through a register the analysis could not resolve) goes through `ps2rt::call`. Backward branches and function entries call `poll`, the point where the kernel may deliver interrupts or switch threads. The output is a translation of the player's executable: generate it on the player's machine and never commit or distribute it.
+writes `game.hpp`, `game_table.cpp`, `game_NNN.cpp` and a `CMakeLists.txt` defining the static library `game_recomp`, which links `ps2rt`. Each function becomes `void f_XXXXXXXX(ps2rt::Cpu&)`; direct calls are C++ calls, branches are `goto`s, delay slots are copied beside the branch (the condition is evaluated before the slot when the slot could change it), jump tables become a `switch`, a branch or `j` to another function's entry becomes a tail call, and anything that needs a run-time lookup (`jalr`, `jr` through a register the analysis could not resolve) goes through `ps2rt::call`. Backward branches and function entries call `poll`, the point where the kernel may deliver interrupts or switch threads. The output is a translation of the player's executable: it is produced on the player's machine and must never be committed or distributed.
+
+With `--iso` and `--config` the executable and the overlays are read from the player's disc image (the config names them; a `|` enters a CRI `.CVM` archive) and written next to the output; no tool outside this repository is needed.
+
+**Overlays.** Some games load code from the disc while they run. `--overlay` translates such an image into its own namespace (`ov_NAME`) and registers it with `ps2rt::register_overlay` together with the size and hash of the file. A call into the overlay's address range runs its functions once the memory holds exactly that file; a disc read or an IOP transfer over the range deactivates it until the memory matches again, so overlays that share an address range (as Tales of Symphonia's battle, map and movie overlays do) coexist. Files starting with `MWo3` carry their own load address and the size of their code.
 
 A program loads the segments into `ps2rt::Memory`, calls `game::register_game()`, and runs its entry point either directly or, for a game, as the first thread of a `ps2rt::Kernel`:
 
@@ -35,6 +40,20 @@ kernel.run([&](ps2rt::Cpu& c) { ps2rt::call(c, entry); });
 ```
 
 `ps2rt` semantics worth knowing: 32-bit results sign-extend and the upper 64 bits of a register are kept; `add`/`addi`/`dadd` do not trap on overflow; the FPU and VU0 follow the EE's non-IEEE rules (no NaN/Inf, denormals as zero, round toward zero, results saturate); `eret` clears the exception bit of COP0 Status and returns to the caller (libkernel uses it as a return after `mtc0 ra,ErrorEPC`); `bc0t`/`bc0f` read as "satisfied" and `bc2f` as "VU0 idle"; VU0 micro programs (`vcallms`) fault; there is no address translation (KSEG0/KSEG1 alias physical memory, `0x70000000` is the scratchpad, `0x11004000` VU0 data memory, anything else goes to a `Hardware` object).
+
+## The machine around the code
+
+| Component | Files | What it does |
+|---|---|---|
+| EE kernel | `kernel*.cpp` | threads, semaphores, alarms, interrupt handlers, the system call table (in guest memory), vertical blank |
+| EE hardware | `hardware.cpp` | timers, INTC, DMAC (normal, chain, scratchpad), VIF1/GIF/GS registers, SBUS |
+| IOP (SIF level) | `iop*.cpp` | the SIF command channel and the RPC servers of the standard IOP modules (loadfile, fileio, iopheap, cdvd, pad, memory card, multitap) implemented natively, so the EE-side libraries run unchanged |
+| IOP processor | `iopcpu*.cpp` | an R3000A interpreter, an IRX loader and the IOP kernel libraries (loadcore, sysmem, intrman, thbase, thsemap, thevent, timrman, sifman/sifcmd, libsd's hardware) for the modules a game brings itself (sound middleware); their RPC servers answer the EE |
+| SPU2 | `spu2*.cpp` | ADPCM voices, ADSR, mixing and reverb, DMA, interrupts; its output goes to the sound device |
+| GS | `gs*.cpp`, `gif.cpp` | a software rasterizer on a thread of its own behind the GIF; textured blits are batched and drawn on several threads |
+| VIF1 / VU1 | `vif1*.cpp`, `vu1*.cpp` | unpack, MPG/MSCAL, XGKICK, the VU1 micro program interpreter |
+| IPU | `ipu*.cpp` | MPEG-2 macroblock decoding, CSC, FIFOs, DMA channels 3 and 4 |
+| Front-end | `frontend/` | SDL2 window, game controller and keyboard, sound device (optional, `-DPS2RT_FETCH_SDL=ON` downloads SDL2) |
 
 ## Build and test
 
@@ -46,20 +65,27 @@ The tests use synthetic executables and instruction words; no game data. `ps2rt_
 
 ## Running a translated executable
 
-The generated project builds a `game_run` target (when `ps2recomp` is part of the same CMake build): `game_run <executable.elf> [--vblank HZ] [--timeout SECONDS] [--trace]`. `--timeout` stops the program and prints the state of its threads; with `--trace` it also prints the last calls (entry, return address, first arguments). On the reference executable it currently runs up to the first SIF call (kernel call 120), which needs the IOP layer that does not exist yet.
+The generated project builds a `game_run` target (when `ps2recomp` is part of the same CMake build):
+
+```
+game_run <executable.elf> --iso GAME.ISO [--headless] [--scale N] [--fullscreen]
+         [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD]
+         [--trace] [--trace-depth N] [--trace-first N] [--watch ADDR] [--watch-mem ADDR] [--profile] [--profile-thread N]
+         [--iop-log] [--iop-cpu-log] [--sys-log] [--hw-log] [--peek ADDR WORDS]
+```
+
+With SDL2 the game opens a window and reads the keyboard and a game controller (arrows, X/C/Z/S for cross/circle/square/triangle, Enter = start, Backspace = select, Q/W/E/R = L1/R1/L2/R2; F11 toggles full screen); without SDL2, or with `--headless`, it runs without one. `--press`, `--screenshot` and `--timeout` script a run (a screenshot also writes the video memory as `FILE.png.vram.png`); the debugging options print what the program does: calls, system calls, IOP and DMA traffic, where each thread spends its time, and the state of every thread when `--timeout` stops it.
 
 ## Limits
 
 - Kernel patches that a program copies into kernel memory and installs with `SetSyscall` are not translated; the kernel's own implementation of that call number runs instead.
-
-- Not verified against hardware or a reference emulator: the MMI multiply-accumulate family (`pmaddh`, `phmadh`, `phmsbh`, `pmulth`, `pdivbw` ...), the VU0 flag registers, the FPU's rounding on additions with very different exponents, and the kernel error codes. Instruction semantics follow the EE manuals and PCSX2's behaviour as I know it.
+- Code that is generated or decompressed at run time, and overlays that are not listed to `ps2-gen`, fault with `not the start of a recompiled function`.
+- Not verified against hardware or a reference emulator: the MMI multiply-accumulate family (`pmaddh`, `phmadh`, `phmsbh`, `pmulth`, `pdivbw` ...), the VU0 flag registers, the FPU's rounding on additions with very different exponents, the kernel error codes, the GS (mipmaps and antialiasing are ignored, the half-pixel convention rests on one game's sprite layout), the VU1 flag timing, the SPU2 (linear interpolation, reverb at half rate, MMIX bit layout) and the IPU (its IDCT is within one level of a reference IDCT, not bit exact; no concealment vectors, no 4:2:2/4:4:4). Instruction semantics follow the EE manuals and PCSX2's behaviour as I know it.
+- The IOP processor model runs one instruction per clock without caches, and its kernel libraries cover what the modules of one game import (`sceSifCallRpc` from IOP code, `ioman`, `cdvdman` and `fileio` imports are not implemented).
+- Memory cards are not implemented (the services answer "no card"); the multitap reports none.
 - `setjmp`/`longjmp` and any code that returns to an address other than its caller cannot work: a recompiled function returns to its C++ caller.
 - Threads have separate VU0 register files, which a real EE does not.
-
-- VU0 macro instructions and the `$vf` operand order are decoded structurally; they were not compared with a reference.
-- Only the integer/branch part of the decoder was cross-checked with another disassembler (LLVM, MIPS III): on a real executable the two agree on every instruction both decode, apart from alias names.
-- SDK identification is incomplete by design: only functions with a syscall or a self-naming/library string are found. `libpad`, `libmc`, `libcdvd`, `sif` and `libgraph` bodies without strings stay unnamed.
-- A function that loads a message printed by a game's own code (not the SDK) could be tagged wrongly if the message starts like an SDK one; a string loaded by several functions names none of them.
+- SDK identification is incomplete by design: only functions with a syscall or a self-naming/library string are found. A function that loads a message printed by a game's own code could be tagged wrongly if the message starts like an SDK one.
 - Function ends are the extent of the reached code, not a proven boundary; five `jr` through a register remain unresolved on the reference executable.
 
 License: GPL v3 (`LICENSE`).
