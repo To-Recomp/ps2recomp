@@ -157,4 +157,17 @@ Elf Elf::from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, s
   return e;
 }
 
+Elf Elf::from_segments(std::uint32_t entry, std::uint32_t flags, std::vector<Segment> segments) {
+  Elf e;
+  e.entry_ = entry;
+  e.flags_ = flags;
+  e.segments_ = std::move(segments);
+  std::sort(e.segments_.begin(), e.segments_.end(), [](const Segment& a, const Segment& b) { return a.vaddr < b.vaddr; });
+  for (std::size_t i = 1; i < e.segments_.size(); ++i) {
+    if (std::uint64_t(e.segments_[i - 1].vaddr) + e.segments_[i - 1].mem_size > e.segments_[i].vaddr) throw Error("overlapping segments");
+  }
+  if (e.segments_.empty()) throw Error("no loadable segment");
+  return e;
+}
+
 }  // namespace ps2recomp

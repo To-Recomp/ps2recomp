@@ -44,7 +44,7 @@ struct Analysis {
 // A last pass looks for prologues (`addiu sp,sp,-N`) that nothing reaches (functions called through
 // vtables or tables built at run time) inside the span covered by the code found so far; such a candidate
 // is kept only when everything reachable from it decodes as valid instructions.
-enum class Isa : std::uint8_t { R5900, R3000 };
+enum class Isa : std::uint8_t { R5900, R3000, Allegrex };
 
 struct AnalysisOptions {
   // The instruction set of the executable (the PlayStation 1's R3000A or the PS2's R5900).

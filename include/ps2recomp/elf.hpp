@@ -33,6 +33,8 @@ public:
   // one executable segment (the format does not separate code from data); the entry is the header's initial pc. Throws Error on a
   // wrong magic or a size the file does not hold.
   static Elf from_psx(const std::vector<std::uint8_t>& bytes);
+  // An image assembled by a loader (a PSP module placed in memory): the segments as given, sorted, which must not overlap.
+  static Elf from_segments(std::uint32_t entry, std::uint32_t flags, std::vector<Segment> segments);
   // A code image without an ELF around it (an overlay): one readable, executable segment at `vaddr`.
   // The first `text_size` bytes are code, the rest is data.
   static Elf from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, std::uint32_t entry, std::uint32_t text_size);
