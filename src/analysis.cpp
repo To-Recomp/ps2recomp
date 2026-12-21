@@ -272,7 +272,30 @@ Analysis analyze(const Elf& elf, const AnalysisOptions& options) {
   std::uint32_t reliable_hi = 0;
   for (const auto& [e, f] : out.functions) reliable_hi = std::max(reliable_hi, f.end);
   const std::uint32_t scan_hi = c.hi;  // data tables can lie anywhere in the file-backed bytes
-  if (!options.whole_code_range) c.hi = std::min(c.hi, reliable_hi);
+  if (!options.whole_code_range) {
+    // Code that only a table of function pointers reaches can lie past that point (static constructors, ctor/dtor lists): a run of
+    // consecutive words that all point at function-looking code there is not an accident. The whole code range is open for these
+    // seeds and for what they reach; the limit goes back to the end of what was found.
+    constexpr unsigned kMinRun = 8;
+    c.hi = scan_hi;
+    std::vector<std::uint32_t> run, seeds;
+    auto flush = [&] {
+      if (run.size() >= kMinRun) seeds.insert(seeds.end(), run.begin(), run.end());
+      run.clear();
+    };
+    for (std::uint32_t a = c.lo; a + 4 <= scan_hi; a += 4) {
+      std::uint32_t w;
+      if (c.own(a) == 0 && elf.word(a, w) && w >= reliable_hi && w < scan_hi && (w & 3) == 0 && c.own(w) == 0 && (c.looks_like_function(w) || c.looks_like_leaf(w))) {
+        run.push_back(w);
+      } else {
+        flush();
+      }
+    }
+    flush();
+    for (std::uint32_t w : seeds) c.add_seed(w, c.looks_like_function(w) ? Origin::DataPointer : Origin::Leaf);
+    drain();
+    c.hi = std::min(scan_hi, reliable_hi);
+  }
 
   // Guessed seeds, to a fixpoint: constants and data words that point at a function-looking address.
   for (int round = 0; round < 8; ++round) {

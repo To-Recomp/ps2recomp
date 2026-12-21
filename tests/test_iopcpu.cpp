@@ -1615,6 +1615,64 @@ void test_modules_run() {
   });
 }
 
+// The command channel between a module and the EE: sceSifSetSreg from the EE reaches the module's sceSifGetSreg (shared software
+// registers), and sceSifSendCmdIntr sends like sceSifSendCmd and then runs its completion callback with the caller's data.
+void test_sif_sreg_and_send_cmd_intr() {
+  Env e;
+  Iop& iop = *e.iop;
+  e.kernel->run([&](Cpu& c) {
+    g_main = sys(c, 47);
+    sys(c, 18, 5, 0x100100, 0, 0);
+    sys(c, 22, 5);
+    send_cmd(c, 0x80000002, {kPktBuf});
+    send_cmd(c, 0x80000002, {}, 0, 0, 0, 1);
+    wait_packets(c, 1);
+    for (int i = 0; i < 200 && iop.sreg(5) != 0xABCD; ++i) {
+      if (i == 0) send_cmd(c, 0x80000001, {5, 0xABCD});
+      sys(c, 24, 200, 0x100200, 0);
+      sys(c, 50);
+    }
+    CHECK_EQ(iop.sreg(5), 0xABCD);
+
+    const Server lf = bind(c, 0x80000006);
+    IrxAsm s;
+    s.imports("sifcmd", 0x0101, {28});
+    s.label("_start");
+    s.ins({addiu(sp, sp, static_cast<u32>(-48)), sw(ra, 44, sp)});
+    s.la(t0, "cb");
+    s.ins({sw(zero, 16, sp), sw(zero, 20, sp), sw(t0, 24, sp), addiu(t1, zero, 0x1234), sw(t1, 28, sp)});
+    s.ins(addiu(a0, zero, 0x77));
+    s.la(a1, "d_pkt");
+    s.ins({addiu(a2, zero, 0x20), addu(a3, zero, zero)});
+    s.jal("sifcmd:28");
+    s.ins({addu(v0, zero, zero), lw(ra, 44, sp), addiu(sp, sp, 48), jr(ra), nop});
+    s.label("cb");  // (data): remember it
+    s.la(t0, "d_cb");
+    s.ins({sw(a0, 0, t0), jr(ra), nop});
+    s.label("data");
+    s.label("d_cb");
+    s.word(0);
+    s.label("d_pkt");
+    for (int i = 0; i < 8; ++i) s.word(0);
+    const auto st = s.build("sendcmd", "_start", "data");
+    g_cids.clear();
+    load_module_buffer(c, lf, st.elf, "", 0);
+    IopRuntime* rt = iop.runtime();
+    CHECK(rt != nullptr);
+    if (!rt) return;
+    const u8* cb_word = iop.ram(rt->modules()[0].base + st.labels.at("d_cb"), 4);
+    u32 got = 0;
+    for (int i = 0; i < 200; ++i) {
+      std::memcpy(&got, cb_word, 4);
+      if (got && std::find(g_cids.begin(), g_cids.end(), 0x77u) != g_cids.end()) break;
+      sys(c, 24, 200, 0x100200, 0);
+      sys(c, 50);
+    }
+    CHECK(std::find(g_cids.begin(), g_cids.end(), 0x77u) != g_cids.end());
+    CHECK_EQ(got, 0x1234);
+  });
+}
+
 void test_spu2_adapter() {
   // The real chip behind the bus: the register window reaches it, and its interrupt callback raises the IOP's SPU line.
   Spu2 spu;
@@ -1642,6 +1700,7 @@ int main() {
   test_counters_and_dma();
   test_irx_format();
   test_modules_run();
+  test_sif_sreg_and_send_cmd_intr();
   test_spu2_adapter();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

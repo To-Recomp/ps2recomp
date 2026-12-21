@@ -63,6 +63,8 @@ cmake -S . -B /var/tmp/ps2recomp-build -G Ninja && cmake --build /var/tmp/ps2rec
 
 The tests use synthetic executables and instruction words; no game data. `ps2rt_tests` checks instruction semantics against hand-worked values, `ps2rt_kernel_tests` the scheduler (on virtual time), and `ps2_e2e` builds a synthetic executable, translates it with `ps2-gen`, compiles the result against `ps2rt` and runs it.
 
+**Scratch build from a disc image.** `scripts/scratch-build.sh --work DIR --iso GAME.ISO --config GAME.cfg [--jobs N] [--no-build]` (or `--elf FILE`) builds `ps2-gen`, translates the executable and overlays, writes a CMake project that adds this checkout and builds `game_run`, all under DIR (keep it outside any git tree; delete it afterwards). The last output line is the path of `game_run`. Game repositories wrap it with their own config (see `toa-recomp/scripts/ps2-scratch.sh`).
+
 ## Running a translated executable
 
 The generated project builds a `game_run` target (when `ps2recomp` is part of the same CMake build):

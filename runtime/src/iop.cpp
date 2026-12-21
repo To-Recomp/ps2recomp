@@ -13,7 +13,9 @@ namespace ps2rt {
 namespace {
 
 constexpr u32 kCmdBuf = 0x0001F000;       // where the EE sends command packets (IOP address)
-constexpr u32 kHeapLo = 0x00080000, kHeapHi = 0x001B0000;
+// The IOP heap. A game checks how much of the IOP's 2 MiB is free after it loaded its modules (Tales of the Abyss wants 512 KiB left for
+// its sound engine); native services take none of it, so it starts right after the command area.
+constexpr u32 kHeapLo = 0x00040000, kHeapHi = 0x001B0000;
 constexpr u32 kServerBuf = 0x001B0000;    // 16 KiB per server: send buffer then the cbuf
 constexpr u32 kServerStride = 0x4000;
 constexpr u32 kSdBase = 0x0F000000;       // the "server data" pointers handed to the EE
@@ -240,6 +242,9 @@ void Iop::handle_command(const u8* pkt, u32 size) {
         post_command(kCidSetSreg, p);
       }
       break;
+    case kCidSetSreg:  // sceSifSetSreg on the EE: register and value follow the header
+      if (size >= 24 && rd32(pkt, 16) < 32) sregs_[rd32(pkt, 16)] = rd32(pkt, 20);
+      break;
     case kCidResetCmd:
       reset(pkt);
       break;
@@ -250,7 +255,16 @@ void Iop::handle_command(const u8* pkt, u32 size) {
       rpc_call(pkt);
       break;
     default:
-      if (rt_ && rt_->sif_command(cid, cmd_dest_)) break;  // a handler a module of the program registered
+      if (rt_ && rt_->sif_command(cid, cmd_dest_)) {  // a handler a module of the program registered
+        std::string hex;
+        for (u32 i = 16; i < size && i < 16 + 32; ++i) {
+          char b[4];
+          std::snprintf(b, sizeof b, "%02x", pkt[i]);
+          hex += b;
+        }
+        log("SIF command 0x%08x (%u bytes) to a module's handler %s", cid, size, hex.c_str());
+        break;
+      }
       log("unhandled SIF command 0x%08x (opt %u, %u bytes)", cid, opt, size);
       break;
   }
@@ -275,6 +289,7 @@ void Iop::reset(const u8* pkt) {
     }
   }
   heap_next_ = kHeapLo;
+  std::memset(sregs_, 0, sizeof sregs_);
   last_run_ns_ = 0;
   if (memcard_) memcard_->reinsert();  // mcman starts over: the first operation finds the card "changed"
   regs_[4] = 0;
@@ -486,7 +501,16 @@ u64 Iop::tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
       const std::vector<u8>& pkt = out_.front();
       std::memcpy(ee_.ptr(ee_cmdbuf_ + 4, static_cast<std::size_t>(pkt.size()) - 4), pkt.data() + 4, pkt.size() - 4);
       std::memcpy(ee_.ptr(ee_cmdbuf_, 4), pkt.data(), 4);
-      if (log_) log("deliver command 0x%08x (%zu bytes)", rd32(pkt.data(), 8), pkt.size());
+      if (log_) {
+        const u32 cid = rd32(pkt.data(), 8);
+        std::string hex;  // a program's own command: its first payload bytes tell what it carries
+        for (std::size_t i = 16; (cid & 0x80000000u) == 0 && i < pkt.size() && i < 16 + 32; ++i) {
+          char b[4];
+          std::snprintf(b, sizeof b, "%02x", pkt[i]);
+          hex += b;
+        }
+        log("deliver command 0x%08x (%zu bytes)%s%s", cid, pkt.size(), hex.empty() ? "" : " ", hex.c_str());
+      }
       out_.pop_front();
       raised.push_back({1, kSif0});
     }

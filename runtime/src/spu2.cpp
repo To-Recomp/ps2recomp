@@ -88,6 +88,7 @@ void Spu2::Impl::check_irq(int ci, std::uint32_t start, std::uint32_t words) {
 }
 
 void Spu2::Impl::transfer(int ci, std::uint8_t* host, std::uint32_t bytes, bool to_spu) {
+  (to_spu ? dma_to_spu : dma_from_spu)[ci & 1] += bytes;
   Core& c = core[ci];
   const std::uint32_t words = (bytes + 1) / 2;
   check_irq(ci, c.tsa, words);
@@ -331,9 +332,10 @@ std::string Spu2::describe() const {
   for (int c = 0; c < 2; ++c)
     for (const Voice& v : s.core[c].v)
       if (v.phase != Phase::Off) ++on[c];
-  char buf[200];
-  std::snprintf(buf, sizeof buf, "spu2: keyed-on voices core0=%d core1=%d, frames produced=%llu dropped=%llu queued=%zu", on[0],
-                on[1], static_cast<unsigned long long>(s.produced), static_cast<unsigned long long>(s.dropped), s.ring_count);
+  char buf[300];
+  std::snprintf(buf, sizeof buf, "spu2: keyed-on voices core0=%d core1=%d, DMA to the chip %llu+%llu bytes, frames produced=%llu dropped=%llu queued=%zu",
+                on[0], on[1], static_cast<unsigned long long>(s.dma_to_spu[0]), static_cast<unsigned long long>(s.dma_to_spu[1]),
+                static_cast<unsigned long long>(s.produced), static_cast<unsigned long long>(s.dropped), s.ring_count);
   return buf;
 }
 

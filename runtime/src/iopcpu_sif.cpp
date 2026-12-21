@@ -64,9 +64,9 @@ const HleEntry kTable[] = {
     // ---- sifcmd ----
     {"sifcmd", 4, "sceSifInitCmd", HLE { c.set(0); }},
     {"sifcmd", 5, "sceSifExitCmd", HLE { c.set(0); }},
-    {"sifcmd", 6, "sceSifGetSreg", HLE { c.ret = c.arg(0) < 32 ? c.rt.sregs_[c.arg(0)] : 0; }},
+    {"sifcmd", 6, "sceSifGetSreg", HLE { c.ret = c.arg(0) < 32 ? c.rt.iop().sreg(c.arg(0)) : 0; }},
     {"sifcmd", 7, "sceSifSetSreg", HLE {  // the register lives on the EE side: tell it
-       if (c.arg(0) < 32) c.rt.sregs_[c.arg(0)] = c.arg(1);
+       if (c.arg(0) < 32) c.rt.iop().sreg(c.arg(0)) = c.arg(1);
        std::vector<u8> p(8);
        const u32 idx = c.arg(0), val = c.arg(1);
        std::memcpy(p.data(), &idx, 4);
@@ -86,6 +86,11 @@ const HleEntry kTable[] = {
      }},
     {"sifcmd", 12, "sceSifSendCmd", HLE { send_cmd(c); }},
     {"sifcmd", 13, "isceSifSendCmd", HLE { send_cmd(c); }},
+    {"sifcmd", 28, "sceSifSendCmdIntr", HLE {  // as sceSifSendCmd; the completion callback(data) runs once the packet is on its way
+       send_cmd(c);
+       const IopRuntime::Callback done{c.arg(6), c.arg(7), c.cpu.r[28]};
+       if (done.fn) c.rt.schedule_event(1, [rt = &c.rt, done] { rt->call_guest(done, done.arg); });
+     }},
     {"sifcmd", 14, "sceSifInitRpc", HLE { c.set(0); }},
     {"sifcmd", 18, "sceSifCheckStatRpc", HLE { c.set(0); }},
     {"sifcmd", 17, "sceSifRegisterRpc", HLE {

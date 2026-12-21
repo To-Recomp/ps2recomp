@@ -105,6 +105,13 @@ if(BUILD_TESTING)
     add_test(NAME ps2rt_iopcpu_tests COMMAND ps2rt_iopcpu_tests)
   endif()
 
+  # scripts/scratch-build.sh up to the configured project (no compile), on the end-to-end executable.
+  find_program(PS2RT_BASH bash)
+  if(PS2RT_BASH AND NOT WIN32)
+    add_test(NAME ps2_scratch_build COMMAND ${PS2RT_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scratch_build_test.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/e2e/e2e.elf $<TARGET_FILE:ps2-gen>)
+    set_tests_properties(ps2_scratch_build PROPERTIES DEPENDS ps2_e2e)
+  endif()
+
   # End to end: build a synthetic executable, translate it with ps2-gen, compile the result against ps2rt and run it.
   set(E2E_DIR ${CMAKE_CURRENT_BINARY_DIR}/e2e)
   add_executable(e2e_program tests/e2e_program.cpp)

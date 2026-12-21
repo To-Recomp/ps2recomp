@@ -115,6 +115,7 @@ struct Spu2::Impl {
   std::vector<std::int16_t> ring;  // interleaved L,R
   std::size_t ring_head = 0, ring_count = 0;
   std::uint64_t produced = 0, dropped = 0;
+  std::uint64_t dma_to_spu[2] = {}, dma_from_spu[2] = {};  // bytes moved by DMA, per core (diagnostics)
   std::uint64_t frame_acc = 0;  // time not yet turned into frames, in ns * 48000 (a frame is 1e9 units)
 
   Impl();

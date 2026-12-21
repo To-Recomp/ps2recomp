@@ -222,6 +222,31 @@ static void test_analysis_jump_table() {
   CHECK(a.owner[(0x100038 - a.code_lo) / 4] == 0x100000 && a.owner[(0x100040 - a.code_lo) / 4] == 0x100000);
 }
 
+static void test_analysis_pointer_table_past_reached_code() {
+  // A table of eight function pointers lies past everything the entry point reaches; its targets (static constructors) lie there too.
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  std::vector<std::uint32_t> w(0x200, NOP);
+  w[at(0x100000)] = ADDIU_SP_M16; w[at(0x100004)] = JR_RA; w[at(0x100008)] = ADDIU_SP_P16;  // the entry function
+  const std::uint32_t table = 0x100400;
+  for (unsigned k = 0; k < 8; ++k) {
+    const std::uint32_t f = 0x100200 + 0x20 * k;
+    w[at(f)] = ADDIU_SP_M16; w[at(f + 4)] = JAL(0x100300); w[at(f + 8)] = NOP; w[at(f + 12)] = JR_RA; w[at(f + 16)] = ADDIU_SP_P16;
+    w[at(table) + k] = f;
+  }
+  w[at(0x100300)] = JR_RA; w[at(0x100304)] = NOP;  // shared helper, reached only from the constructors
+  // Three pointers are a coincidence, not a table.
+  std::vector<std::uint32_t> few = w;
+  for (unsigned k = 3; k < 8; ++k) few[at(table) + k] = 0;
+  const auto load = [&](const std::vector<std::uint32_t>& v) {
+    return Elf::parse(make_elf(0x100000, {{0x100000, static_cast<std::uint32_t>(v.size() * 4), static_cast<std::uint32_t>(v.size() * 4), 5, words(v)}}));
+  };
+  const Analysis a = analyze(load(w));
+  for (unsigned k = 0; k < 8; ++k) CHECK(a.functions.count(0x100200 + 0x20 * k));
+  CHECK(a.functions.count(0x100300));
+  const Analysis b = analyze(load(few));
+  CHECK(!b.functions.count(0x100200 + 0x20 * 5));
+}
+
 static void test_sdk_identification() {
   auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
   std::vector<std::uint32_t> w(0x100, 0);
@@ -400,6 +425,7 @@ int main() {
   test_analysis_discovers_functions();
   test_analysis_sweep_rejects_data();
   test_analysis_jump_table();
+  test_analysis_pointer_table_past_reached_code();
   test_sdk_identification();
   test_sdk_rpc_bind();
   test_sdk_rpc_call();

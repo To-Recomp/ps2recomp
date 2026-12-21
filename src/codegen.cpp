@@ -464,6 +464,8 @@ int main(int argc, char** argv) {
   std::size_t trace_first = 0;  // --trace-first N: the last N functions met for the first time, in order
   int profile_thread = 0;  // --profile-thread N: where thread N spends its time
   std::uint32_t watch_mem = 0;  // --watch-mem: report every change of this word, with the code running at the time
+  struct Poke { double at; std::uint32_t addr, value; };
+  std::vector<Poke> pokes;  // --poke-at SEC ADDR VALUE: store a word at that time, to test a guess about the program
   std::vector<std::pair<std::uint32_t, std::uint32_t>> peeks;  // memory ranges to print when the program stops
   std::string iso;
   std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
@@ -492,6 +494,13 @@ int main(int argc, char** argv) {
     }
     else if (a == "--profile-thread" && i + 1 < argc) profile_thread = std::atoi(argv[++i]);
     else if (a == "--watch-mem" && i + 1 < argc) watch_mem = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+    else if (a == "--poke-at" && i + 3 < argc) {
+      Poke pk{};
+      pk.at = std::atof(argv[++i]);
+      pk.addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      pk.value = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      pokes.push_back(pk);
+    }
     else if (a == "--peek" && i + 2 < argc) {
       const auto addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       peeks.push_back({addr, static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0))});
@@ -574,6 +583,12 @@ int main(int argc, char** argv) {
           if (profile_thread > 0) ++thread_samples[kernel.thread_pc(profile_thread)];
           std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
+      });
+    }
+    for (const Poke& pk : pokes) {
+      helpers.threads.emplace_back([&, pk] {
+        helpers.sleep_unless_finished(pk.at);
+        if (!helpers.finished) mem->wr<std::uint32_t>(pk.addr, pk.value);
       });
     }
     if (watch_mem) {
