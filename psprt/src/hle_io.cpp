@@ -223,6 +223,7 @@ void IoGetstat(Cpu& c) {
   std::string dev, rest;
   if (!split_path(path, dev, rest)) return ret(c, kErrNoEnt);
   u64 size = 0;
+  u32 first_lba = 0;
   bool dir = false;
   if (is_disc(dev)) {
     u32 lsn, sz;
@@ -230,8 +231,10 @@ void IoGetstat(Cpu& c) {
     if (rest.rfind("sce_lbn", 0) == 0) {
       if (!find_disc_file(*c.m, rest, lsn, sz)) return ret(c, kErrNoEnt);
       size = sz;
+      first_lba = lsn;
     } else if (c.m->disc && c.m->disc->find(rest, e)) {
       size = e.size;
+      first_lba = e.lsn;
       dir = e.directory;
     } else {
       return ret(c, kErrNoEnt);
@@ -252,6 +255,7 @@ void IoGetstat(Cpu& c) {
     std::memcpy(p, &mode, 4);
     std::memcpy(p + 4, &attr, 4);
     std::memcpy(p + 8, &size, 8);
+    std::memcpy(p + 64, &first_lba, 4);  // st_private[0]: the first sector of a file on the UMD (the game reads by logical block)
   }
   ret(c, 0);
 }
