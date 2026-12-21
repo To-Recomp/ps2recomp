@@ -84,7 +84,7 @@ target_include_directories(psprt PUBLIC psprt/include)
 target_include_directories(psprt PRIVATE psprt/src)
 target_link_libraries(psprt PUBLIC Threads::Threads ps2recomp ps2rt)
 if(MSVC)
-  target_compile_options(psprt PRIVATE /W4)
+  target_compile_options(psprt PRIVATE /W4 /Od)  # experiment: CL.exe crashed in the optimiser on one of these files
 else()
   target_compile_options(psprt PRIVATE -Wall -Wextra)
 endif()
