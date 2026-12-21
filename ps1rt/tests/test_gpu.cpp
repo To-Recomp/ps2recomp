@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -752,12 +753,15 @@ u32 crc32(const unsigned char* p, size_t n) {
   return ~crc;
 }
 
+// The system's temporary directory (there is no /tmp on Windows).
+std::string tmp_path(const char* name) { return (std::filesystem::temp_directory_path() / name).string(); }
+
 void test_png(Fixture& f) {
   f.setup();
   f.gp1(0x03000000);
   f.gp1(0x08000001);
   f.clear(0, 0, 320, 240, 0x3070e0);
-  const std::string path = "/tmp/ps1rt_gpu_test.png";
+  const std::string path = tmp_path("ps1rt_gpu_test.png");
   CHECK(f.g.save_png(path));
   std::ifstream in(path, std::ios::binary);
   std::vector<unsigned char> b((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -809,15 +813,15 @@ void test_png(Fixture& f) {
   std::remove(path.c_str());
 
   // Whole VRAM
-  CHECK(f.g.save_png("/tmp/ps1rt_gpu_test_vram.png", true));
-  std::ifstream in2("/tmp/ps1rt_gpu_test_vram.png", std::ios::binary);
+  CHECK(f.g.save_png(tmp_path("ps1rt_gpu_test_vram.png"), true));
+  std::ifstream in2(tmp_path("ps1rt_gpu_test_vram.png"), std::ios::binary);
   std::vector<unsigned char> b2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
   CHECK_EQ(be32(b2, 16), 1024);
   CHECK_EQ(be32(b2, 20), 512);
-  std::remove("/tmp/ps1rt_gpu_test_vram.png");
+  std::filesystem::remove(tmp_path("ps1rt_gpu_test_vram.png"));
   // Disabled display: nothing to save
   f.gp1(0x03000001);
-  CHECK(!f.g.save_png("/tmp/ps1rt_gpu_test_none.png"));
+  CHECK(!f.g.save_png(tmp_path("ps1rt_gpu_test_none.png")));
 }
 
 }  // namespace
