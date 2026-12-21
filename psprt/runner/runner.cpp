@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "runner.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 
@@ -88,19 +90,58 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   }
   hle_init_all();
   register_game();
-  (void)window;
   // --wav: everything the game plays, mixed to 44.1 kHz stereo in virtual time, up to the machine's final clock.
   WavWriter wav;
-  AudioStream audio([&wav](const s16* pcm, u32 frames) { wav.write(pcm, frames); }, [] { return g_machine ? g_machine->now_us() : 0; });
-  if (!wav_path.empty()) {
-    if (!wav.open(wav_path)) { std::fprintf(stderr, "cannot write %s\n", wav_path.c_str()); return 2; }
-    o.audio_sink = audio.sink();
-  }
-  Machine machine(o);
-  int status;
+  bool use_window = false;
 #ifdef PSPRT_SDL
-  if (window) status = run_with_window(machine);
-  else
+  std::unique_ptr<SdlFrontend> ui;
+  if (window && !o.frames) {  // a run with a frame limit is a test run: no window
+    try {
+      ui = std::make_unique<SdlFrontend>("Tales of Eternia (PSP)", 2, false);
+      use_window = true;
+      o.realtime = true;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "no window: %s\n", e.what());
+    }
+  }
+#else
+  (void)window;
+#endif
+  AudioStream audio(
+      [&](const s16* pcm, u32 frames) {
+        if (!wav_path.empty()) wav.write(pcm, frames);
+#ifdef PSPRT_SDL
+        if (ui) ui->queue_audio(pcm, frames);
+#endif
+      },
+      [] { return g_machine ? g_machine->now_us() : 0; });
+  if (!wav_path.empty() && !wav.open(wav_path)) { std::fprintf(stderr, "cannot write %s\n", wav_path.c_str()); return 2; }
+  if (!wav_path.empty() || use_window) o.audio_sink = audio.sink();
+  Machine machine(o);
+  int status = 0;
+#ifdef PSPRT_SDL
+  if (ui) {
+    machine.present = [&](const Frame& f) {
+      ui->publish_frame(f);
+      audio.update();
+    };
+    std::atomic<bool> finished{false};
+    std::thread game([&] {
+      status = machine.run();
+      finished = true;
+    });
+    ui->run([&] { return finished.load(); }, [&](u32 buttons, u8 lx, u8 ly) {
+      machine.pad_buttons = buttons;
+      machine.pad_lx = lx;
+      machine.pad_ly = ly;
+    });
+    if (!finished) {  // the window was closed: stop the machine and wait for it
+      machine.stop_flag = true;
+      game.join();
+    } else {
+      game.join();
+    }
+  } else
 #endif
     status = machine.run();
   if (!wav_path.empty()) {
