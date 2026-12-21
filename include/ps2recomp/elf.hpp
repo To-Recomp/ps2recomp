@@ -29,6 +29,10 @@ class Elf {
 public:
   static Elf parse(const std::vector<std::uint8_t>& bytes);
   static Elf load(const std::string& path);
+  // A PlayStation 1 executable ("PS-X EXE"): 0x800-byte header, then the text loaded at the address in the header. The whole text is
+  // one executable segment (the format does not separate code from data); the entry is the header's initial pc. Throws Error on a
+  // wrong magic or a size the file does not hold.
+  static Elf from_psx(const std::vector<std::uint8_t>& bytes);
   // A code image without an ELF around it (an overlay): one readable, executable segment at `vaddr`.
   // The first `text_size` bytes are code, the rest is data.
   static Elf from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, std::uint32_t entry, std::uint32_t text_size);

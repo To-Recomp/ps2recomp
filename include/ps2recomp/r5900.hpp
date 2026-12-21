@@ -51,6 +51,8 @@ enum class Fmt : std::uint8_t {
   Vu0,       // COP2 macro instruction (VU0): written as "name.dest vfd,vfs,vft"
   Hint,      // pref hint,imm(rs) / cache op,imm(rs)
   Code,      // syscall / break
+  Cop2Cmd,   // R3000A GTE command: cop2 0x<25 bits>
+  C2Mem,     // R3000A lwc2 / swc2 gte_reg,imm(rs)
 };
 
 struct Insn {

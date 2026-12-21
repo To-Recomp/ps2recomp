@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <utility>
@@ -19,6 +20,10 @@ constexpr std::uint32_t kAddrMask = 0xFFFFF;   // SPU RAM addresses are 20-bit, 
 constexpr std::uint32_t kBlockMask = 0xFFFF8;  // ADPCM blocks are 8 words and 8-word aligned
 constexpr std::uint32_t kFrameRate = 48000;
 constexpr std::size_t kRingFrames = 32768;
+// AutoDMA (ADMA): the IOP's DMA feeds the core's memory input in units of 0x400 bytes, 0x200 bytes of left samples followed by 0x200
+// bytes of right samples; the core consumes one stereo frame per output frame. The FIFO is bounded (the DMA pacing keeps it short).
+constexpr std::uint32_t kAdmaUnitBytes = 0x400;
+constexpr std::size_t kAdmaFifoFrames = 8192;
 
 // Core register offsets (relative to the core's base, 0x000 or 0x400).
 constexpr std::uint32_t kRegVoiceAddr = 0x1C0;  // SSA/LSAX/NAX, 12 bytes per voice
@@ -100,6 +105,11 @@ struct Core {
   std::int32_t rev_in[2] = {};
   std::int32_t rev_out[2] = {};
   bool rev_odd = false;
+  // AutoDMA input: ADMAS (core register 0x1B0) bit `core` enables it.
+  bool adma = false;
+  std::vector<std::uint8_t> adma_partial;                  // bytes of an incomplete unit
+  std::deque<std::pair<std::int16_t, std::int16_t>> adma_fifo;  // frames waiting for the mixer
+  std::uint64_t adma_bytes = 0, adma_underruns = 0;
 };
 
 }  // namespace spu2
@@ -128,6 +138,7 @@ struct Spu2::Impl {
   void raise_irq(int ci);
   void check_irq(int ci, std::uint32_t start, std::uint32_t words);
   void transfer(int ci, std::uint8_t* host, std::uint32_t bytes, bool to_spu);
+  void adma_write(int ci, const std::uint8_t* host, std::uint32_t bytes);
 
   // spu2_mix.cpp: one output frame. Callers hold `m`.
   void key_on(int ci, int v);

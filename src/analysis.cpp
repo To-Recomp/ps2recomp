@@ -6,6 +6,8 @@
 #include <string>
 #include <utility>
 
+#include "ps2recomp/r3000.hpp"
+
 namespace ps2recomp {
 
 using r5900::Flow;
@@ -18,6 +20,7 @@ constexpr unsigned kPrologueWindow = 6;
 struct Ctx {
   const Elf& elf;
   Analysis& out;
+  Isa isa;
   std::uint32_t lo, hi;
   std::vector<std::uint32_t> owner;  // per word: entry of the owning function, 0 = unreached
   std::deque<std::uint32_t> queue;
@@ -27,13 +30,15 @@ struct Ctx {
     if (out.invalid_at.insert(a).second) walk_invalid.push_back(a);
   }
 
+  Insn decode(std::uint32_t w, std::uint32_t pc) const { return isa == Isa::R3000 ? r3000::decode(w, pc) : r5900::decode(w, pc); }
+
   bool in_code(std::uint32_t a) const { return a >= lo && a + 4 <= hi && (a & 3) == 0; }
   std::uint32_t& own(std::uint32_t a) { return owner[(a - lo) >> 2]; }
 
   bool fetch(std::uint32_t a, Insn& i) const {
     std::uint32_t w;
     if (!elf.word(a, w)) return false;
-    i = r5900::decode(w, a);
+    i = decode(w, a);
     return true;
   }
 
@@ -254,7 +259,7 @@ struct Ctx {
 
 Analysis analyze(const Elf& elf, const AnalysisOptions& options) {
   Analysis out;
-  Ctx c{elf, out, 0, 0, {}, {}, {}, {}, {}};
+  Ctx c{elf, out, options.isa, 0, 0, {}, {}, {}, {}, {}};
   if (!elf.code_range(c.lo, c.hi)) return out;
   out.code_lo = c.lo;
   out.code_hi = c.hi;
@@ -315,12 +320,12 @@ Analysis analyze(const Elf& elf, const AnalysisOptions& options) {
         }
         continue;
       }
-      const Insn i = r5900::decode(w, a);
+      const Insn i = c.decode(w, a);
       if (!i.valid() || std::string(i.name) != "lui") continue;
       for (unsigned k = 1; k <= 4; ++k) {
         std::uint32_t w2;
         if (!elf.word(a + 4 * k, w2)) break;
-        const Insn j = r5900::decode(w2, a + 4 * k);
+        const Insn j = c.decode(w2, a + 4 * k);
         if (!j.valid()) break;
         const std::string n = j.name;
         if ((n == "addiu" || n == "ori") && j.rs() == i.rt()) {

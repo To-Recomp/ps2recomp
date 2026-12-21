@@ -4,6 +4,7 @@
 #include "ps2rt/memcard.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -49,12 +50,15 @@ Iop::Iop(Memory& ee, Disc* disc) : ee_(ee), disc_(disc), ram_(kRamSize), heap_ne
 
 Iop::~Iop() = default;
 
-void Iop::set_memcard_path(std::string path) {
+void Iop::set_memcard_path(std::string path, bool format_new) {
   std::lock_guard<std::mutex> lock(mu_);
   memcard_.reset();
   if (path.empty()) return;
+  const bool fresh = !std::filesystem::exists(path);
   auto card = std::make_unique<MemCard>();
   if (card->attach(path)) {
+    // A card taken out of its packet is formatted by the console's browser before the first game sees it; a new image gets the same.
+    if (fresh && format_new) card->format(0, 0);
     memcard_ = std::move(card);
   } else {
     std::fprintf(stderr, "[iop] memory card image %s: %s; the program sees no card\n", path.c_str(), card->error().c_str());

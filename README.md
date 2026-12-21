@@ -12,12 +12,19 @@ Status: a game boots on it. Tales of Symphonia (PS2, Japan) mounts its nine arch
 - `r5900::decode` / `disassemble`: MIPS III plus the R5900's own instructions (128-bit `lq`/`sq`, the second multiply pipeline, all of MMI, `mult rd`, `lqc2`/`sqc2`, `qmfc2`/`qmtc2`, the VU0 macro instructions as `vaddx.xyzw $vf1,$vf2,$vf3`). Every instruction is classified for control flow (branch, likely branch, call, return, jump through a register ...) with its target. Opcodes the R5900 does not have (`ll`, `sc`, `ddiv`, `ldc1`, ...) decode as invalid.
 - `analyze`: function discovery by recursive descent from the entry point and `jal` targets, jump tables (`lui` + `addiu` + `addu` + `lw` + `jr` bounded by `sltiu`), constants built by `lui`+`addiu`/`ori`, data words that point at a prologue, and a final sweep for prologues nothing reaches (functions called through tables). A guess is rejected when what it reaches does not decode.
 
+- PlayStation 1 front end (`r3000::decode`, `Elf::from_psx`, `Isa::R3000`): the R3000A (MIPS I, COP0, the GTE as COP2) answers with the same `Insn` as the R5900 decoder, so discovery, jump tables and the disassembler are shared; `Elf::from_psx` loads a `PS-X EXE` (header at 0x800, text at its address, entry from the header). `ps2rt::Disc` also reads raw 2352-byte `.bin` dumps and `.cue` sheets (the first track). Only discovery exists for the PS1: there is no code generator or runtime for it yet.
+
 ```
-ps2-analyze info <elf>
-ps2-analyze disasm <elf> <start> [count]
-ps2-analyze functions <elf> [--list | --gaps]
+ps2-analyze info <exe>
+ps2-analyze disasm <exe> <start> [count]
+ps2-analyze functions <exe> [--list | --gaps]
 ps2-analyze sdk <elf>
+ps2-analyze ls <image>
+ps2-analyze bios <exe>
+ps2-analyze overlay <image#FILE> [--base 0xADDR] [--list]
 ```
+
+`<exe>` is an ELF (PS2), a `PS-X EXE` (PS1, detected by its magic), or `image.cue#NAME`: the file NAME read from a disc image. `bios` lists the PS1 kernel call stubs (`A0`/`B0`/`C0` + function number). `overlay` analyses a code file the game loads at run time; without `--base` the load address is the one that most `jal` targets and `addiu sp,sp,-N` function starts agree on, and the command fails when none stands out.
 
 ## Generating and running code
 
@@ -70,7 +77,7 @@ The tests use synthetic executables and instruction words; no game data. `ps2rt_
 The generated project builds a `game_run` target (when `ps2recomp` is part of the same CMake build):
 
 ```
-game_run <executable.elf> --iso GAME.ISO [--headless] [--memcard FILE] [--scale N] [--fullscreen]
+game_run <executable.elf> --iso GAME.ISO [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen]
          [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD]
          [--trace] [--trace-depth N] [--trace-first N] [--watch ADDR] [--watch-mem ADDR] [--profile] [--profile-thread N]
          [--iop-log] [--iop-cpu-log] [--sys-log] [--hw-log] [--peek ADDR WORDS]
@@ -84,7 +91,7 @@ With SDL2 the game opens a window and reads the keyboard and a game controller (
 - Code that is generated or decompressed at run time, and overlays that are not listed to `ps2-gen`, fault with `not the start of a recompiled function`.
 - Not verified against hardware or a reference emulator: the MMI multiply-accumulate family (`pmaddh`, `phmadh`, `phmsbh`, `pmulth`, `pdivbw` ...), the VU0 flag registers, the FPU's rounding on additions with very different exponents, the kernel error codes, the GS (mipmaps and antialiasing are ignored, the half-pixel convention rests on one game's sprite layout), the VU1 flag timing, the SPU2 (linear interpolation, reverb at half rate, MMIX bit layout) and the IPU (its IDCT is within one level of a reference IDCT, not bit exact; no concealment vectors, no 4:2:2/4:4:4). Instruction semantics follow the EE manuals and PCSX2's behaviour as I know it.
 - The IOP processor model runs one instruction per clock without caches, and its kernel libraries cover what the modules of one game import (`sceSifCallRpc` from IOP code, `ioman`, `cdvdman` and `fileio` imports are not implemented).
-- Memory card: slot 1 is an 8 MB image file (`--memcard`, default `memcard0.ps2` next to the program, created and formatted by the game); slot 2 and the multitap report nothing. Raw page access and bad-block handling are not emulated.
+- Memory card: slot 1 is an 8 MB image file (`--memcard`, default `memcard0.ps2` next to the program, created and formatted when missing; `ps2-memcard format|ls|free FILE` formats or inspects an image); slot 2 and the multitap report nothing. Raw page access and bad-block handling are not emulated.
 - `setjmp`/`longjmp` and any code that returns to an address other than its caller cannot work: a recompiled function returns to its C++ caller.
 - Threads have separate VU0 register files, which a real EE does not.
 - SDK identification is incomplete by design: only functions with a syscall or a self-naming/library string are found. A function that loads a message printed by a game's own code could be tagged wrongly if the message starts like an SDK one.

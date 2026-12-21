@@ -453,7 +453,7 @@ void test_rpc(bool first_run) {
   Kernel kernel(mem, cfg);
   Iop iop(mem, nullptr);
   iop.attach(kernel);
-  iop.set_memcard_path(kImage);
+  iop.set_memcard_path(kImage, false);  // a new card stays unformatted: the service must report that
   CHECK(iop.memcard() != nullptr);
   if (iop.memcard()) iop.memcard()->set_clock(fixed_time);
   FuncEntry t[] = {{0x100100, sif0_handler}, {0x100200, alarm_handler}};

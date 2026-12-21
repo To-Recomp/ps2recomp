@@ -18,6 +18,11 @@ struct GenOptions {
   // and hash of the image they were generated from; no main program, no CMakeLists.txt.
   std::uint32_t overlay_base = 0, overlay_size = 0;
   std::uint64_t overlay_hash = 0;
+  // PS1 only: every `jal` goes through ps1rt::call() instead of a direct C++ call, so that PS1RT_INTERP_RANGE / PS1RT_DIFF_FUNC can single out
+  // any function (slower; a debugging aid for code generator bugs).
+  bool dispatch_calls = false;
+  // PS1 only: every basic block reports its address to ps1rt::trace_block() (PS1RT_DIFF_FUNC compares it with the interpreter).
+  bool trace_blocks = false;
   // Main program only: sources of the overlays' libraries to add to CMakeLists.txt and their namespaces, registered by register_<ns>().
   std::vector<std::string> overlay_sources, overlay_namespaces;
 };

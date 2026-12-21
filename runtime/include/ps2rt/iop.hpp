@@ -69,8 +69,9 @@ public:
   // Sends a command packet (header included, at most 112 bytes of payload) to the EE.
   void post_command(u32 cid, const std::vector<u8>& payload, u32 opt = 0);
 
-  // The memory card in slot 0 of port 0: the image file `path` (created as an unformatted card when it does not exist); empty: no card.
-  void set_memcard_path(std::string path);
+  // The memory card in slot 0 of port 0: the image file `path` (a new image is created and, with `format_new`, formatted as the console's
+  // browser would before a game sees it; without it the card is unformatted); empty: no card.
+  void set_memcard_path(std::string path, bool format_new = true);
   MemCard* memcard() { return memcard_.get(); }
 
   PadInput& pad_input() { return pad_input_; }

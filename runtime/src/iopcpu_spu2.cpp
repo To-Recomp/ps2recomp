@@ -21,6 +21,7 @@ public:
   void write16(u32 off, u16 v) override { spu_->write16(off, v); }
   void dma_write(int core, const u8* d, u32 bytes) override { spu_->dma_write(core, d, bytes); }
   void dma_read(int core, u8* d, u32 bytes) override { spu_->dma_read(core, d, bytes); }
+  bool autodma(int core) override { return spu_->autodma(core); }
   void set_irq_callback(std::function<void(int, int)> cb) override { spu_->set_irq_callback(std::move(cb)); }
   void run(u64 ns) override { spu_->run(ns); }
   std::string describe() const override { return spu_->describe(); }
