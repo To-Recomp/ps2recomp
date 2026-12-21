@@ -453,7 +453,7 @@ struct Helpers {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--headless] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -471,6 +471,7 @@ int main(int argc, char** argv) {
   std::vector<std::pair<std::uint32_t, std::uint32_t>> peeks;  // memory ranges to print when the program stops
   std::string iso;
   std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
+  std::string wav_path;  // headless: the sound the machine produces, 48 kHz 16-bit stereo, kept valid while it grows
   bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false;
   int scale = 1;
   for (int i = 2; i < argc; ++i) {
@@ -507,6 +508,7 @@ int main(int argc, char** argv) {
       const auto addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       peeks.push_back({addr, static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0))});
     }
+    else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
     else if (a == "--timeout" && i + 1 < argc) timeout = std::atof(argv[++i]);
     else if (a == "--iso" && i + 1 < argc) iso = argv[++i];
     else if (a == "--screenshot" && i + 2 < argc) {
@@ -604,6 +606,35 @@ int main(int argc, char** argv) {
           }
           std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
+      });
+    }
+    if (!wav_path.empty()) {
+      helpers.threads.emplace_back([&, wav_path] {
+        std::FILE* f = std::fopen(wav_path.c_str(), "wb");
+        if (!f) return;
+        const auto le32 = [](std::uint32_t v) { return std::vector<unsigned char>{static_cast<unsigned char>(v), static_cast<unsigned char>(v >> 8), static_cast<unsigned char>(v >> 16), static_cast<unsigned char>(v >> 24)}; };
+        const auto header = [&](std::uint32_t data) {
+          std::fseek(f, 0, SEEK_SET);
+          const auto put = [&](const std::vector<unsigned char>& b) { std::fwrite(b.data(), 1, b.size(), f); };
+          std::fputs("RIFF", f); put(le32(36 + data)); std::fputs("WAVEfmt ", f); put(le32(16));
+          put({1, 0, 2, 0}); put(le32(48000)); put(le32(48000 * 4)); put({4, 0, 16, 0}); std::fputs("data", f); put(le32(data));
+        };
+        std::uint32_t bytes = 0;
+        header(0);
+        std::vector<std::int16_t> buf(4800 * 2);
+        while (!helpers.finished) {
+          const std::size_t n = spu2.pull(buf.data(), 4800);
+          if (n) {
+            std::fseek(f, 0, SEEK_END);
+            std::fwrite(buf.data(), 4, n, f);
+            bytes += static_cast<std::uint32_t>(n * 4);
+            header(bytes);
+            std::fflush(f);
+          } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+        }
+        std::fclose(f);
       });
     }
     if (timeout > 0) {
