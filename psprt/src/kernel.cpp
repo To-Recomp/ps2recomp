@@ -161,9 +161,20 @@ void process_events(Cpu* c) {
   g_need_resched = true;
 }
 
+std::atomic<bool> g_exited{false};
+bool g_has_main_loop = false;
+
 void exit_machine(int code) {
   std::fflush(stdout);
   std::fflush(stderr);
+  if (g_has_main_loop) {  // the main thread leaves its loop and ends the process; this thread stops here
+    g_exit_code = code;
+    g_exited = true;
+    std::mutex m;
+    std::condition_variable never;
+    std::unique_lock<std::mutex> lk(m);
+    never.wait(lk, [] { return false; });
+  }
   std::_Exit(code);
 }
 
@@ -399,7 +410,12 @@ void terminate_thread(Cpu& c, int id) {
   }
 }
 
-int run_machine(Machine& m, u32 entry, u32 gp, u32 image_end, const std::string& arg0) {
+void machine_exit(int code) { exit_machine(code); }
+bool machine_exited() { return g_exited; }
+int machine_exit_code() { return g_exit_code; }
+
+int run_machine(Machine& m, u32 entry, u32 gp, u32 image_end, const std::string& arg0, const std::function<void()>& main_loop) {
+  g_has_main_loop = static_cast<bool>(main_loop);
   g_machine = &m;
   g_module_gp = gp;
   g_image_end = image_end;
@@ -422,6 +438,11 @@ int run_machine(Machine& m, u32 entry, u32 gp, u32 image_end, const std::string&
   g_running = t;
   t->state = TState::Running;
   g_cv.notify_all();
+  if (main_loop) {
+    lk.unlock();
+    main_loop();
+    return g_exit_code;
+  }
   g_cv.wait(lk, [] { return g_done; });
   return g_exit_code;
 }

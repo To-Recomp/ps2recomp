@@ -326,9 +326,7 @@ void EnableSubIntr(Cpu& c) {
 void CpuSuspendIntr(Cpu& c) { ret(c, 1); }
 void ExitGame(Cpu& c) {
   (void)c;
-  std::fflush(stdout);
-  std::fflush(stderr);
-  std::_Exit(0);
+  machine_exit(0);
 }
 int g_next_module = 0x2000;
 void LoadModule(Cpu& c) {

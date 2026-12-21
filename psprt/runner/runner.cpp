@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "psprt/runner.hpp"
 
+#ifdef PSPRT_SDL
+#include "sdl_frontend.hpp"
+#endif
+
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ps2recomp/elf.hpp"
 #include "ps2recomp/psp_module.hpp"
 #include "ps2rt/disc.hpp"
 #include "psprt/audio.hpp"
+#include "psprt/display.hpp"
 #include "psprt/kernel.hpp"
 #include "psprt/ops.hpp"
 
@@ -158,46 +166,13 @@ class WavWriter {
   u64 bytes_ = 0;
 };
 
-// The frame buffer the game last set, as RGBA.
-std::vector<u32> read_display(Machine& m, int& w, int& h) {
-  w = 480;
-  h = 272;
-  std::vector<u32> out(static_cast<size_t>(w) * h, 0xff000000u);
-  const u32 p = m.fb_addr & 0x3fffffffu;
-  const u8* base = nullptr;
-  if (p - kVramBase < 0x00800000u) base = m.vram.data() + ((p - kVramBase) & (kVramSize - 1));
-  else if (p - kRamBase < kRamSize) base = m.ram.data() + (p - kRamBase);
-  if (!base) return out;
-  const unsigned bpp = m.fb_format == 3 ? 4 : 2;
-  for (int y = 0; y < h; ++y)
-    for (int x = 0; x < w; ++x) {
-      const size_t off = (static_cast<size_t>(y) * m.fb_stride + x) * bpp;
-      if (base + off + bpp > m.vram.data() + m.vram.size() && p - kVramBase < 0x00800000u) continue;
-      u32 r, g, bl;
-      if (bpp == 4) {
-        u32 v;
-        std::memcpy(&v, base + off, 4);
-        r = v & 255; g = (v >> 8) & 255; bl = (v >> 16) & 255;
-      } else {
-        u16 v;
-        std::memcpy(&v, base + off, 2);
-        switch (m.fb_format) {
-          case 0: r = (v & 31) * 255 / 31; g = ((v >> 5) & 63) * 255 / 63; bl = ((v >> 11) & 31) * 255 / 31; break;
-          case 1: r = (v & 31) * 255 / 31; g = ((v >> 5) & 31) * 255 / 31; bl = ((v >> 10) & 31) * 255 / 31; break;
-          default: r = (v & 15) * 17; g = ((v >> 4) & 15) * 17; bl = ((v >> 8) & 15) * 17; break;
-        }
-      }
-      out[static_cast<size_t>(y) * w + x] = 0xff000000u | (bl << 16) | (g << 8) | r;
-    }
-  return out;
-}
-
 }  // namespace
 
 int run_game(int argc, char** argv, void (*register_game)(), const char* module_path) {
   std::string disc_path, ms_dir, shot_prefix, shot_every_prefix, wav_path;
   u64 frames = 0, shot_every = 0;
   std::vector<Press> presses;
+  bool realtime = false, window = true;
   std::vector<std::pair<u32, u32>> peeks;  // --peek ADDR[:WORDS]: guest memory printed when the frame limit is reached
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -224,7 +199,10 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
       const std::string v = next();
       const auto colon = v.find(':');
       peeks.push_back({static_cast<u32>(std::strtoul(v.c_str(), nullptr, 0)), colon == std::string::npos ? 1u : static_cast<u32>(std::strtoul(v.c_str() + colon + 1, nullptr, 0))});
+    } else if (a == "--realtime") {
+      realtime = true;
     } else if (a == "--no-window") {
+      window = false;
     } else {
       std::fprintf(stderr, "unknown option %s\n", a.c_str());
       return 2;
@@ -268,24 +246,51 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
 
   g_machine = &machine;
   WavWriter wav;
-  if (!wav_path.empty()) {
-    if (!wav.open(wav_path)) {
-      std::fprintf(stderr, "cannot write %s\n", wav_path.c_str());
-      return 1;
-    }
-    machine.audio_sink = [&wav](const s16* stereo, u32 frames) { wav.write(stereo, frames); };
+  if (!wav_path.empty() && !wav.open(wav_path)) {
+    std::fprintf(stderr, "cannot write %s\n", wav_path.c_str());
+    return 1;
   }
+#ifdef PSPRT_SDL
+  std::unique_ptr<SdlFrontend> sdl;
+  if (window && !frames) {  // a run with a frame limit is a test run: no window
+    try {
+      sdl = std::make_unique<SdlFrontend>(machine, "Tales of Eternia (PSP)", 2, false);
+      realtime = true;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "no window: %s\n", e.what());
+    }
+  }
+#else
+  (void)window;
+#endif
+  if (!wav_path.empty()
+#ifdef PSPRT_SDL
+      || sdl
+#endif
+  ) {
+    machine.audio_sink = [&](const s16* stereo, u32 n) {
+      if (!wav_path.empty()) wav.write(stereo, n);
+#ifdef PSPRT_SDL
+      if (sdl) sdl->queue_audio(stereo, n);
+#endif
+    };
+  }
+  const auto start = std::chrono::steady_clock::now();
   u64 frame = 0;
   machine.on_vblank = [&](Machine& m) {
     ++frame;
-    if (!wav_path.empty()) {
+    if (m.audio_sink) {
       audio_update(m);
-      wav.sync();
+      if (!wav_path.empty()) wav.sync();
     }
+#ifdef PSPRT_SDL
+    if (sdl) sdl->publish_frame();
+#endif
+    if (realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(frame * 16683));
     u32 buttons = 0;
     for (const auto& p : presses)
       if (frame >= p.frame && frame < p.frame + p.hold) buttons |= p.buttons;
-    m.pad_buttons = buttons;
+    m.pad_buttons = buttons | m.window_buttons;
     auto shot = [&](const std::string& path) {
       int w, h;
       const auto img = read_display(m, w, h);
@@ -294,9 +299,9 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
     if (shot_every && frame % shot_every == 0) shot(shot_every_prefix + std::to_string(frame) + ".png");
     if (frames && frame >= frames) {
       if (!shot_prefix.empty()) shot(shot_prefix + ".png");
-      if (!wav_path.empty()) {
+      if (m.audio_sink) {
         audio_drain(m);
-        wav.sync();
+        if (!wav_path.empty()) wav.sync();
       }
       if (std::getenv("PSPRT_DUMP_THREADS")) dump_threads();
       for (const auto& [at, n] : peeks) {
@@ -315,7 +320,16 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
       std::_Exit(0);
     }
   };
-  return run_machine(machine, elf.entry(), mod.gp, image_end, std::string("disc0:/") + module_path);
+  std::function<void()> main_loop;
+#ifdef PSPRT_SDL
+  if (sdl) main_loop = [&] { sdl->run([] { return machine_exited(); }); };
+#endif
+  const int code = run_machine(machine, elf.entry(), mod.gp, image_end, std::string("disc0:/") + module_path, main_loop);
+  if (main_loop) {  // the window was closed or the game ended: the game threads are parked, end the process
+    std::fflush(stderr);
+    std::_Exit(code);
+  }
+  return code;
 }
 
 }  // namespace psprt

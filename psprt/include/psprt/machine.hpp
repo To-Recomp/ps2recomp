@@ -23,7 +23,8 @@ struct Machine {
   u64 vcount = 0;
 
   // Controller (sceCtrl), driven by the runner.
-  u32 pad_buttons = 0;
+  u32 pad_buttons = 0;      // what the game sees: window_buttons plus the scripted presses (--press)
+  u32 window_buttons = 0;   // keyboard / controller of the window
   u8 pad_lx = 128, pad_ly = 128;
 
   // Receives everything sceAudio plays: interleaved stereo s16 at 44.1 kHz, in virtual time order (see audio.hpp).
