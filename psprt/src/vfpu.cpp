@@ -216,9 +216,9 @@ void mtvc(Cpu& c, u32 raw, u32 v) {
 }
 
 bool vfpu_branch_condition(const Cpu& c, u32 raw) {
-  const unsigned bit = (raw >> 16) & 7;
+  const unsigned bit = (raw >> 18) & 7;  // the condition bit tested: 0-5 per element, 4 any, 5 all
   const bool set = (c.vcc >> bit) & 1;
-  return (raw & 0x10000) ? set : !set;  // bvt: bit 16 set
+  return (raw & 0x10000) ? set : !set;   // bit 16: bvt / bvtl, clear: bvf / bvfl
 }
 
 // ---- The arithmetic instructions ---------------------------------------------------------------------------------------------------
@@ -352,7 +352,7 @@ void vfpu(Cpu& c, u32 pc, u32 raw) {
   }
   if (base == "vcmovt" || base == "vcmovf") {
     x.src(x.vs(), 0, n, a);
-    const unsigned sel = raw & 7;
+    const unsigned sel = (raw >> 16) & 7;
     const bool want = base == "vcmovt";
     for (unsigned i = 0; i < n; ++i) {
       const bool cc = (c.vcc >> (sel == 6 ? i : sel)) & 1;

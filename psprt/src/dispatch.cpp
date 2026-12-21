@@ -106,7 +106,7 @@ void import_call(Cpu& c, u32 index) {
   *c.clock += 60;  // a system call costs something: busy loops that poll the kernel must advance time
   const bool trace = g_trace_hle && c.m.frames_shown >= g_trace_from;
   if (trace)
-    std::fprintf(stderr, "[hle] f%llu %s:%s(%08x, %08x, %08x, %08x) thread %s\n", static_cast<unsigned long long>(c.m.frames_shown), b.library.c_str(), b.name.c_str(), c.r[4], c.r[5], c.r[6], c.r[7],
+    std::fprintf(stderr, "[hle] f%llu %s:%s(%08x, %08x, %08x, %08x) ra=%08x thread %s\n", static_cast<unsigned long long>(c.m.frames_shown), b.library.c_str(), b.name.c_str(), c.r[4], c.r[5], c.r[6], c.r[7], c.r[31],
                  c.th ? c.th->name.c_str() : "?");
   if (b.fn) {
     b.fn(c);

@@ -38,14 +38,11 @@ bool resolve(Machine& m, const std::string& path, bool& on_disc, std::string& ou
   return false;
 }
 
-// Descriptors count up and are not reused soon: threads keep them across the opening and closing of other files.
+// The lowest free descriptor from 3 up, as the games expect: ToP keeps a 32-entry table indexed by the descriptor and rejects 32 and above.
 u32 new_fd(Machine& m) {
-  static u32 next = 3;
-  for (;;) {
-    const u32 fd = next++;
-    if (next > 0x7fffffffu) next = 3;
-    if (!m.files.count(fd)) return fd;
-  }
+  u32 fd = 3;
+  while (m.files.count(fd)) ++fd;
+  return fd;
 }
 
 s32 do_open(Machine& m, const std::string& path, u32 flags) {
@@ -136,8 +133,8 @@ void sceIoOpenAsync(Cpu& c) {
     return;
   }
   m.files[static_cast<u32>(r)].async_pending = true;
-  m.files[static_cast<u32>(r)].async_result = r;
-  RETV(r);  // the descriptor, for the caller that uses it before waiting (the result of sceIoWaitAsync is the same number)
+  m.files[static_cast<u32>(r)].async_result = r;  // the result of the asynchronous open is the descriptor, the same number
+  RETV(r);
 }
 void sceIoClose(Cpu& c) {
   Machine& m = M(c);
