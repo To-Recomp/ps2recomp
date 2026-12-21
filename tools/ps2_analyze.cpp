@@ -9,17 +9,22 @@
 //                                               without --base the load address is the one most `jal` targets agree on
 //   ps2-analyze bios <exe>                      PS1 BIOS call stubs (A0/B0/C0 tables) by function number
 //   ps2-analyze sdk <elf>                       SDK functions identified by syscall number and library strings
+//   ps2-analyze psp <module>                    PSP module: sections, relocations, imports by library and NID, exports (a plain PRX or ELF,
+//                                               e.g. "game.iso#PSP_GAME/SYSDIR/BOOT.BIN"; info, disasm and functions also take one)
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "ps2recomp/analysis.hpp"
 #include "ps2recomp/elf.hpp"
+#include "ps2recomp/allegrex.hpp"
+#include "ps2recomp/psp_module.hpp"
 #include "ps2recomp/r3000.hpp"
 #include "ps2recomp/r5900.hpp"
 #include "ps2rt/disc.hpp"
@@ -41,6 +46,8 @@ static const char* origin_name(Origin o) {
 }
 
 // The executable named by `spec` (see the header): a file or a file of a disc image. `psx` tells a PS-X EXE.
+static std::optional<PspModule> g_psp;  // set when the executable is a PSP module
+
 static Elf load_exe(const std::string& spec, bool& psx) {
   std::vector<std::uint8_t> bytes;
   const auto hash = spec.find('#');
@@ -56,6 +63,11 @@ static Elf load_exe(const std::string& spec, bool& psx) {
     std::fclose(f);
   }
   psx = bytes.size() >= 8 && std::memcmp(bytes.data(), "PS-X EXE", 8) == 0;
+  const bool psp = bytes.size() >= 52 && std::memcmp(bytes.data(), "\x7f" "ELF", 4) == 0 && bytes[18] == 8 && (bytes[16] == 0xa0 || (bytes[39] >> 4) == 1);
+  if (psp || (bytes.size() >= 4 && std::memcmp(bytes.data(), "~PSP", 4) == 0)) {
+    g_psp = load_psp_module(bytes);
+    return g_psp->image;
+  }
   return psx ? Elf::from_psx(bytes) : Elf::parse(bytes);
 }
 
@@ -126,10 +138,39 @@ int main(int argc, char** argv) {
     }
     bool psx = false;
     const Elf elf = load_exe(argv[2], psx);
-    const AnalysisOptions opts{psx ? Isa::R3000 : Isa::R5900};
-    auto decode = [&](std::uint32_t w, std::uint32_t pc) { return psx ? r3000::decode(w, pc) : r5900::decode(w, pc); };
+    const bool psp = g_psp.has_value();
+    const AnalysisOptions opts{psp ? Isa::Allegrex : psx ? Isa::R3000 : Isa::R5900};
+    auto decode = [&](std::uint32_t w, std::uint32_t pc) { return psp ? allegrex::decode(w, pc) : psx ? r3000::decode(w, pc) : r5900::decode(w, pc); };
+    auto dis = [&](const r5900::Insn& i) { return psp ? allegrex::disassemble(i) : r5900::disassemble(i); };
+    if (cmd == "psp") {
+      if (!psp) throw Error("not a PSP module");
+      const PspModule& m = *g_psp;
+      std::printf("module \"%s\" v%u.%u attributes 0x%04x, %s at 0x%08x, info 0x%08x, gp 0x%08x\n", m.name.c_str(), m.version_major, m.version_minor, m.attributes,
+                  m.relocatable ? "relocatable PRX placed" : "absolute ELF", m.base, m.info_addr, m.gp);
+      std::printf("module_start 0x%08x, module_stop 0x%08x, start thread parameter: priority 0x%x stack 0x%x attributes 0x%x\n", m.start, m.stop, m.start_priority,
+                  m.start_stack, m.start_attr);
+      for (const auto& sg : m.image.segments())
+        std::printf("segment 0x%08x memory 0x%x file 0x%x flags %c%c%c\n", sg.vaddr, sg.mem_size, sg.file_size, sg.flags & 4 ? 'r' : '-', sg.flags & 2 ? 'w' : '-', sg.flags & 1 ? 'x' : '-');
+      std::printf("text 0x%08x-0x%08x, import stubs 0x%08x-0x%08x\n", m.text_lo, m.text_hi, m.stub_lo, m.stub_hi);
+      static const char* kRelName[] = {"NONE", "R_MIPS_16", "R_MIPS_32", "R_MIPS_REL32", "R_MIPS_26", "R_MIPS_HI16", "R_MIPS_LO16"};
+      for (const auto& [t, n] : m.relocations) std::printf("relocations %-12s %u\n", t < 7 ? kRelName[t] : "?", n);
+      std::printf("LO16 without a HI16: %u\n", m.unpaired_lo16);
+      std::map<std::string, std::vector<const PspImport*>> by_lib;
+      for (const auto& im : m.imports) by_lib[im.library].push_back(&im);
+      std::printf("imports: %zu functions, %zu variables, %zu libraries\n", m.imports.size(), m.variable_imports.size(), by_lib.size());
+      for (const auto& [lib, v] : by_lib) {
+        std::printf("  %s (%zu)\n", lib.c_str(), v.size());
+        for (const auto* im : v) std::printf("    %08x stub 0x%08x  %s\n", im->nid, im->stub, im->name.empty() ? "(unknown NID)" : im->name.c_str());
+      }
+      for (const auto& v : m.variable_imports) std::printf("  variable %s %08x slot 0x%08x %s\n", v.library.c_str(), v.nid, v.slot, v.name.c_str());
+      std::printf("exports: %zu\n", m.exports.size());
+      for (const auto& x : m.exports)
+        std::printf("  %-12s %08x 0x%08x %s %s\n", x.library.empty() ? "(module)" : x.library.c_str(), x.nid, x.address, x.variable ? "var" : "fn ", x.name.c_str());
+      return 0;
+    }
     if (cmd == "info") {
-      if (psx) std::printf("PS-X EXE, R3000A, entry 0x%08x\n", elf.entry());
+      if (psp) std::printf("PSP module, Allegrex, module_start 0x%08x\n", elf.entry());
+      else if (psx) std::printf("PS-X EXE, R3000A, entry 0x%08x\n", elf.entry());
       else std::printf("entry 0x%08x, flags 0x%08x\n", elf.entry(), elf.flags());
       for (const auto& s : elf.segments()) {
         std::printf("segment 0x%08x size 0x%x flags %c%c%c\n", s.vaddr, s.mem_size, s.flags & 4 ? 'r' : '-',
@@ -143,7 +184,7 @@ int main(int argc, char** argv) {
       for (unsigned k = 0; k < n; ++k, pc += 4) {
         std::uint32_t w;
         if (!elf.word(pc, w)) break;
-        std::printf("%08x:  %08x  %s\n", pc, w, r5900::disassemble(decode(w, pc)).c_str());
+        std::printf("%08x:  %08x  %s\n", pc, w, dis(decode(w, pc)).c_str());
       }
       return 0;
     }

@@ -291,6 +291,7 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
     regs_[addr] = v;
   }
   const int ch = channel_of(addr);
+  if (ch == 4 && (addr & 0xFF) == 0 && !(v & 0x100)) ipu_stop();
   if (ch >= 0 && (addr & 0xFF) == 0 && (v & 0x100)) dma_start(static_cast<unsigned>(ch), addr & ~0xFFu);
 }
 
@@ -353,9 +354,13 @@ void EeHardware::ipu_pump() {
         if (!took) break;
         ipu_in_taken_.fetch_add(took);
         s.addr += took * 16;
+        s.vaddr += took * 16;
         s.qwords -= took;
         progress = true;
-        if (s.qwords == 0) ipu_to_.erase(ipu_to_.begin());
+        if (s.qwords == 0) {
+          ipu_final_.madr = s.vaddr;
+          ipu_to_.erase(ipu_to_.begin());
+        }
       }
       receiving = true;
       while (!ipu_from_.empty()) {
@@ -384,9 +389,46 @@ void EeHardware::ipu_pump() {
       progress = true;
     }
   }
+  ipu_sync_regs();
 }
 
-void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords) {
+// Clearing STR of channel 4 stops the transfer where it is: D4_MADR, D4_QWC and D4_TADR keep the position, the quadwords that did not
+// move are not delivered, and writing them back with STR set resumes from there.
+void EeHardware::ipu_stop() {
+  std::lock_guard<std::mutex> ig(ipu_mu_);
+  if (ipu_to_.empty()) return;
+  ipu_sync_regs();
+  std::uint64_t left = 0;
+  for (const IpuSegment& s : ipu_to_) left += s.qwords;
+  ipu_to_.clear();
+  ipu_in_queued_.fetch_sub(left);
+  std::lock_guard<std::mutex> g(mu_);
+  for (std::size_t i = 0; i < dma_done_.size();) {
+    if (dma_done_[i].channel == 4) dma_done_.erase(dma_done_.begin() + static_cast<std::ptrdiff_t>(i));
+    else ++i;
+  }
+}
+
+void EeHardware::ipu_sync_regs() {
+  if (!ipu_final_.set) return;
+  std::lock_guard<std::mutex> g(mu_);
+  const u32 base = kChcr[4];
+  if (!ipu_to_.empty()) {
+    const IpuSegment& s = ipu_to_.front();
+    regs_[base + 0x10] = s.vaddr;
+    regs_[base + 0x20] = s.qwords;
+    if (s.chained) {
+      regs_[base + 0x30] = s.tadr_after;
+      regs_[base] = (regs_[base] & 0xFFFFu) | s.tag_hi;
+    }
+  } else {
+    regs_[base + 0x10] = ipu_final_.madr;
+    regs_[base + 0x20] = 0;
+    if (ipu_final_.chained) regs_[base + 0x30] = ipu_final_.tadr;
+  }
+}
+
+void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords, u32 tadr_after, bool chained, u32 tag_hi) {
   if (qwords == 0) return;
   {
     std::lock_guard<std::mutex> g(mu_);
@@ -417,7 +459,8 @@ void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords) {
     case 3:    // fromIPU: `addr` is where the decoded data goes
     case 4: {  // toIPU: `addr` is the source
       std::lock_guard<std::mutex> g(ipu_mu_);
-      (channel == 3 ? ipu_from_ : ipu_to_).push_back({p, qwords});
+      if (channel == 4) ipu_final_.set = true;
+      (channel == 3 ? ipu_from_ : ipu_to_).push_back({p, qwords, addr, tadr_after, chained, tag_hi});
       (channel == 3 ? ipu_out_requested_ : ipu_in_queued_).fetch_add(qwords);
       ipu_pump();
       break;
@@ -438,8 +481,23 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
   u32 asr[2] = {0, 0};
   int depth = 0;
   u32 moved = 0;
+  bool finished = false;
   try {
-  for (;;) {
+  if (channel == 4) {  // a chain stopped in the middle of a tag resumes with the rest of that tag's data (QWC at MADR)
+    u32 madr, qwc;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      madr = regs_[base + 0x10];
+      qwc = regs_[base + 0x20] & 0xFFFF;
+    }
+    if (qwc) {
+      dma_feed(channel, madr, qwc, tadr, true, chcr & 0xFFFF0000u);
+      moved += qwc;
+      const unsigned id = (chcr >> 28) & 7;
+      finished = id == 0 || id == 7;  // the interrupted tag was the last one
+    }
+  }
+  while (!finished) {
     const u32 t = resolve(tadr);
     u64 tag;
     std::memcpy(&tag, mem_.ptr(t, 8), 8);
@@ -481,13 +539,23 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
       }
       std::fputc('\n', stderr);
     }
-    dma_feed(channel, data, qwc);
+    dma_feed(channel, data, qwc, next, true, static_cast<u32>(tag & 0xFFFF0000u));
     moved += qwc;
     tadr = next;
     if (end || (irq && tie)) break;
   }
   } catch (const Fault& e) {  // a tag or its data lies outside memory: the transfer stops with a bus error
     std::fprintf(stderr, "[hw] DMA channel %u stopped by a bus error: %s\n", channel, e.what());
+  }
+  if (channel == 4) {  // D4_TADR follows the transfer (ipu_sync_regs)
+    {
+      std::lock_guard<std::mutex> ig(ipu_mu_);
+      ipu_final_.chained = true;
+      ipu_final_.tadr = tadr;
+    }
+    std::lock_guard<std::mutex> g(mu_);
+    regs_[base] = chcr;
+    return moved;
   }
   std::lock_guard<std::mutex> g(mu_);
   regs_[base] = chcr;
@@ -519,9 +587,18 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
     } else {
       dma_feed(channel, madr, qwc);
       moved_qwords = qwc;
-      std::lock_guard<std::mutex> g(mu_);
-      regs_[base + 0x10] = madr + qwc * 16;
-      regs_[base + 0x20] = 0;
+      if (channel == 4) {
+        std::lock_guard<std::mutex> ig(ipu_mu_);
+        ipu_final_.chained = false;
+      } else {
+        std::lock_guard<std::mutex> g(mu_);
+        regs_[base + 0x10] = madr + qwc * 16;
+        regs_[base + 0x20] = 0;
+      }
+    }
+    if (channel == 4) {
+      std::lock_guard<std::mutex> ig(ipu_mu_);
+      ipu_sync_regs();
     }
     gs_events();
   }

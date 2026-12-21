@@ -1133,6 +1133,79 @@ void test_dma_and_fifo_windows() {
   });
 }
 
+// A running channel 4 transfer shows how far it got in MADR, QWC and TADR, stops when STR is cleared and resumes from those registers:
+// programs size their stream buffers from them and restart the channel in pieces.
+void test_dma_progress_stop_resume() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  static s32 main_id;
+  FuncEntry fns[] = {{0x100200, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}};
+  register_functions(fns, 1);
+  kernel.run([&](Cpu& c) {
+    main_id = sys(c, 47);
+    auto wr = [&](u32 a, u32 v) { hw.write(a, 4, v); };
+    auto rd = [&](u32 a) { return static_cast<u32>(hw.read(a, 4)); };
+    auto delay = [&] {
+      sys(c, 24, 200, 0x100200, 0);
+      sys(c, 50);
+    };
+    constexpr u32 kA = kSrc, kB = kSrc + 0x1000;
+    std::vector<u8> stream(256);  // two segments of eight quadwords
+    for (std::size_t i = 0; i < stream.size(); ++i) stream[i] = static_cast<u8>(i * 13 + 5);
+    std::memcpy(mem.ptr(kA, 128), stream.data(), 128);
+    std::memcpy(mem.ptr(kB, 128), stream.data() + 128, 128);
+    mem.wr<u64>(kChain + 0x00, tag(8, 3, kA));  // ref
+    mem.wr<u64>(kChain + 0x10, tag(8, 3, kB));  // ref
+    mem.wr<u64>(kChain + 0x20, tag(0, 7, 0));   // end
+
+    // The FIFO takes eight quadwords and the window two: ten have moved, so segment B is two quadwords in.
+    wr(kCmd, cmd_bclr(0));
+    wr(kChcr4 + 0x30, kChain);
+    wr(kChcr4, 0x105);
+    delay();
+    CHECK((rd(kChcr4) & 0x100) != 0);
+    CHECK_EQ(rd(kChcr4 + 0x10), kB + 2 * 16);
+    CHECK_EQ(rd(kChcr4 + 0x20), 6);
+    CHECK_EQ(rd(kChcr4 + 0x30), kChain + 0x20);  // the end tag is the next one to fetch
+    CHECK_EQ((rd(kChcr4) >> 28) & 7, 3);         // the tag being moved is a ref
+
+    // Stop: the registers keep the position and the six quadwords are not delivered.
+    const u32 madr = rd(kChcr4 + 0x10), qwc = rd(kChcr4 + 0x20), tadr = rd(kChcr4 + 0x30), chcr = rd(kChcr4);
+    wr(kChcr4, chcr & ~0x100u);
+    delay();
+    CHECK_EQ(rd(kChcr4 + 0x10), madr);
+    CHECK_EQ(rd(kChcr4 + 0x20), qwc);
+    CHECK_EQ(rd(kChcr4) & 0x100, 0);
+    CHECK_EQ(rd(kDStat) & 0x10, 0);
+    for (int i = 0; i < 19; ++i) wr(kCmd, cmd_fdec(63));  // 1197 bits: inside what was delivered (1280)
+    CHECK_EQ(rd(kCmd), stream_bits(stream, 1197, 32));
+
+    // Resume with the saved registers: the rest of segment B follows, then the end tag finishes the transfer.
+    wr(kChcr4 + 0x10, madr);
+    wr(kChcr4 + 0x20, qwc);
+    wr(kChcr4 + 0x30, tadr);
+    wr(kChcr4, chcr);
+    delay();
+    for (int i = 0; i < 6; ++i) wr(kCmd, cmd_fdec(63));  // 1575 bits: past the point where the transfer stopped
+    CHECK_EQ(rd(kCmd), stream_bits(stream, 1575, 32));
+    for (int i = 0; i < 7; ++i) wr(kCmd, cmd_fdec(63));
+    delay();
+    CHECK_EQ(rd(kChcr4) & 0x100, 0);
+    CHECK((rd(kDStat) & 0x10) != 0);
+    CHECK_EQ(rd(kChcr4 + 0x20), 0);
+    CHECK_EQ(rd(kChcr4 + 0x30), kChain + 0x30);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -1151,6 +1224,7 @@ int main() {
   test_pack();
   test_start_code_flags();
   test_dma_and_fifo_windows();
+  test_dma_progress_stop_resume();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
