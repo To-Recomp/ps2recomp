@@ -1020,6 +1020,37 @@ void test_texture_filter() {
     CHECK_EQ(r.px(3, 0), 0);
     CHECK_EQ(r.px(0, 1), 0);
   }
+  {  // Textured blits are queued and drawn on several threads. Sixteen tiles, each a copy followed by a blend over it, must give the
+     // order-dependent result: copy (200,100,50), then the half-strength source (100,50,25) blended with weight 0x40/0x80:
+     // (100-200)*64 >> 7 = -50 -> 150, (50-100)*64 >> 7 = -25 -> 75, (25-50)*64 >> 7 = -13 -> 37
+    Rig r;
+    r.setup();
+    r.ad(0x4E, 1 | (1ull << 32));  // Z writes masked: the fast path
+    r.ad(0x42, ALPHA(0, 1, 2, 1, 0x40));
+    r.upload32(kTbp, 1, 0, 0, 4, 4, std::vector<u32>(16, C(200, 100, 50, 255)));
+    r.ad(0x06, TEX0(kTbp, 1, kCT32, 2, 2, 1, 0));  // modulate
+    for (int i = 0; i < 16; ++i) {
+      r.ad(0x00, P_SPRITE | F_TME | F_FST);
+      r.ad(0x01, RGBAQ(0x80, 0x80, 0x80, 0x80));
+      r.ad(0x03, UV(0, 0));
+      r.ad(0x05, V(4 * i, 0));
+      r.ad(0x03, UV(4, 4));
+      r.ad(0x05, V(4 * i + 4, 4));
+      r.ad(0x00, P_SPRITE | F_TME | F_FST | F_ABE);
+      r.ad(0x01, RGBAQ(0x40, 0x40, 0x40, 0x80));
+      r.ad(0x03, UV(0, 0));
+      r.ad(0x05, V(4 * i, 0));
+      r.ad(0x03, UV(4, 4));
+      r.ad(0x05, V(4 * i + 4, 4));
+    }
+    r.flush();
+    bool ok = true;
+    for (int i = 0; i < 16; ++i) {
+      if (r.px(4 * i, 0) != C(150, 75, 37, 255) || r.px(4 * i + 3, 3) != C(150, 75, 37, 255)) ok = false;
+    }
+    CHECK(ok);
+    CHECK_EQ(r.px(0, 4), 0);
+  }
 }
 
 void test_texture_wrap() {

@@ -19,6 +19,13 @@ Gs::~Gs() { delete impl_; }
 // Drawing registers
 
 void Impl::write_reg(u8 reg, u64 v) {
+  if (batch_has) {  // vertex data and PRIM do not change what a queued sprite looks like, the rest of the drawing state does
+    switch (reg) {
+      case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x0A: case 0x0C: case 0x0D: break;
+      case 0x00: break;  // a queued sprite carries the attributes it was kicked with
+      default: flush_batch(); break;
+    }
+  }
   switch (reg) {
     case 0x00: prim = v & 0x7FF; vn = 0; break;
     case 0x01: rgba = static_cast<u32>(v); q_bits = static_cast<u32>(v >> 32); break;
@@ -111,11 +118,12 @@ void Gs::write_image(const u8* data, std::size_t bytes) {
 }
 std::string Gs::stats() const {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
   std::string out = "GS: image bytes " + std::to_string(stat_image_bytes_) + ", register writes:";
   for (int i = 0; i < 128; ++i) {
     if (stat_regs_[i]) out += " 0x" + std::to_string(i) + "(dec)=" + std::to_string(stat_regs_[i]);
   }
-  out += "\nGS: " + std::to_string(impl_->stat_prims) + " primitives, " + std::to_string(impl_->stat_pixels) + " pixels\nGS: last values:";
+  out += "\nGS: " + std::to_string(impl_->stat_prims) + " primitives, " + std::to_string(impl_->stat_pixels.load()) + " pixels\nGS: last values:";
   char b[64];
   for (const unsigned r : {0x00u, 0x18u, 0x19u, 0x40u, 0x41u, 0x42u, 0x43u, 0x45u, 0x47u, 0x48u, 0x4Cu, 0x4Du, 0x4Eu, 0x4Fu}) {
     std::snprintf(b, sizeof b, " [%02x]=%llx", r, static_cast<unsigned long long>(stat_last_[r]));
@@ -177,6 +185,7 @@ void Impl::start_transfer(int dir) {
 }
 
 void Impl::host_write(const u8* data, std::size_t bytes) {
+  flush_batch();
   if (!xfer_active || xfer_dir != 0) return;
   const int bits = gsmem::psm_bits(xpsm);
   auto put = [&](u32 raw) {
@@ -211,6 +220,7 @@ void Impl::host_write(const u8* data, std::size_t bytes) {
 }
 
 void Impl::host_read(u8* out, std::size_t bytes) {
+  flush_batch();
   const int bits = gsmem::psm_bits(xpsm);
   auto fetch = [&]() -> u32 {
     u32 x, y;
@@ -243,6 +253,7 @@ void Impl::host_read(u8* out, std::size_t bytes) {
 }
 
 void Impl::local_copy() {
+  flush_batch();
   const u32 sbp = static_cast<u32>(bitbltbuf & 0x3FFF), sbw = static_cast<u32>((bitbltbuf >> 16) & 0x3F);
   const int spsm = static_cast<int>((bitbltbuf >> 24) & 0x3F);
   const u32 dbp = static_cast<u32>((bitbltbuf >> 32) & 0x3FFF), dbw = static_cast<u32>((bitbltbuf >> 48) & 0x3F);
@@ -343,6 +354,7 @@ inline u32 expand_pixel(const std::uint8_t* vram, int psm, u32 bp, u32 bw, u32 x
 }  // namespace
 
 bool Impl::frame_compose(Frame& out) {
+  flush_batch();
   u64 priv[0x10];
   {
     std::lock_guard<std::mutex> pg(pmu);
@@ -420,6 +432,12 @@ bool Impl::frame_compose(Frame& out) {
     }
   }
   return true;
+}
+
+Gs::u8* Gs::vram() {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  return vram_.data();
 }
 
 bool Gs::read_frame(Frame& out) {

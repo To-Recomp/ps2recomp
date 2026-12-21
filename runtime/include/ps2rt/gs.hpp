@@ -60,7 +60,8 @@ public:
   // What the program sent so far (diagnostics): bytes of image data and writes per drawing register (decimal register addresses).
   std::string stats() const;
 
-  u8* vram() { return vram_.data(); }
+  // Local memory. Sprites drawn in bulk are queued and run in parallel; asking for the memory finishes them first.
+  u8* vram();
   static constexpr std::size_t kVramSize = 4u << 20;
 
   struct Impl;

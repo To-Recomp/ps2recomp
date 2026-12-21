@@ -2,6 +2,7 @@
 // Private state of the Graphics Synthesizer (see gs.hpp / gs_draw.cpp / gs.cpp).
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <cstdint>
 #include <cstring>
@@ -20,6 +21,7 @@ struct Gs::Impl {
   using i64 = std::int64_t;
 
   explicit Impl(u8* vram_ptr);
+  ~Impl();
 
   u8* vram;
 
@@ -31,7 +33,8 @@ struct Gs::Impl {
   u64 prim = 0, prmodecont = 1, prmode = 0;
   u32 rgba = 0;       // RGBAQ.R/G/B/A packed (R in the low byte)
   u32 q_bits = 0x3F800000u;  // RGBAQ.Q (float bits)
-  u64 stat_pixels = 0, stat_prims = 0;  // diagnostics
+  std::atomic<u64> stat_pixels{0};  // diagnostics (several threads draw sprites of one batch)
+  u64 stat_prims = 0;
   u32 s_bits = 0, t_bits = 0;
   u64 uv = 0, fog = 0, texclut = 0, scanmsk = 0, texa = 0, fogcol = 0, dimx = 0, dthe = 0, colclamp = 1, pabe = 0;
   u64 bitbltbuf = 0, trxpos = 0, trxreg = 0, trxdir = 0;
@@ -91,7 +94,16 @@ struct Gs::Impl {
   void draw_primitive();
   void draw_triangle(const Draw& d, const Vtx& a, const Vtx& b, const Vtx& c);
   void draw_line(const Draw& d, const Vtx& a, const Vtx& b);
-  void draw_sprite(const Draw& d, const Vtx& a, const Vtx& b);
+  // mode 0: draw now (large sprites may use several threads); 1: from the vertex queue, may be queued in the batch; 2: run by a
+  // batch worker (no queueing, no nested threads).
+  void draw_sprite(const Draw& d, const Vtx& a, const Vtx& b, int mode);
+  // Textured blits that do not overlap are collected and drawn in parallel; every other access to the drawing state or to local
+  // memory finishes the batch first (flush_batch), so the result is the same as drawing them one by one in order.
+  struct Batch;
+  Batch* batch = nullptr;
+  bool batch_has = false;
+  bool defer_sprite(const Draw& d, const Vtx& a, const Vtx& b, i64 x0, i64 y0, i64 x1, i64 y1);
+  void flush_batch();
   void draw_point(const Draw& d, const Vtx& a);
   struct Frag;
   void pixel(const Draw& d, const Frag& f);

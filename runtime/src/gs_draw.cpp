@@ -30,6 +30,7 @@
 #include <cstring>
 
 #include "gs_impl.hpp"
+#include "gs_pool.hpp"
 
 namespace ps2rt {
 
@@ -432,7 +433,7 @@ void Impl::draw_line(const Draw& d, const Vtx& va, const Vtx& vb) {
   }
 }
 
-void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb) {
+void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb, int mode) {
   const i64 xa = static_cast<i64>(va.x) - d.ofx, ya = static_cast<i64>(va.y) - d.ofy;
   const i64 xb = static_cast<i64>(vb.x) - d.ofx, yb = static_cast<i64>(vb.y) - d.ofy;
   const i64 minx = std::min(xa, xb), maxx = std::max(xa, xb), miny = std::min(ya, yb), maxy = std::max(ya, yb);
@@ -463,6 +464,8 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb) {
   // alpha test. Same arithmetic as pixel() for these states, without its generality.
   const bool fast = d.tme && d.fst && !d.filt_differs && !d.ate && !d.date && !d.fge && d.ztst >= 1 && d.zmsk && d.fbits == 32 &&
                     (d.tfx == 0 || d.tfx == 1) && (d.tpsm == gsmem::kCT32 || d.tpsm == gsmem::kCT24);
+  if (fast && mode == 1 && defer_sprite(d, va, vb, ix0, iy0, ix1, iy1)) return;
+  if (mode == 1) flush_batch();
   if (fast) {
     const int cr = to8(base.r), cg = to8(base.g), cb = to8(base.b), ca = to8(base.a);
     const u32 wmask = d.fbmsk | (d.fpsm == gsmem::kCT24 ? 0xFF000000u : 0u);
@@ -470,81 +473,103 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb) {
     // texels is read once for the two pixel rows that use it.
     const bool unit = d.mag_lin && std::fabs((u1 - u0) * rw - 1.0) < 1e-9 && std::fabs((v1 - v0) * rh - 1.0) < 1e-9;
     const int cols = static_cast<int>(ix1 - ix0) + 2;
-    thread_local std::vector<u32> rows[2];
-    int fu0 = 0, wu = 0, iu0 = 0, have_row = INT32_MIN, cur = 0;
+    int fu0 = 0, wu = 0, iu0 = 0;
     if (unit) {
-      rows[0].resize(static_cast<std::size_t>(cols));
-      rows[1].resize(static_cast<std::size_t>(cols));
       fu0 = ifloor((u0 + (static_cast<double>(ix0) + 0.5 - X0)) * 16.0) - 8;
       wu = fu0 & 15;
       iu0 = fu0 >> 4;
     }
-    for (i64 y = iy0; y <= iy1; ++y) {
-      const double tv = ((static_cast<double>(y) + 0.5) - Y0) * rh;
-      int wv = 0;
-      if (unit) {
-        const int fv = ifloor((v0 + (static_cast<double>(y) + 0.5 - Y0)) * 16.0) - 8;
-        wv = fv & 15;
-        const int iv = fv >> 4;
-        if (have_row == iv - 1) {
-          cur ^= 1;  // the lower row of the previous pixel row is the upper row of this one
-        } else if (have_row != iv) {
-          for (int i = 0; i < cols; ++i) rows[cur][static_cast<std::size_t>(i)] = tex_fetch(d, iu0 + i, iv);
-        }
-        if (have_row != iv) {
-          for (int i = 0; i < cols; ++i) rows[cur ^ 1][static_cast<std::size_t>(i)] = tex_fetch(d, iu0 + i, iv + 1);
-          have_row = iv;
-        }
-      }
-      for (i64 x = ix0; x <= ix1; ++x) {
-        if (d.ztst != 1) {  // depth test against the frame's constant sprite depth; Z writes are masked on this path
-          const u8* zp = vram + static_cast<std::size_t>(gsmem::index_of(*d.zfmt, d.zbp, d.fbw, static_cast<u32>(x), static_cast<u32>(y))) * static_cast<std::size_t>(d.zbits / 8);
-          const u32 zraw = d.zbits == 16 ? rd16(zp) : rd32(zp);
-          const u32 zold = d.zpsm == gsmem::kZ24 ? (zraw & 0xFFFFFFu) : zraw;
-          if (!(d.ztst == 2 ? base.z >= zold : base.z > zold)) continue;
-        }
-        const double tu = ((static_cast<double>(x) + 0.5) - X0) * rw;
-        u32 t;
-        if (unit) {
-          const std::size_t i = static_cast<std::size_t>(x - ix0);
-          const u32 c00 = rows[cur][i], c10 = rows[cur][i + 1], c01 = rows[cur ^ 1][i], c11 = rows[cur ^ 1][i + 1];
-          t = 0;
-          for (int sh = 0; sh < 32; sh += 8) {
-            const int top = static_cast<int>((c00 >> sh) & 0xFF) * (16 - wu) + static_cast<int>((c10 >> sh) & 0xFF) * wu;
-            const int bot = static_cast<int>((c01 >> sh) & 0xFF) * (16 - wu) + static_cast<int>((c11 >> sh) & 0xFF) * wu;
-            t |= static_cast<u32>((top * (16 - wv) + bot * wv) >> 8) << sh;
-          }
+    // Rows are independent, so a big sprite is split between threads, unless the texture and the frame share memory (a copy of the
+    // picture onto itself must see the rows in drawing order).
+    const std::int64_t tex_lo = static_cast<std::int64_t>(d.tbp) * 256, tex_hi = tex_lo + static_cast<std::int64_t>(d.tbw) * 64 * d.th * 4;
+    const std::int64_t fb_lo = static_cast<std::int64_t>(d.fbp) * 256, fb_hi = fb_lo + static_cast<std::int64_t>(d.fbw) * 64 * (iy1 + 1) * 4;
+    const bool disjoint = tex_hi <= fb_lo || fb_hi <= tex_lo;
+    const auto rows_fn = [&](i64 ya, i64 yb) {
+      thread_local std::vector<u32> rows[2];
+      int have_row = INT32_MIN, cur = 0;
+      // The texels iu0 .. iu0+cols-1 of row v. Plain 32-bit textures that lie inside their size skip the wrapping and format switches.
+      const bool inside = d.tpsm == gsmem::kCT32 && iu0 >= 0 && iu0 + cols <= d.tw;
+      const auto fetch_row = [&](std::vector<u32>& out, int v) {
+        if (inside && v >= 0 && v < d.th) {
+          for (int i = 0; i < cols; ++i) out[static_cast<std::size_t>(i)] = rd32(vram + static_cast<std::size_t>(gsmem::index_of(*d.tfmt, d.tbp, d.tbw, static_cast<u32>(iu0 + i), static_cast<u32>(v))) * 4);
         } else {
-          t = tex_sample(d, u0 + (u1 - u0) * tu, v0 + (v1 - v0) * tv, d.mag_lin);
+          for (int i = 0; i < cols; ++i) out[static_cast<std::size_t>(i)] = tex_fetch(d, iu0 + i, v);
         }
-        int r = static_cast<int>(t & 0xFF), g = static_cast<int>((t >> 8) & 0xFF), b = static_cast<int>((t >> 16) & 0xFF), a2 = static_cast<int>(t >> 24);
-        if (d.tfx == 0) {
-          r = std::min(255, (r * cr) >> 7); g = std::min(255, (g * cg) >> 7); b = std::min(255, (b * cb) >> 7);
-          if (d.tcc) a2 = std::min(255, (a2 * ca) >> 7); else a2 = ca;
-        } else if (!d.tcc) {
-          a2 = ca;
-        }
-        u8* fp = vram + static_cast<std::size_t>(gsmem::index_of(*d.ffmt, d.fbp, d.fbw, static_cast<u32>(x), static_cast<u32>(y))) * 4;
-        const u32 old = rd32(fp);
-        if (d.abe && !(d.pabe && !(a2 & 0x80))) {
-          const int cd[3] = {static_cast<int>(old & 0xFF), static_cast<int>((old >> 8) & 0xFF), static_cast<int>((old >> 16) & 0xFF)};
-          const int cs[3] = {r, g, b};
-          const int ad = d.fpsm == gsmem::kCT24 ? 0x80 : static_cast<int>(old >> 24);
-          const int C = d.bc == 0 ? a2 : (d.bc == 1 ? ad : d.fix);
-          int res[3];
-          for (int k = 0; k < 3; ++k) {
-            const int A = d.ba == 0 ? cs[k] : (d.ba == 1 ? cd[k] : 0);
-            const int B = d.bb == 0 ? cs[k] : (d.bb == 1 ? cd[k] : 0);
-            const int D = d.bd == 0 ? cs[k] : (d.bd == 1 ? cd[k] : 0);
-            const int v = (((A - B) * C) >> 7) + D;
-            res[k] = d.colclamp ? (v < 0 ? 0 : (v > 255 ? 255 : v)) : (v & 0xFF);
-          }
-          r = res[0]; g = res[1]; b = res[2];
-        }
-        const u32 val = static_cast<u32>(r) | (static_cast<u32>(g) << 8) | (static_cast<u32>(b) << 16) | ((static_cast<u32>(a2) | (d.fba << 7)) << 24);
-        wr32(fp, (old & wmask) | (val & ~wmask));
+      };
+      if (unit) {
+        rows[0].resize(static_cast<std::size_t>(cols));
+        rows[1].resize(static_cast<std::size_t>(cols));
       }
-    }
+      for (i64 y = ya; y < yb; ++y) {
+        const double tv = ((static_cast<double>(y) + 0.5) - Y0) * rh;
+        int wv = 0;
+        if (unit) {
+          const int fv = ifloor((v0 + (static_cast<double>(y) + 0.5 - Y0)) * 16.0) - 8;
+          wv = fv & 15;
+          const int iv = fv >> 4;
+          if (have_row == iv - 1) {
+            cur ^= 1;  // the lower row of the previous pixel row is the upper row of this one
+          } else if (have_row != iv) {
+            fetch_row(rows[cur], iv);
+          }
+          if (have_row != iv) {
+            fetch_row(rows[cur ^ 1], iv + 1);
+            have_row = iv;
+          }
+        }
+        for (i64 x = ix0; x <= ix1; ++x) {
+          if (d.ztst != 1) {  // depth test against the frame's constant sprite depth; Z writes are masked on this path
+            const u8* zp = vram + static_cast<std::size_t>(gsmem::index_of(*d.zfmt, d.zbp, d.fbw, static_cast<u32>(x), static_cast<u32>(y))) * static_cast<std::size_t>(d.zbits / 8);
+            const u32 zraw = d.zbits == 16 ? rd16(zp) : rd32(zp);
+            const u32 zold = d.zpsm == gsmem::kZ24 ? (zraw & 0xFFFFFFu) : zraw;
+            if (!(d.ztst == 2 ? base.z >= zold : base.z > zold)) continue;
+          }
+          u32 t;
+          if (unit) {
+            const std::size_t i = static_cast<std::size_t>(x - ix0);
+            const u32 c00 = rows[cur][i], c10 = rows[cur][i + 1], c01 = rows[cur ^ 1][i], c11 = rows[cur ^ 1][i + 1];
+            t = 0;
+            for (int sh = 0; sh < 32; sh += 8) {
+              const int top = static_cast<int>((c00 >> sh) & 0xFF) * (16 - wu) + static_cast<int>((c10 >> sh) & 0xFF) * wu;
+              const int bot = static_cast<int>((c01 >> sh) & 0xFF) * (16 - wu) + static_cast<int>((c11 >> sh) & 0xFF) * wu;
+              t |= static_cast<u32>((top * (16 - wv) + bot * wv) >> 8) << sh;
+            }
+          } else {
+            const double tu = ((static_cast<double>(x) + 0.5) - X0) * rw;
+            t = tex_sample(d, u0 + (u1 - u0) * tu, v0 + (v1 - v0) * tv, d.mag_lin);
+          }
+          int r = static_cast<int>(t & 0xFF), g = static_cast<int>((t >> 8) & 0xFF), b = static_cast<int>((t >> 16) & 0xFF), a2 = static_cast<int>(t >> 24);
+          if (d.tfx == 0) {
+            r = std::min(255, (r * cr) >> 7); g = std::min(255, (g * cg) >> 7); b = std::min(255, (b * cb) >> 7);
+            if (d.tcc) a2 = std::min(255, (a2 * ca) >> 7); else a2 = ca;
+          } else if (!d.tcc) {
+            a2 = ca;
+          }
+          u8* fp = vram + static_cast<std::size_t>(gsmem::index_of(*d.ffmt, d.fbp, d.fbw, static_cast<u32>(x), static_cast<u32>(y))) * 4;
+          const u32 old = rd32(fp);
+          if (d.abe && !(d.pabe && !(a2 & 0x80))) {
+            const int cd[3] = {static_cast<int>(old & 0xFF), static_cast<int>((old >> 8) & 0xFF), static_cast<int>((old >> 16) & 0xFF)};
+            const int cs[3] = {r, g, b};
+            const int ad = d.fpsm == gsmem::kCT24 ? 0x80 : static_cast<int>(old >> 24);
+            const int C = d.bc == 0 ? a2 : (d.bc == 1 ? ad : d.fix);
+            static const int zero[3] = {0, 0, 0};
+            const int* const pa = d.ba == 0 ? cs : (d.ba == 1 ? cd : zero);
+            const int* const pb = d.bb == 0 ? cs : (d.bb == 1 ? cd : zero);
+            const int* const pd = d.bd == 0 ? cs : (d.bd == 1 ? cd : zero);
+            int res[3];
+            for (int k = 0; k < 3; ++k) {
+              const int v = (((pa[k] - pb[k]) * C) >> 7) + pd[k];
+              res[k] = d.colclamp ? (v < 0 ? 0 : (v > 255 ? 255 : v)) : (v & 0xFF);
+            }
+            r = res[0]; g = res[1]; b = res[2];
+          }
+          const u32 val = static_cast<u32>(r) | (static_cast<u32>(g) << 8) | (static_cast<u32>(b) << 16) | ((static_cast<u32>(a2) | (d.fba << 7)) << 24);
+          wr32(fp, (old & wmask) | (val & ~wmask));
+        }
+      }
+    };
+    if (mode == 0 && disjoint && (ix1 - ix0 + 1) * (iy1 - iy0 + 1) >= 16384) RowPool::instance().run(iy0, iy1 + 1, rows_fn);
+    else rows_fn(iy0, iy1 + 1);
     stat_pixels += static_cast<u64>(ix1 - ix0 + 1) * static_cast<u64>(iy1 - iy0 + 1);
     return;
   }
@@ -562,6 +587,70 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb) {
       pixel(d, f);
     }
   }
+}
+
+struct Impl::Batch {
+  struct Job {
+    Draw d;
+    Vtx a, b;
+  };
+  // Sprites whose pixels overlap form a group and run in the order they were drawn, one after another; groups touch different
+  // pixels and run in parallel. A blit and the blend over it (the usual way to apply an effect tile by tile) are one group.
+  struct Group {
+    i64 x0, y0, x1, y1;
+    std::vector<Job> jobs;
+  };
+  std::vector<Group> groups;
+  std::size_t count = 0;
+};
+
+Impl::~Impl() { delete batch; }
+
+bool Impl::defer_sprite(const Draw& d, const Vtx& va, const Vtx& vb, i64 x0, i64 y0, i64 x1, i64 y1) {
+  // Reading the texture while another sprite of the batch writes the frame would make the result depend on the order of the
+  // threads: sprites whose texture and frame share memory are drawn in order, one by one.
+  const i64 tex_lo = static_cast<i64>(d.tbp) * 256, tex_hi = tex_lo + static_cast<i64>(d.tbw) * 64 * d.th * 4;
+  const i64 fb_lo = static_cast<i64>(d.fbp) * 256, fb_hi = fb_lo + static_cast<i64>(d.fbw) * 64 * (y1 + 1) * 4;
+  if (!(tex_hi <= fb_lo || fb_hi <= tex_lo)) return false;
+  if (!batch) batch = new Batch;
+  if (batch->count >= 2048) flush_batch();
+  Batch::Group* home = nullptr;
+  for (auto& g : batch->groups) {
+    if (x0 <= g.x1 && g.x0 <= x1 && y0 <= g.y1 && g.y0 <= y1) {
+      if (home) {  // it would join two groups: their order is no longer free
+        flush_batch();
+        home = nullptr;
+        break;
+      }
+      home = &g;
+    }
+  }
+  if (!home) {
+    batch->groups.push_back({x0, y0, x1, y1, {}});
+    home = &batch->groups.back();
+  } else {
+    home->x0 = std::min(home->x0, x0); home->y0 = std::min(home->y0, y0);
+    home->x1 = std::max(home->x1, x1); home->y1 = std::max(home->y1, y1);
+  }
+  home->jobs.push_back({d, va, vb});
+  ++batch->count;
+  batch_has = true;
+  return true;
+}
+
+void Impl::flush_batch() {
+  if (!batch_has) return;
+  batch_has = false;
+  std::vector<Batch::Group> groups;
+  groups.swap(batch->groups);
+  batch->count = 0;
+  const auto run = [&](i64 lo, i64 hi) {
+    for (i64 i = lo; i < hi; ++i) {
+      for (const auto& j : groups[static_cast<std::size_t>(i)].jobs) draw_sprite(j.d, j.a, j.b, 2);
+    }
+  };
+  if (groups.size() >= 8) RowPool::instance().run(0, static_cast<i64>(groups.size()), run);
+  else run(0, static_cast<i64>(groups.size()));
 }
 
 void Impl::draw_triangle(const Draw& d, const Vtx& va, const Vtx& vb, const Vtx& vc) {
@@ -669,6 +758,7 @@ void Impl::kick(u64 v, bool has_f, bool do_kick) {
 
 void Impl::draw_primitive() {
   ++stat_prims;
+  if ((prim & 7) != 6) flush_batch();
   Draw d;
   const u64 attr = (prmodecont & 1) ? prim : prmode;
   d.type = static_cast<int>(prim & 7);
@@ -767,7 +857,7 @@ void Impl::draw_primitive() {
     case 0: draw_point(d, q[vn - 1]); break;
     case 1: case 2: draw_line(d, q[vn - 2], q[vn - 1]); break;
     case 3: case 4: case 5: draw_triangle(d, q[vn - 3], q[vn - 2], q[vn - 1]); break;
-    case 6: draw_sprite(d, q[vn - 2], q[vn - 1]); break;
+    case 6: draw_sprite(d, q[vn - 2], q[vn - 1], 1); break;
     default: break;
   }
 }
