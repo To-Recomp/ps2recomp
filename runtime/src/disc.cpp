@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <utility>
 #include <cstring>
 
 namespace ps2rt {
@@ -18,16 +19,50 @@ std::string upper(std::string s) {
 }
 }  // namespace
 
-bool Disc::open(const std::string& path) {
+namespace {
+// The data track a .cue names first: the text of its first FILE "name" line, next to the .cue.
+std::string cue_first_file(const std::string& cue) {
+  std::ifstream f(cue);
+  std::string line;
+  while (std::getline(f, line)) {
+    const auto at = line.find("FILE");
+    const auto q1 = line.find('"');
+    const auto q2 = line.find('"', q1 == std::string::npos ? 0 : q1 + 1);
+    if (at != std::string::npos && q1 != std::string::npos && q2 != std::string::npos) {
+      const auto slash = cue.find_last_of("/\\");
+      return (slash == std::string::npos ? std::string() : cue.substr(0, slash + 1)) + line.substr(q1 + 1, q2 - q1 - 1);
+    }
+  }
+  return {};
+}
+}  // namespace
+
+bool Disc::open(const std::string& image) {
+  std::string path = image;
+  if (path.size() > 4 && upper(path.substr(path.size() - 4)) == ".CUE") {
+    path = cue_first_file(path);
+    if (path.empty()) return false;
+  }
   file_.open(path, std::ios::binary);
   if (!file_) return false;
   file_.seekg(0, std::ios::end);
   const auto size = static_cast<std::uint64_t>(file_.tellg());
-  sectors_ = static_cast<std::uint32_t>(size / kSector);
   std::uint8_t pvd[kSector];
-  file_.seekg(16 * static_cast<std::streamoff>(kSector));
-  file_.read(reinterpret_cast<char*>(pvd), kSector);
-  if (!file_ || pvd[0] != 1 || std::memcmp(pvd + 1, "CD001", 5) != 0) return false;
+  bool found = false;
+  // 2048-byte sectors; raw 2352 with a 24-byte header (Mode 2 Form 1) or a 16-byte one (Mode 1).
+  for (const auto& [sector, skip] : {std::pair<std::uint32_t, std::uint32_t>{2048, 0}, {2352, 24}, {2352, 16}}) {
+    file_.clear();
+    file_.seekg(16 * static_cast<std::streamoff>(sector) + skip);
+    file_.read(reinterpret_cast<char*>(pvd), kSector);
+    if (file_ && pvd[0] == 1 && std::memcmp(pvd + 1, "CD001", 5) == 0) {
+      sector_size_ = sector;
+      skip_ = skip;
+      found = true;
+      break;
+    }
+  }
+  if (!found) return false;
+  sectors_ = static_cast<std::uint32_t>(size / sector_size_);
   label_.assign(reinterpret_cast<char*>(pvd + 40), 32);
   while (!label_.empty() && (label_.back() == ' ' || label_.back() == '\0')) label_.pop_back();
   root_.lsn = le32(pvd + 156 + 2);
@@ -43,8 +78,15 @@ void Disc::read(std::uint32_t lsn, std::uint32_t count, std::uint8_t* out) {
   if (lsn >= sectors_) return;
   const std::uint32_t n = std::min(count, sectors_ - lsn);
   file_.clear();
-  file_.seekg(static_cast<std::streamoff>(lsn) * kSector);
-  file_.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n) * kSector);
+  if (sector_size_ == kSector) {
+    file_.seekg(static_cast<std::streamoff>(lsn) * kSector);
+    file_.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n) * kSector);
+    return;
+  }
+  for (std::uint32_t k = 0; k < n; ++k) {
+    file_.seekg(static_cast<std::streamoff>(lsn + k) * sector_size_ + skip_);
+    file_.read(reinterpret_cast<char*>(out + static_cast<std::size_t>(k) * kSector), kSector);
+  }
 }
 
 bool Disc::list(const Entry& dir, std::uint32_t base, std::vector<std::pair<std::string, Entry>>& out) {

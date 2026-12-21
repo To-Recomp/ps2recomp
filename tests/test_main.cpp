@@ -7,6 +7,7 @@
 
 #include "ps2recomp/analysis.hpp"
 #include "ps2recomp/elf.hpp"
+#include "ps2recomp/r3000.hpp"
 #include "ps2recomp/r5900.hpp"
 #include "ps2recomp/sdk.hpp"
 
@@ -440,7 +441,76 @@ static void test_sdk_rpc_call() {
   CHECK(find(0x1003C0) && find(0x1003C0)->name == "sceMcWrite");
 }
 
+// ---- PlayStation 1 (R3000A) -----------------------------------------------------------------------------------------------
+
+static Bytes make_psx(std::uint32_t pc, std::uint32_t vaddr, const Bytes& text) {
+  Bytes b(0x800 + text.size(), 0);
+  std::memcpy(b.data(), "PS-X EXE", 8);
+  put32(b, 0x10, pc);
+  put32(b, 0x18, vaddr);
+  put32(b, 0x1C, static_cast<std::uint32_t>(text.size()));
+  std::memcpy(b.data() + 0x800, text.data(), text.size());
+  return b;
+}
+
+static std::string dis3(std::uint32_t raw, std::uint32_t pc = 0x80010000) { return r5900::disassemble(r3000::decode(raw, pc)); }
+
+static void test_r3000_decode() {
+  CHECK(dis3(0x27bdffe8) == "addiu sp,sp,-24");
+  CHECK(dis3(0x03e00008) == "jr ra");
+  CHECK(dis3(0x42000010) == "rfe");
+  CHECK(dis3(0x40086000) == "mfc0 t0,$12");
+  CHECK(dis3(0x48c82000) == "ctc2 t0,$4");
+  CHECK(dis3(0x4a180001) == "cop2 0x0180001");  // RTPS
+  CHECK(dis3(0xc9a40010) == "lwc2 $c2r4,16(t5)");
+  const r5900::Insn jal = r3000::decode(0x0c004000, 0x80010000);
+  CHECK(jal.flow == r5900::Flow::Call && jal.target == 0x80010000);
+  const r5900::Insn al = r3000::decode(0x04110003, 0x80010000);  // bgezal zero,+3
+  CHECK(al.flow == r5900::Flow::Call && al.target == 0x80010010);
+  // Opcodes the R3000A lacks: 64-bit loads, likely branches, COP1, MMI, ll, trap-immediates, movz.
+  CHECK(!r3000::decode(0xdfbf0060, 0).valid());  // ld
+  CHECK(!r3000::decode(0x50000001, 0).valid());  // beql
+  CHECK(!r3000::decode(0x44800000, 0).valid());  // mtc1
+  CHECK(!r3000::decode(0x70000c28, 0).valid());  // MMI
+  CHECK(!r3000::decode(0xc0220000, 0).valid());  // ll
+  CHECK(!r3000::decode(0x0000000a, 0).valid());  // movz
+  CHECK(r3000::decode(0x00000000, 0).valid());
+}
+
+static void test_psx_exe_and_analysis() {
+  // main (entry): prologue, jal f, jal g, jr ra.  f: frame, jr ra.  g: leaf, called through a pointer table word... here by jal.
+  const std::uint32_t base = 0x80010000;
+  Bytes code = words({ADDIU_SP_M16, JAL(base + 0x40), NOP, JAL(base + 0x60), NOP, JR_RA, ADDIU_SP_P16});
+  code.resize(0x40, 0);
+  const Bytes f = words({ADDIU_SP_M16, JR_RA, ADDIU_SP_P16});
+  code.insert(code.end(), f.begin(), f.end());
+  code.resize(0x60, 0);
+  const Bytes g = words({JR_RA, NOP});
+  code.insert(code.end(), g.begin(), g.end());
+  const Elf e = Elf::from_psx(make_psx(base, base, code));
+  CHECK(e.entry() == base);
+  std::uint32_t lo = 0, hi = 0;
+  CHECK(e.code_range(lo, hi) && lo == base && hi == base + 0x68);
+  const Analysis a = analyze(e, AnalysisOptions{Isa::R3000});
+  CHECK(a.functions.size() == 3 && a.functions.count(base + 0x40) && a.functions.count(base + 0x60));
+  CHECK(a.origins.at(base + 0x40) == Origin::DirectCall && a.invalid_words == 0);
+  // The same words as an R5900 program decode too, but an R3000A-invalid opcode on the reached path is reported.
+  Bytes bad = code;
+  put32(bad, 0x44, 0xdfbf0060);  // ld ra,96(sp) in the delay slot of the first jal: not R3000A
+  const Analysis b = analyze(Elf::from_psx(make_psx(base, base, bad)), AnalysisOptions{Isa::R3000});
+  CHECK(b.invalid_words >= 1 && b.invalid_at.count(base + 0x44));
+
+  CHECK_THROWS(Elf::from_psx(Bytes(0x900, 0)));  // magic
+  Bytes huge = make_psx(base, base, code);
+  put32(huge, 0x1C, 0x7FFFFFF0);
+  CHECK_THROWS(Elf::from_psx(huge));  // size beyond the file
+  CHECK_THROWS(Elf::from_psx(make_psx(0x00010000, 0x00010000, code)));  // not in KSEG0
+  CHECK_THROWS(Elf::from_psx(make_psx(base, base, Bytes())));
+}
+
 int main() {
+  test_r3000_decode();
+  test_psx_exe_and_analysis();
   test_decode_text();
   test_flow();
   test_elf();

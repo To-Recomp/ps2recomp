@@ -123,6 +123,18 @@ bool Elf::code_range(std::uint32_t& lo, std::uint32_t& hi) const {
 
 namespace ps2recomp {
 
+Elf Elf::from_psx(const std::vector<std::uint8_t>& bytes) {
+  constexpr std::size_t kHeader = 0x800;
+  if (bytes.size() < kHeader || std::memcmp(bytes.data(), "PS-X EXE", 8) != 0) throw Error("not a PS-X EXE");
+  auto le32 = [&](std::size_t at) {
+    return static_cast<std::uint32_t>(bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (static_cast<std::uint32_t>(bytes[at + 3]) << 24));
+  };
+  const std::uint32_t entry = le32(0x10), vaddr = le32(0x18), size = le32(0x1C);
+  if (size == 0 || size > 0x200000u || size > bytes.size() - kHeader) throw Error("PS-X EXE: text size does not fit the file");
+  if ((size & 3) || (vaddr & 3) || vaddr < 0x80000000u || vaddr + size > 0x80200000u) throw Error("PS-X EXE: text outside the 2 MiB of main RAM");
+  return from_raw(vaddr, std::vector<std::uint8_t>(bytes.begin() + kHeader, bytes.begin() + kHeader + size), entry, size);
+}
+
 Elf Elf::from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, std::uint32_t entry, std::uint32_t text_size) {
   if (bytes.empty() || bytes.size() > 0x10000000u) throw Error("overlay image has an unusable size");
   Elf e;

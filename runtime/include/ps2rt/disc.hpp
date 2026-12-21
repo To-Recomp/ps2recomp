@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The disc the game reads at run time: a plain ISO 9660 image of the player's own copy (2048-byte sectors, one track). Only what the
-// IOP's CD services need: sector reads and path lookup.
+// The disc the game reads at run time: an ISO 9660 image of the player's own copy, either 2048-byte sectors (.iso) or raw 2352-byte
+// sectors (.bin, as PlayStation 1 discs are dumped; only the 2048 user bytes of a Mode 1 or Mode 2 Form 1 sector are read). A .cue
+// stands for the first track it lists. Only what the CD services need: sector reads and path lookup.
 #pragma once
 
 #include <cstdint>
@@ -13,6 +14,7 @@ namespace ps2rt {
 
 class Disc {
 public:
+  // `path` is an .iso, a .bin or a .cue.
   // False when the file cannot be read or is not an ISO 9660 image.
   bool open(const std::string& path);
   bool is_open() const { return open_; }
@@ -47,6 +49,8 @@ private:
   std::mutex mu_;
   bool open_ = false;
   std::uint32_t sectors_ = 0;
+  std::uint32_t sector_size_ = 2048;  // bytes per sector in the file
+  std::uint32_t skip_ = 0;            // bytes before the 2048 user bytes
   Entry root_;
   std::string label_;
 };
