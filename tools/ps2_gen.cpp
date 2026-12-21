@@ -128,6 +128,7 @@ int main(int argc, char** argv) {
     }
     std::vector<GenFile> files;
     GenStats st;
+    AnalysisOptions exe_options;  // what the overlays call in the executable, which the executable's own code may never call
     for (const std::string& arg : overlay_args) {
       const std::size_t eq = arg.find('=');
       if (eq == std::string::npos || eq == 0) throw Error("--overlay expects NAME=FILE[@ADDRESS]: " + arg);
@@ -160,6 +161,13 @@ int main(int argc, char** argv) {
       AnalysisOptions ao;
       ao.whole_code_range = true;
       const Analysis oa = analyze(image, ao);
+      for (const auto& [entry_addr, fn] : oa.functions) {
+        for (const std::vector<std::uint32_t>* targets : {&fn.calls, &fn.tail_targets}) {
+          for (std::uint32_t t : *targets) {
+            if (t < base || t >= base + bytes.size()) exe_options.extra_entries.push_back(t);
+          }
+        }
+      }
       GenOptions oo;
       oo.ns = "ov_" + name;
       oo.instructions_per_file = opt.instructions_per_file;
@@ -176,7 +184,7 @@ int main(int argc, char** argv) {
       opt.overlay_namespaces.push_back(oo.ns);
       std::printf("overlay %s at 0x%08x, %zu bytes: %u functions, %u instructions\n", name.c_str(), base, bytes.size(), os.functions, os.instructions);
     }
-    const Analysis an = analyze(elf);
+    const Analysis an = analyze(elf, exe_options);
     {
       std::vector<GenFile> main_files = generate(elf, an, opt, &st);
       for (GenFile& f : main_files) files.push_back(std::move(f));

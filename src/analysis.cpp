@@ -257,6 +257,9 @@ Analysis analyze(const Elf& elf, const AnalysisOptions& options) {
   out.code_hi = c.hi;
   c.owner.assign((c.hi - c.lo) >> 2, 0);
   c.add_seed(elf.entry(), Origin::EntryPoint);
+  for (std::uint32_t a : options.extra_entries) {
+    if ((a & 3) == 0) c.add_seed(a, Origin::DirectCall);
+  }
 
   auto drain = [&] {
     while (!c.queue.empty()) {

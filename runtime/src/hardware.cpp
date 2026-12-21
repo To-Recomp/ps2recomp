@@ -181,7 +181,19 @@ u64 EeHardware::read(u32 addr, unsigned bytes) {
     std::memcpy(&v, vif1_.vu1_data() + (addr - kVu1Data), bytes);
     return v;
   }
-  if (addr == kGifRegs + 0x20) return 0;  // GIF_STAT: idle
+  if (addr == kGifRegs + 0x20) {  // GIF_STAT: M3R and IMT echo GIF_MODE, M3P is the VIF1's MSKPATH3, FQC (the FIFO's quadword count, at most 16) is what channel 2 transfers
+    // still in flight hold; no path is ever active
+    std::uint32_t mode, fqc = 0;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      const auto m = regs_.find(kGifRegs + 0x10);
+      mode = m == regs_.end() ? 0 : static_cast<std::uint32_t>(m->second);
+      for (const DmaDone& d : dma_done_) {
+        if (d.channel == 2) fqc += d.qwords;
+      }
+    }
+    return (mode & 5u) | (vif1_.path3_masked() ? 2u : 0u) | (std::min<std::uint32_t>(fqc, 16) << 24);
+  }
   std::lock_guard<std::mutex> g(mu_);
   if (log && !(addr >= 0x10008000 && addr < 0x1000F000)) std::fprintf(stderr, "[hw] read  0x%08x\n", addr);
   if (addr == kDStat) return dma_stat_;
@@ -518,7 +530,7 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
   const u64 now = kernel_.now_ns();
   std::lock_guard<std::mutex> g(mu_);
   dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base, gif_.mark(),
-                       channel == 3 ? ipu_out_requested_.load() : 0, channel == 4 ? ipu_in_queued_.load() : 0});
+                       channel == 3 ? ipu_out_requested_.load() : 0, channel == 4 ? ipu_in_queued_.load() : 0, moved_qwords});
 }
 
 }  // namespace ps2rt
