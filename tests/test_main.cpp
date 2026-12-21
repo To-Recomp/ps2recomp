@@ -252,6 +252,27 @@ static void test_analysis_pointer_table_past_reached_code() {
   CHECK(!b.functions.count(0x100200 + 0x20 * 5));
 }
 
+static void test_analysis_long_leaf_by_constant() {
+  // A frameless function of 300 instructions whose address is built with lui/addiu (a callback table filled on the stack) is found:
+  // the straight-ahead check for its return must not give up after a few hundred words.
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  std::vector<std::uint32_t> w(0x400, NOP);
+  const std::uint32_t leaf = 0x100200;
+  w[at(0x100000)] = ADDIU_SP_M16;
+  w[at(0x100004)] = 0x3c040010;                        // lui a0,0x10
+  w[at(0x100008)] = 0x24840000u | (leaf & 0xFFFF);     // addiu a0,a0,low
+  w[at(0x10000C)] = JAL(0x100800); w[at(0x100010)] = NOP;  // a function further on keeps the leaf inside the reached code
+  w[at(0x100014)] = JR_RA; w[at(0x100018)] = ADDIU_SP_P16;
+  w[at(0x100800)] = ADDIU_SP_M16; w[at(0x100804)] = JR_RA; w[at(0x100808)] = ADDIU_SP_P16;
+  w[at(leaf - 8)] = JR_RA; w[at(leaf - 4)] = ADDIU_SP_P16;  // the function before ends right here
+  for (unsigned k = 0; k < 300; ++k) w[at(leaf) + k] = 0x00851021;  // addu v0,a0,a1
+  w[at(leaf) + 300] = JR_RA; w[at(leaf) + 301] = NOP;
+  const Elf e = Elf::parse(make_elf(0x100000, {{0x100000, 0x1000, 0x1000, 5, words(w)}}));
+  const Analysis a = analyze(e);
+  CHECK(a.functions.count(leaf));
+  CHECK(a.functions.count(leaf) && a.functions.at(leaf).end == leaf + 4 * 302);
+}
+
 static void test_analysis_extra_entries() {
   // A leaf function (no prologue) that only an overlay calls: the executable's own analysis never reaches it, but the entries the
   // overlays name are seeds. An entry outside the code or off the word grid is ignored.
@@ -448,6 +469,7 @@ int main() {
   test_analysis_sweep_rejects_data();
   test_analysis_jump_table();
   test_analysis_pointer_table_past_reached_code();
+  test_analysis_long_leaf_by_constant();
   test_analysis_extra_entries();
   test_sdk_identification();
   test_sdk_rpc_bind();
