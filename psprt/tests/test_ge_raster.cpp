@@ -280,6 +280,30 @@ void test_blend() {
   CHECK_EQ(f.px(0, 0) & 255, 116u);
 }
 
+// Colour test (after the alpha test): a transparent black texel-like fragment with alpha test EQUAL 0 and colour test NOTEQUAL 0 paints nothing,
+// a fragment whose colour differs from the reference does.
+void test_colour_test() {
+  GeEnv e;
+  rect_col(e, kVerts, 0x00000000, 0, 0, 2, 2);
+  rect_col(e, kVerts + 0x100, 0x00000001, 4, 0, 6, 2);
+  List l(e);
+  l.target().cmd(0x12, kVtCol).cmd(0x22, 1).cmd(0xdb, 2 | (0xff << 16)).cmd(0x27, 1).cmd(0xd8, 3).cmd(0xd9, 0).cmd(0xda, 0xffffff);
+  l.prim(6, 2, kVerts).prim(6, 2, kVerts + 0x100).end();
+  e.ge.enqueue(kList, 0, 0, 0, false);
+  CHECK_EQ(e.px(1, 1), 0u);
+  CHECK_EQ(e.px(5, 1) & 0xffffff, 1u);
+  // EQUAL keeps only the matching colour; NEVER keeps nothing.
+  GeEnv f;
+  rect_col(f, kVerts, 0xff000002, 0, 0, 2, 2);
+  rect_col(f, kVerts + 0x100, 0xff000003, 4, 0, 6, 2);
+  List lf(f);
+  lf.target().cmd(0x12, kVtCol).cmd(0x27, 1).cmd(0xd8, 2).cmd(0xd9, 2).cmd(0xda, 0xffffff);
+  lf.prim(6, 2, kVerts).prim(6, 2, kVerts + 0x100).cmd(0xd8, 0).prim(6, 2, kVerts).end();
+  f.ge.enqueue(kList, 0, 0, 0, false);
+  CHECK_EQ(f.px(1, 1) & 0xffffff, 2u);
+  CHECK_EQ(f.px(5, 1), 0u);
+}
+
 // Buffer pointers without the VRAM upper byte (as the game sets them) still address VRAM; oversized scissors must not touch foreign memory.
 void test_vram_offsets() {
   GeEnv e;
@@ -577,6 +601,7 @@ int main() {
   test_blend();
   test_vram_offsets();
   test_ram_target();
+  test_colour_test();
   test_through_negative();
   test_gouraud_triangle();
   test_3d_triangle();

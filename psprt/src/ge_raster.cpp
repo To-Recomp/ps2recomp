@@ -321,6 +321,13 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
 
   if (T.atest && !cmp(reg_[0xdb] & 7, a & static_cast<int>((reg_[0xdb] >> 16) & 255), static_cast<int>((reg_[0xdb] >> 8) & 255) & static_cast<int>((reg_[0xdb] >> 16) & 255))) return;
 
+  if (reg_[0x27] & 1) {  // colour test, on the colour after the texture function
+    const u32 cmask = reg_[0xda] & 0xffffffu, cfunc = reg_[0xd8] & 3;
+    const u32 src_rgb = static_cast<u32>(r) | static_cast<u32>(g) << 8 | static_cast<u32>(b) << 16;
+    const bool ceq = ((src_rgb ^ reg_[0xd9]) & cmask) == 0;
+    if (cfunc == 0 || (cfunc == 2 && !ceq) || (cfunc == 3 && ceq)) return;
+  }
+
   int stencil = static_cast<int>(old >> 24);
   const int sref = static_cast<int>((reg_[0xdc] >> 8) & 255);
   auto write_stencil = [&](u32 op) {
