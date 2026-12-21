@@ -2,6 +2,8 @@
 // CD-ROM controller (psx-spx "CDROM Drive"): the host register bank, the command set with its first/second responses, the drive
 // (seek, read, play, XA-ADPCM and CD-DA audio) and the timing of all of it against the CPU cycle counter.
 #include <algorithm>
+#include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -153,6 +155,12 @@ struct Cdrom::Impl {
   }
 
   void deliver(const Resp& r) {
+    static const char* trace_env = std::getenv("PS1RT_TRACE_IO");
+    if (trace_env && std::strstr(trace_env, "cdrom")) {
+      std::fprintf(stderr, "[cd] cycle %llu INT%u:", static_cast<unsigned long long>(now), static_cast<unsigned>(r.type));
+      for (u32 i = 0; i < r.n; ++i) std::fprintf(stderr, " %02x", r.b[i]);
+      std::fprintf(stderr, "\n");
+    }
     cur_resp = r;
     resp_rd = 0;
     resp_total = r.n;
@@ -306,14 +314,16 @@ struct Cdrom::Impl {
     play_track = disc.subq(target).track;
     if (cost) {
       seeking = true;
-      at(done, [this, gen, target] {
+      at(done, [this, gen, target, what] {
         if (gen != stream_gen) return;
         seeking = false;
         pos = target;
+        if (what == Act::Idle) have_last = false;  // a seek leaves the head ON the target: a following ReadN starts there
         load_header(target);
       });
     } else {
       pos = target;
+      if (what == Act::Idle) have_last = false;
       load_header(target);
     }
     if (what != Act::Idle) {
@@ -502,6 +512,12 @@ struct Cdrom::Impl {
     if (drop_pending) {  // a new command drops the pending second response of Stop
       ++drop_gen;
       drop_pending = false;
+    }
+    static const char* trace_env = std::getenv("PS1RT_TRACE_IO");
+    if (trace_env && std::strstr(trace_env, "cdrom")) {
+      std::fprintf(stderr, "[cd] cycle %llu command %02x, %d parameter(s):", static_cast<unsigned long long>(now), cmd, np);
+      for (int i = 0; i < np; ++i) std::fprintf(stderr, " %02x", p[i]);
+      std::fprintf(stderr, "  (pos %u, setloc %u%s)\n", pos, setloc, setloc_pending ? " pending" : "");
     }
     run(cmd, p, np);
     seek_err = false;  // reported once by the command that follows the failure
@@ -883,8 +899,10 @@ struct Cdrom::Impl {
 
   void request(u8 v) {
     if (v & 0x80) {
+      // "Want data" loads the sector into the data FIFO only when the FIFO is empty: libcd asks again (0x80 without a 0 in between) before
+      // its second DMA, which must continue behind the header it read first, not start over.
+      if (!bfrd || data_pos >= data_size) load_data();
       bfrd = true;
-      load_data();
     } else {
       bfrd = false;
       data_pos = data_size;  // the data FIFO is emptied

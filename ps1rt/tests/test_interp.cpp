@@ -558,7 +558,7 @@ void test_dispatch_and_ticks() {
   end(r);                // 2
   const u64 before = cpu().cycles;
   run(r);
-  CHECK_EQ(cpu().cycles - before, 1 + 9 + 2);
+  CHECK_EQ(cpu().cycles - before, (1 + 9 + 2) * cpu().cycles_per_instruction);
 }
 
 void test_cop() {

@@ -25,10 +25,12 @@ namespace {
 struct Press { u64 frame; u16 mask; u64 hold; };
 
 struct Options {
-  std::string disc, exe, memcard_a, memcard_b, shot, shot_prefix;
+  std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix;
   u64 frames = 0, shot_every = 0;
-  bool realtime = false, window = true;
+  bool realtime = false, window = true, trace = false;
+  u32 cpi = 0;
   std::vector<Press> presses;
+  std::vector<std::pair<u32, u32>> peeks;  // --peek ADDR[:WORDS]
 };
 
 int button_bit(const std::string& n) {
@@ -67,6 +69,7 @@ bool parse(int argc, char** argv, Options& o) {
     else if (a == "--memcard-b" && (v = next())) o.memcard_b = v;
     else if (a == "--frames" && (v = next())) o.frames = std::strtoull(v, nullptr, 10);
     else if (a == "--shot" && (v = next())) o.shot = v;
+    else if (a == "--shot-vram" && (v = next())) o.shot_vram = v;
     else if (a == "--shot-every" && (v = next())) {
       const std::string s = v;
       const auto c = s.find(':');
@@ -82,6 +85,13 @@ bool parse(int argc, char** argv, Options& o) {
       o.presses.push_back(p);
     } else if (a == "--realtime") o.realtime = true;
     else if (a == "--no-window") o.window = false;
+    else if (a == "--trace") o.trace = true;
+    else if (a == "--cpi" && (v = next())) o.cpi = static_cast<u32>(std::strtoul(v, nullptr, 10));
+    else if (a == "--peek" && (v = next())) {
+      const std::string t = v;
+      const auto c = t.find(':');
+      o.peeks.emplace_back(static_cast<u32>(std::strtoul(t.c_str(), nullptr, 0)), c == std::string::npos ? 1u : static_cast<u32>(std::strtoul(t.c_str() + c + 1, nullptr, 0)));
+    }
     else {
       std::fprintf(stderr, "unknown or incomplete argument: %s\n", a.c_str());
       return false;
@@ -161,6 +171,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   c.r[29] = c.r[30] = sp;
   c.r[31] = 0;
   c.ovl_dirty = true;
+  if (o.cpi) c.cycles_per_instruction = o.cpi;
 
   // Frame-driven work: input script, screenshots, frame limit, real-time pacing.
   u64 last_frame = 0;
@@ -178,6 +189,14 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     last_frame = f;
     u16 held = 0;
     for (const Press& p : o.presses) if (f >= p.frame && f < p.frame + p.hold) held |= p.mask;
+    if (o.trace)
+      std::fprintf(stderr, "[frame %llu] cycles=%llu I_STAT=%03x I_MASK=%03x SR=%08x CAUSE=%08x ra=%08x sp=%08x\n", static_cast<unsigned long long>(f),
+                   static_cast<unsigned long long>(m.cpu.cycles), m.i_stat, m.i_mask, m.cpu.cop0[12], m.cpu.cop0[13], m.cpu.r[31], m.cpu.r[29]);
+    for (const auto& pk : o.peeks) {
+      std::fprintf(stderr, "[frame %llu] %08x:", static_cast<unsigned long long>(f), pk.first);
+      for (u32 k = 0; k < pk.second; ++k) std::fprintf(stderr, " %08x", rd32(m.cpu, pk.first + 4 * k));
+      std::fputc('\n', stderr);
+    }
     if (!o.presses.empty()) m.sio.set_pad(0, static_cast<u16>(~held));  // scripted input; a window feeds the pad itself
 #ifdef PS1RT_SDL
     if (window) window->publish_frame();
@@ -186,6 +205,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     if (o.realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(f * 1000000 / 60));
     if (o.frames && f >= o.frames) {
       if (!o.shot.empty() && !m.gpu.save_png(o.shot)) std::fprintf(stderr, "cannot write %s\n", o.shot.c_str());
+      if (!o.shot_vram.empty() && !m.gpu.save_png(o.shot_vram, true)) std::fprintf(stderr, "cannot write %s\n", o.shot_vram.c_str());
       m.sio.flush();
       std::fprintf(stderr, "stopped after %llu frames (%llu cycles)\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(m.cpu.cycles));
       std::exit(0);

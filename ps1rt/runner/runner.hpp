@@ -12,10 +12,14 @@ namespace ps1rt {
 //   --memcard-a PATH, --memcard-b PATH   memory card images (created when missing)
 //   --frames N                stop after N video frames (default: run until the game returns)
 //   --shot PATH               write the final picture as PNG
+//   --shot-vram PATH          write the whole 1024x512 VRAM as PNG at the end
 //   --shot-every N:PREFIX     write PREFIX<frame>.png every N frames
 //   --press FRAME:BUTTONS:HOLD   hold BUTTONS (names joined by '+': select l3 r3 start up right down left l2 r2 l1 r1 triangle circle
 //                             cross square) for HOLD frames from frame FRAME; repeatable
 //   --realtime                pace to 60 frames per second (always on with a window)
+//   --trace                   print the interrupt controller and CPU state once per frame to stderr
+//   --peek ADDR[:WORDS]       print WORDS words of memory at ADDR once per frame (repeatable)
+//   --cpi N                   cycles charged per instruction (default 3)
 //   --no-window               headless even when built with SDL2 (a window is the default when it is)
 // Returns the process exit status.
 int run_game(int argc, char** argv, void (*register_game)());

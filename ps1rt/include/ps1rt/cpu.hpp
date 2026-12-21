@@ -24,6 +24,10 @@ struct Cpu {
   // ticked and interrupts delivered when `cycles` reaches `next_event`.
   u64 cycles = 0;
   u64 next_event = 0;
+  // Cycles charged per instruction the generated code reports. The R3000A retires one instruction per cycle only from its instruction
+  // cache; with uncached RAM reads, write buffer stalls and cache misses a game runs at roughly 2 to 3 cycles per instruction, and
+  // busy-wait loops with timeouts (PsyQ's VSync) are tuned to that speed.
+  u32 cycles_per_instruction = 3;
 
   // Fast memory (owned by the Machine, set at construction).
   u8* ram = nullptr;      // 2 MiB, mirrored four times up to 8 MiB
@@ -85,7 +89,7 @@ PS1RT_STORE(wr32, u32, 4)
 // ---- Time --------------------------------------------------------------------------------------------------------------------------
 void service(Cpu& c);  // ticks the devices, delivers pending interrupts; defined by the Machine
 inline void tick(Cpu& c, u32 instructions) {
-  c.cycles += instructions;
+  c.cycles += static_cast<u64>(instructions) * c.cycles_per_instruction;
   if (c.cycles >= c.next_event) service(c);
 }
 

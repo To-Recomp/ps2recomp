@@ -92,6 +92,8 @@ void KernelState::call_bios(Cpu& c, u32 table, u32 function) {
     function -= 0x80;
   }
   pump(c);
+  static const bool trace = std::getenv("PS1RT_TRACE_BIOS") != nullptr;  // debugging aid: every BIOS call with its arguments
+  if (trace) std::fprintf(stderr, "[bios] %c0(0x%02x) a0=%08x a1=%08x a2=%08x a3=%08x ra=%08x\n", "ABC"[t], function, c.r[4], c.r[5], c.r[6], c.r[7], c.r[31]);
   if (function >= 0x100 || !tab[t][function].fn) {
     if (function < 0x100) unimplemented(t, function, "no such function");
     else std::fprintf(stderr, "ps1rt: BIOS call with function number 0x%x out of range; returning 0\n", function);
@@ -203,6 +205,8 @@ void KernelState::run_chains(Cpu& c) {
     u32 elem = rd32(c, rd32(c, kmem::kTables) + prio * 8);
     for (int guard = 0; elem != 0 && guard < 1024; ++guard) {
       const u32 next = rd32(c, elem), second = rd32(c, elem + 4), first = rd32(c, elem + 8);
+      static const bool trace = std::getenv("PS1RT_TRACE_BIOS") != nullptr;
+      if (trace) std::fprintf(stderr, "[irq] chain %u: verifier=%08x handler=%08x\n", prio, first, second);
       if (first) {
         c.r[4] = elem;
         c.r[2] = 0;

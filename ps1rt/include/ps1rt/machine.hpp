@@ -78,6 +78,7 @@ public:
 
   // The devices as the bus sees them: the I/O window is decoded here (bus.cpp).
   u32 io_read(u32 addr, unsigned size);
+  u32 io_read_untraced(u32 addr, unsigned size);
   void io_write(u32 addr, unsigned size, u32 value);
 
   // Called through service(): tick every device and deliver an interrupt when one is pending and enabled.

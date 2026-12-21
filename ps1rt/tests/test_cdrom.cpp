@@ -289,6 +289,22 @@ void test_seek_read_dma() {
   g = take();
   CHECK(g.r == std::vector<u8>({0x01, 0x01, 0x00, 0x00, 0x10, 0x00, 0x02, 0x10}));
 
+  // ReadN straight after the SeekL, without a new Setloc, starts AT the sector it sought (libcd relies on it for random access).
+  command(0x06);
+  wait_int(0x20000);
+  take();  // INT3
+  CHECK(wait_int(0x2000000, 256) != ~0ull);
+  CHECK(take().irq == 1);
+  command(0x10);
+  wait_int(0x20000);
+  g = take();
+  CHECK(g.irq == 3 && g.r[0] == 0x00 && g.r[1] == 0x02 && g.r[2] == 0x10);
+  command(0x09);  // Pause, to leave the drive idle for what follows
+  wait_int(0x20000);
+  take();
+  CHECK(wait_int(0x400000, 512) != ~0ull);
+  take();
+
   // ReadN from 00:02:05 (logical block 5): INT3, then INT1 per sector at 75 sectors per second
   command(0x02, {0x00, 0x02, 0x05});
   wait_int(0x20000);
@@ -330,6 +346,18 @@ void test_seek_read_dma() {
   for (u32 k = 0; k < 2048; ++k) ok &= static_cast<u8>(words[k / 4] >> (8 * (k % 4))) == static_cast<u8>(6 * 7 + k);
   CHECK(ok);
   CHECK(m.cdrom.last_dma().lba == 6 && m.cdrom.last_dma().count == 1);
+  // libcd's two-step transfer: Want-data, DMA 3 words, Want-data again WITHOUT clearing, DMA the rest. The second request must not
+  // restart the FIFO (the buffer holds data, so it is ignored).
+  wr(3, 0, 0x00);
+  wr(3, 0, 0x80);
+  u32 head[3];
+  m.cdrom.dma_read(head, 3);
+  wr(3, 0, 0x80);
+  u32 rest[4];
+  m.cdrom.dma_read(rest, 4);
+  ok = true;
+  for (u32 k = 0; k < 16; ++k) ok &= static_cast<u8>(rest[k / 4] >> (8 * (k % 4))) == static_cast<u8>(6 * 7 + 12 + k);
+  CHECK(ok);
   // a game reading the sector twice as large (924h bytes, from +12): Setmode 20h
   // Pause: first response still shows reading (0x22), the second one (stopped) 0x02 about 0x21181c cycles later
   command(0x09);
