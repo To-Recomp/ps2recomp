@@ -98,7 +98,7 @@ void UtilityGetSystemParamInt(Cpu& c) {
   const u32 id = arg(c, 0);
   u32 v = 0;
   if (id == 8) v = 1;       // PSP_SYSTEMPARAM_ID_INT_LANGUAGE: English
-  if (id == 9) v = 0;       // BUTTON_PREFERENCE: circle is the enter button (0 = circle, 1 = cross)
+  if (id == 9) v = 1;       // BUTTON_PREFERENCE: cross is the enter button (0 = circle, 1 = cross), the default of the European firmware
   if (arg(c, 1)) wr32(c, arg(c, 1), v);
   ret(c, 0);
 }
