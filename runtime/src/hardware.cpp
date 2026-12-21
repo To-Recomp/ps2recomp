@@ -68,6 +68,45 @@ u32 EeHardware::timer_count(unsigned t, u64 now_ns) const {
   return static_cast<u32>((tm.base_count + static_cast<u64>(ticks)) & 0xFFFF);
 }
 
+// Brings the timers' compare and overflow flags up to date and, when `raised` is given, raises the interrupts the timers have enabled.
+// The flags are set whether or not their interrupt is enabled (programs poll OVFF to extend the 16-bit counter); only enabled
+// interrupts wake the kernel at their time, the flags of the others are caught up when the program looks at the timer.
+void EeHardware::timers_advance(u64 now, std::vector<std::pair<int, u32>>* raised, u64& next) {
+  for (unsigned t = 0; t < 4; ++t) {
+    Timer& tm = timers_[t];
+    if (!(tm.mode & 0x80)) continue;
+    const double tick_ns = 1e9 * timer_div(t) / kBusHz;
+    const double period_ns = 65536.0 * tick_ns;
+    if (!(tm.mode & 0x40) && static_cast<double>(now - tm.base_ns) > 4 * period_ns) {  // whole turns of the counter: flags only
+      const u64 turns = static_cast<u64>(static_cast<double>(now - tm.base_ns) / period_ns) - 1;
+      tm.base_ns += static_cast<u64>(static_cast<double>(turns) * period_ns);
+      tm.mode |= 0xC00;
+    }
+    for (int guard = 0; guard < 64; ++guard) {
+      // Ticks from the base until the compare match and until the overflow.
+      const u64 k_cmp = ((tm.comp + 0x10000u - tm.base_count - 1) & 0xFFFF) + 1;
+      const u64 k_ovf = 0x10000u - tm.base_count;
+      const u64 k = k_cmp < k_ovf ? k_cmp : k_ovf;
+      const bool irq_cmp = (tm.mode & 0x100) != 0, irq_ovf = (tm.mode & 0x200) != 0;
+      const u64 due = tm.base_ns + static_cast<u64>(static_cast<double>(k) * tick_ns);
+      if (due > now) {
+        if ((k == k_cmp && irq_cmp) || (k == k_ovf && irq_ovf)) next = due < next ? due : next;
+        break;
+      }
+      if (k == k_cmp) {
+        tm.mode |= 0x400;  // EQUF
+        if (irq_cmp && raised) raised->push_back({0, 9 + t});
+      }
+      if (k == k_ovf) {
+        tm.mode |= 0x800;  // OVFF
+        if (irq_ovf && raised) raised->push_back({0, 9 + t});
+      }
+      tm.base_ns = due;
+      tm.base_count = (k == k_cmp && (tm.mode & 0x40)) ? 0 : static_cast<u32>((tm.base_count + k) & 0xFFFF);
+    }
+  }
+}
+
 // Raises the timers' compare and overflow interrupts and returns the time of the next one. With ZRET the counter restarts at zero on
 // the compare match.
 u64 EeHardware::timers_tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
@@ -83,34 +122,7 @@ u64 EeHardware::timers_tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
       ++i;
     }
   }
-  for (unsigned t = 0; t < 4; ++t) {
-    Timer& tm = timers_[t];
-    if (!(tm.mode & 0x80)) continue;
-    const double tick_ns = 1e9 * timer_div(t) / kBusHz;
-    for (int guard = 0; guard < 64; ++guard) {
-      // Ticks from the base until the compare match and until the overflow, if each is enabled.
-      u64 k_cmp = ~0ull, k_ovf = ~0ull;
-      if (tm.mode & 0x100) k_cmp = ((tm.comp + 0x10000u - tm.base_count - 1) & 0xFFFF) + 1;
-      if (tm.mode & 0x200) k_ovf = 0x10000u - tm.base_count;
-      const u64 k = k_cmp < k_ovf ? k_cmp : k_ovf;
-      if (k == ~0ull) break;
-      const u64 due = tm.base_ns + static_cast<u64>(static_cast<double>(k) * tick_ns);
-      if (due > now) {
-        next = due < next ? due : next;
-        break;
-      }
-      if (k == k_cmp) {
-        tm.mode |= 0x400;  // EQUF
-        raised.push_back({0, 9 + t});
-      }
-      if (k == k_ovf) {
-        tm.mode |= 0x800;  // OVFF
-        raised.push_back({0, 9 + t});
-      }
-      tm.base_ns = due;
-      tm.base_count = (k == k_cmp && (tm.mode & 0x40)) ? 0 : static_cast<u32>((tm.base_count + k) & 0xFFFF);
-    }
-  }
+  timers_advance(now, &raised, next);
   return next;
 }
 
@@ -123,6 +135,8 @@ u64 EeHardware::read(u32 addr, unsigned bytes) {
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
     std::lock_guard<std::mutex> g(mu_);
+    u64 unused = ~0ull;
+    timers_advance(kernel_.now_ns(), nullptr, unused);
     switch ((addr >> 4) & 0xF) {
       case 0: return timer_count(t, kernel_.now_ns());
       case 1: return timers_[t].mode;

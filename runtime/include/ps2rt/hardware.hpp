@@ -41,6 +41,7 @@ private:
   };
   u32 timer_count(unsigned t, u64 now_ns) const;
   u64 timers_tick(u64 now_ns, std::vector<std::pair<int, u32>>& raised);
+  void timers_advance(u64 now_ns, std::vector<std::pair<int, u32>>* raised, u64& next);
   u32 timer_div(unsigned t) const;
   // A DMA transfer moves its data when it starts but finishes (STR clears, the interrupt is raised) a little later, as on the bus.
   struct DmaDone {

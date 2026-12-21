@@ -253,7 +253,7 @@ void Iop::reset(const u8* pkt) {
 void Iop::rpc_bind(const u8* pkt) {
   const u32 sid = rd32(pkt, 32);
   Server* s = find_server(sid);
-  if (!s && (sid >> 28) == 9) {  // a server of one of the program's own IOP modules, which cannot run: it answers with zeros
+  if (!s && (sid >> 16) != 0x8000) {  // Sony's servers are 0x8000xxxx; the rest belong to the program's own IOP modules, which cannot run: they answer with zeros
     std::fprintf(stderr, "[iop] the program binds 0x%08x, a server of its own IOP modules: calls to it are logged and answered with zeros\n", sid);
     add_service_locked(sid, [handles = u32(0)](Iop& iop, RpcCall& c) mutable {
       u32 w[4] = {};
