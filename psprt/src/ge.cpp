@@ -364,7 +364,9 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
   float pos[3];
   {
     const int es = esize(L.pfmt);
-    for (int i = 0; i < 3; i++) pos[i] = comp(p + L.po + i * es, L.pfmt, !L.through, L.through ? 1.0f : 1.0f / 128, L.through ? 1.0f : 1.0f / 32768);
+    // Through mode: x and y are signed 16-bit (the game scrolls sprites over the top/left edge with wrapped values), z is unsigned.
+    for (int i = 0; i < 3; i++)
+      pos[i] = comp(p + L.po + i * es, L.pfmt, L.through ? (i < 2 && L.pfmt == 2) : true, L.through ? 1.0f : 1.0f / 128, L.through ? 1.0f : 1.0f / 32768);
   }
 
   if (!hascol) {

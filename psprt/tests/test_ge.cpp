@@ -313,6 +313,21 @@ void test_vram_offsets() {
   f.ge.enqueue(f.c, kList, 0, 0, false);
 }
 
+// Through-mode x/y are signed 16 bit: a sprite from y = -4 (0xfffc) to 4 covers four rows, not the whole screen.
+void test_through_negative() {
+  Env e;
+  vcol(e, kVerts, 0xff0000ff, -3, 65532);
+  vcol(e, kVerts + 12, 0xff0000ff, 5, 4);
+  List l(e);
+  l.target().cmd(0x12, kVtCol).prim(6, 2, kVerts).end();
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  CHECK_EQ(e.px(0, 0), 0xff0000ffu);
+  CHECK_EQ(e.px(4, 3), 0xff0000ffu);
+  CHECK_EQ(e.px(5, 0), 0u);
+  CHECK_EQ(e.px(0, 4), 0u);
+  CHECK_EQ(e.px(0, 100), 0u);
+}
+
 void test_gouraud_triangle() {
   Env e;
   vcol(e, kVerts, 0xff0000ff, 0, 0);
@@ -553,6 +568,7 @@ int main() {
   test_textures();
   test_blend();
   test_vram_offsets();
+  test_through_negative();
   test_gouraud_triangle();
   test_3d_triangle();
   test_flow();
