@@ -325,22 +325,11 @@ inline void avg_into(u8* dst, int ds, const u8* a, int as, const u8* b, int bs, 
 
 }  // namespace
 
-void mc_luma(u8* dst, int dstride, const u8* ref, int rstride, int rw, int rh, int x, int y, int fx, int fy, int w, int h) {
-  u8 win[kWin * kWin];
-  const u8* src;
-  int ss;
-  if (x - 2 >= 0 && y - 2 >= 0 && x + w + 3 <= rw && y + h + 3 <= rh) {
-    src = ref + y * rstride + x;
-    ss = rstride;
-  } else {
-    for (int j = 0; j < h + 5; ++j) {
-      int sy = std::clamp(y - 2 + j, 0, rh - 1);
-      const u8* row = ref + sy * rstride;
-      for (int i = 0; i < w + 5; ++i) win[j * kWin + i] = row[std::clamp(x - 2 + i, 0, rw - 1)];
-    }
-    src = win + 2 * kWin + 2;
-    ss = kWin;
-  }
+namespace {
+
+// Interpolation proper: src points at the integer sample of the block's top-left corner, with two samples of margin to the left and
+// above and three to the right and below readable.
+void mc_luma_core(u8* dst, int dstride, const u8* src, int ss, int fx, int fy, int w, int h) {
   if (fx == 0 && fy == 0) {
     for (int j = 0; j < h; ++j) std::memcpy(dst + j * dstride, src + j * ss, w);
     return;
@@ -415,27 +404,46 @@ void mc_luma(u8* dst, int dstride, const u8* ref, int rstride, int rw, int rh, i
   }
 }
 
-void mc_chroma(u8* dst, int dstride, const u8* ref, int rstride, int rw, int rh, int x, int y, int fx, int fy, int w, int h) {
-  u8 win[kWin * kWin];
-  const u8* src;
-  int ss;
-  if (x >= 0 && y >= 0 && x + w + 1 <= rw && y + h + 1 <= rh) {
-    src = ref + y * rstride + x;
-    ss = rstride;
-  } else {
-    for (int j = 0; j < h + 1; ++j) {
-      int sy = std::clamp(y + j, 0, rh - 1);
-      const u8* row = ref + sy * rstride;
-      for (int i = 0; i < w + 1; ++i) win[j * kWin + i] = row[std::clamp(x + i, 0, rw - 1)];
-    }
-    src = win;
-    ss = kWin;
+}  // namespace
+
+void mc_luma(u8* dst, int dstride, const u8* ref, int rstride, int rw, int rh, int x, int y, int fx, int fy, int w, int h) {
+  if (x - 2 >= 0 && y - 2 >= 0 && x + w + 3 <= rw && y + h + 3 <= rh) {
+    mc_luma_core(dst, dstride, ref + y * rstride + x, rstride, fx, fy, w, h);
+    return;
   }
+  u8 win[kWin * kWin] = {};
+  for (int j = 0; j < h + 5; ++j) {
+    int sy = std::clamp(y - 2 + j, 0, rh - 1);
+    const u8* row = ref + sy * rstride;
+    for (int i = 0; i < w + 5; ++i) win[j * kWin + i] = row[std::clamp(x - 2 + i, 0, rw - 1)];
+  }
+  mc_luma_core(dst, dstride, win + 2 * kWin + 2, kWin, fx, fy, w, h);
+}
+
+namespace {
+
+void mc_chroma_core(u8* dst, int dstride, const u8* src, int ss, int fx, int fy, int w, int h) {
   int wa = (8 - fx) * (8 - fy), wb = fx * (8 - fy), wc = (8 - fx) * fy, wd = fx * fy;
   for (int j = 0; j < h; ++j) {
     const u8* s = src + j * ss;
     for (int i = 0; i < w; ++i) dst[j * dstride + i] = static_cast<u8>((wa * s[i] + wb * s[i + 1] + wc * s[i + ss] + wd * s[i + ss + 1] + 32) >> 6);
   }
+}
+
+}  // namespace
+
+void mc_chroma(u8* dst, int dstride, const u8* ref, int rstride, int rw, int rh, int x, int y, int fx, int fy, int w, int h) {
+  if (x >= 0 && y >= 0 && x + w + 1 <= rw && y + h + 1 <= rh) {
+    mc_chroma_core(dst, dstride, ref + y * rstride + x, rstride, fx, fy, w, h);
+    return;
+  }
+  u8 win[kWin * kWin] = {};
+  for (int j = 0; j < h + 1; ++j) {
+    int sy = std::clamp(y + j, 0, rh - 1);
+    const u8* row = ref + sy * rstride;
+    for (int i = 0; i < w + 1; ++i) win[j * kWin + i] = row[std::clamp(x + i, 0, rw - 1)];
+  }
+  mc_chroma_core(dst, dstride, win, kWin, fx, fy, w, h);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

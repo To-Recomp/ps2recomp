@@ -52,6 +52,28 @@ bool Psmf::open(const u8* data, size_t size) {
   size_t end = stream_size_ ? size_t(stream_offset_) + stream_size_ : size;
   end_ = std::min(size, end);
   rewind();
+  // frame duration: the decode time stamp spacing between the first two access units that carry one
+  frame_dur_ = 3003;
+  {
+    Psmf probe(*this);
+    AccessUnit au;
+    int idx = 0, first_idx = -1;
+    s64 first_dts = 0;
+    while (idx < 400 && probe.pull_video(au)) {
+      if (au.has_timestamp) {
+        if (first_idx < 0) {
+          first_idx = idx;
+          first_dts = au.dts;
+        } else {
+          s64 d = (au.dts - first_dts) / (idx - first_idx);
+          if (d > 0) frame_dur_ = d;
+          break;
+        }
+      }
+      ++idx;
+    }
+  }
+  rewind();
   return true;
 }
 
@@ -79,7 +101,15 @@ int Psmf::height() const {
 
 void Psmf::rewind() {
   vpos_ = apos_ = stream_offset_;
-  v_have_next_ = false;
+  vbuf_.clear();
+  voff_ = 0;
+  vbase_ = 0;
+  vtotal_ = 0;
+  v_eof_ = false;
+  vmarks_.clear();
+  v_have_ts_ = false;
+  v_last_dts_ = 0;
+  v_pts_off_ = 0;
   abuf_.clear();
   aoff_ = 0;
   abase_ = 0;
@@ -155,38 +185,95 @@ bool Psmf::find_packet(size_t& pos, int want, Packet& out) const {
   }
 }
 
-bool Psmf::next_video(AccessUnit& out) {
-  if (!data_) return false;
+bool Psmf::load_video_packet() {
   const Stream* vs = video_stream();
   const int vid = vs ? vs->stream_id : 0xE0;
-  Packet first;
-  if (v_have_next_) {
-    first = v_next_;
-    v_have_next_ = false;
-  } else {
-    for (;;) {
-      if (!find_packet(vpos_, vid, first)) return false;
-      if (first.has_pts) break;  // bytes before the first time stamp belong to no access unit
-    }
+  Packet p;
+  if (!find_packet(vpos_, vid, p)) {
+    v_eof_ = true;
+    return false;
   }
-  out.pts = first.pts;
-  out.dts = first.has_dts ? first.dts : first.pts;
-  out.data.assign(data_ + first.payload, data_ + first.payload + first.len);
-  for (;;) {
-    Packet q;
-    if (!find_packet(vpos_, vid, q)) {
-      vpos_ = end_;
-      break;
-    }
-    if (q.has_pts) {
-      v_next_ = q;
-      v_have_next_ = true;
-      break;
-    }
-    out.data.insert(out.data.end(), data_ + q.payload, data_ + q.payload + q.len);
-  }
+  if (p.has_pts) vmarks_.push_back({vtotal_, vtotal_ + p.len, p.pts, p.has_dts ? p.dts : p.pts, p.has_dts});
+  vbuf_.insert(vbuf_.end(), data_ + p.payload, data_ + p.payload + p.len);
+  vtotal_ += p.len;
   return true;
 }
+
+// Index in vbuf_ of the first AUD (including its zero_byte) that starts at or after `from`, or npos.
+static size_t find_aud(const std::vector<u8>& b, size_t from) {
+  for (size_t i = from; i + 4 <= b.size(); ++i) {
+    if (b[i + 2] > 1) {
+      i += 2;
+      continue;
+    }
+    if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 && (b[i + 3] & 31) == 9) return (i > from && b[i - 1] == 0) ? i - 1 : i;
+  }
+  return std::string::npos;
+}
+
+bool Psmf::pull_video(AccessUnit& out) {
+  if (!data_) return false;
+  if (voff_ > (size_t(1) << 20) && voff_ * 2 > vbuf_.size()) {
+    vbuf_.erase(vbuf_.begin(), vbuf_.begin() + voff_);
+    voff_ = 0;
+  }
+  // start of the access unit: the first AUD at or after the consumed position
+  size_t s;
+  for (;;) {
+    s = find_aud(vbuf_, voff_);
+    if (s != std::string::npos) break;
+    if (!load_video_packet()) return false;
+  }
+  voff_ = s;
+  vbase_ = vtotal_ - (vbuf_.size() - voff_);
+  // its end: the next AUD, else the end of the stream
+  size_t e;
+  size_t scan = s + 4;
+  for (;;) {
+    e = find_aud(vbuf_, scan);
+    if (e != std::string::npos) break;
+    scan = vbuf_.size() > 4 ? vbuf_.size() - 4 : s + 4;
+    if (scan < s + 4) scan = s + 4;
+    if (!load_video_packet()) {
+      e = vbuf_.size();
+      break;
+    }
+  }
+  // time stamp: a PES packet stamps the first access unit whose start code prefix (00 00 01) begins inside it
+  const size_t start_off = vbase_ + ((vbuf_[s] == 0 && vbuf_[s + 1] == 0 && vbuf_[s + 2] == 0) ? 1 : 0);
+  out.has_timestamp = false;
+  size_t drop = 0;
+  for (size_t i = 0; i < vmarks_.size(); ++i) {
+    const VMark& m = vmarks_[i];
+    if (m.end <= start_off) {
+      drop = i + 1;
+      continue;
+    }
+    if (m.begin <= start_off) {
+      out.has_timestamp = true;
+      out.pts = m.pts;
+      out.dts = m.dts;
+      drop = i + 1;
+    }
+    break;
+  }
+  vmarks_.erase(vmarks_.begin(), vmarks_.begin() + drop);
+  if (out.has_timestamp) {
+    v_have_ts_ = true;
+    v_pts_off_ = out.pts - out.dts;
+    v_last_dts_ = out.dts;
+  } else {
+    v_last_dts_ += frame_dur_;
+    out.dts = v_last_dts_;
+    out.pts = out.dts + v_pts_off_;
+  }
+  out.data.assign(vbuf_.begin() + s, vbuf_.begin() + e);
+  voff_ = e;
+  vbase_ += e - s;
+  return true;
+}
+
+bool Psmf::next_video(AccessUnit& out) { return pull_video(out); }
 
 bool Psmf::load_audio_packet() {
   const Stream* as = audio_stream();

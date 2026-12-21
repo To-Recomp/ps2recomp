@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // H.264 slice data: macroblock parsing (CAVLC and CABAC), motion vector prediction, direct modes, inter prediction and reconstruction.
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 
 #include "h264_internal.hpp"
 
@@ -1182,23 +1180,13 @@ bool Decoder::Impl::mb_inter(const MbType& t) {
   return true;
 }
 
-static int dbg_x = getenv("DBGX") ? atoi(getenv("DBGX")) : -1, dbg_y = getenv("DBGY") ? atoi(getenv("DBGY")) : -1;
 bool Decoder::Impl::macroblock(bool skip) {
-  struct Dbg { Decoder::Impl* d; bool skip; ~Dbg() {
-    if (dbg_x == -3 && d->cmb->kind == kMbIPCM) fprintf(stderr, "PCM\n");
-    if (dbg_x == -2 && d->pictures == 2) fprintf(stderr, "MB %d %d %d %d\n", d->mb_x, d->mb_y, d->cmb->kind, d->cmb->direct);
-    if (d->mb_x == dbg_x && d->mb_y == dbg_y) {
-      fprintf(stderr, "pic#%zu poc=%d type=%d mb(%d,%d) skip=%d kind=%d cbp=%x qp=%d direct=%x\n", d->pictures, d->cur->poc, d->sh.type, d->mb_x, d->mb_y, skip, d->cmb->kind, d->cmb->cbp, d->cmb->qp, d->cmb->direct);
-      for (int l=0;l<2;++l) { for (int y=0;y<4;++y){ for(int x=0;x<4;++x){ size_t g=size_t(d->mb_y*4+y)*d->w4+d->mb_x*4+x; fprintf(stderr,"[%d %d,%d] ", d->cur->ref[l][g], d->cur->mv[l][g].x, d->cur->mv[l][g].y);} fprintf(stderr,"\n");} fprintf(stderr,"--\n"); }
-    } } } dbg{this, skip};
   if (skip) {
     skip_mb();
     return true;
   }
   MbType t;
   if (!read_mb_type(t)) return false;
-  const int dummy = 0;
-  (void)dummy;
   if (t.cat == 2) {
     // I_PCM
     cmb->kind = kMbIPCM;
@@ -1265,7 +1253,6 @@ bool Decoder::Impl::macroblock(bool skip) {
       std::memset(dc_luma, 0, sizeof(dc_luma));
       std::memset(dc_chroma, 0, sizeof(dc_chroma));
     }
-    if (cmb->qp != qp) cmb->qp = static_cast<s8>(qp);
     recon_intra();
     recon_chroma_residual();
     return true;
@@ -1274,10 +1261,8 @@ bool Decoder::Impl::macroblock(bool skip) {
   cmb->kind = kMbInter;
   if (!mb_inter(t)) return false;
   int cbp;
-  if (t.cat == 4 || true) {
-    cbp = read_cbp(false);
-    if (cbp < 0) return false;
-  }
+  cbp = read_cbp(false);
+  if (cbp < 0) return false;
   cmb->cbp = static_cast<u8>(cbp);
   predict_inter();
   if (cbp > 0) {

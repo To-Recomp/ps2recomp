@@ -25,10 +25,13 @@ public:
   };
 
   // One video access unit: annex-B NAL units (AUD, SPS/PPS on key frames, SEI, slices) as stored, ready for h264::Decoder::decode.
+  // The movie stream carries a time stamp only for the first access unit that starts in some PES packets (about one in fifteen); the
+  // others get pts and dts extrapolated with the frame duration (has_timestamp is false for them).
   struct AccessUnit {
     std::vector<u8> data;
     s64 pts = 0;
     s64 dts = 0;
+    bool has_timestamp = false;
   };
 
   // One ATRAC3plus frame without its 8 byte stream header: exactly the block (frame_size bytes) the ATRAC3plus decoder takes.
@@ -54,6 +57,9 @@ public:
   const Stream* audio_stream() const;
   int width() const;
   int height() const;
+
+  // Duration of one video frame in 90 kHz ticks as seen in the stream (3003 for 29.97 Hz).
+  s64 frame_duration() const { return frame_dur_; }
 
   // The next access unit / audio frame, false at the end of the stream. Video and audio have independent positions.
   bool next_video(AccessUnit& out);
@@ -81,9 +87,24 @@ private:
   std::vector<Stream> streams_;
   size_t end_ = 0;  // end of the program stream inside the buffer
 
+  // video state: the payload bytes of the video packets are concatenated in vbuf_ (consumed up to voff_) and cut at the AUD NAL units
   size_t vpos_ = 0;
-  bool v_have_next_ = false;
-  Packet v_next_;  // the first packet of the next access unit, found while finishing the previous one
+  std::vector<u8> vbuf_;
+  size_t voff_ = 0;
+  size_t vbase_ = 0;   // stream offset (over the video payload) of vbuf_[voff_]
+  size_t vtotal_ = 0;  // video payload bytes loaded so far
+  bool v_eof_ = false;
+  struct VMark {
+    size_t begin, end;  // payload range of the PES packet in the stream offsets
+    s64 pts, dts;
+    bool has_dts;
+  };
+  std::vector<VMark> vmarks_;
+  s64 frame_dur_ = 3003;
+  bool v_have_ts_ = false;
+  s64 v_last_dts_ = 0, v_pts_off_ = 0;
+  bool load_video_packet();
+  bool pull_video(AccessUnit& out);
 
   // audio state: the payload bytes of the audio packets are concatenated in abuf_ (consumed up to aoff_)
   size_t apos_ = 0;

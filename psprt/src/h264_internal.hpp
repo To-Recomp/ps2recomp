@@ -389,7 +389,6 @@ struct Decoder::Impl {
   void begin_mb(int addr);
   bool macroblock(bool skip);
   struct MbType;
-  struct Part;
   bool read_mb_type(MbType& t);
   int read_ref_idx(int list, int bx, int by);
   void read_mvd(int list, int bx, int by, int bw, int bh, int& dx, int& dy);

@@ -71,6 +71,7 @@ Decoder::Impl::Impl() {
   std::memset(dq, 0, sizeof(dq));
   std::memset(coef, 0, sizeof(coef));
   std::memset(coef_c, 0, sizeof(coef_c));
+  std::memset(implicit_w1, 32, sizeof(implicit_w1));
 }
 
 void Decoder::Impl::reset() {
@@ -200,9 +201,6 @@ bool Decoder::Impl::parse_sps(BitReader& r) {
         s.max_dec_frame_buffering = maxdec;
       }
     }
-  }
-  if (r.overrun() && s.num_reorder_frames >= 0) {
-    // only the optional VUI tail was truncated
   }
   s.valid = true;
   sps_[s.id] = s;
@@ -785,8 +783,6 @@ void Decoder::Impl::sliding_window() {
 void Decoder::Impl::mark_references(const SliceHeader& s) {
   prev_mmco5 = false;
   if (s.nal_ref_idc == 0) return;
-  int max_fn = 1 << sps->log2_max_frame_num;
-  (void)max_fn;
   bool cur_long = false;
   if (s.idr) {
     for (Pic* q : refs) q->ref_state = 0;
@@ -876,7 +872,7 @@ void Decoder::Impl::mark_references(const SliceHeader& s) {
 void Decoder::Impl::finish_picture() {
   if (!pic_open) return;
   pic_open = false;
-  if (mbs_decoded < mbw * mbh) conceal_missing();
+  conceal_missing();
   deblock_picture();
   ++pictures;
   const SliceHeader& s = first_sh;
@@ -908,8 +904,6 @@ void Decoder::Impl::finish_picture() {
   prev_frame_num = tmp_frame_num;
   prev_frame_num_offset = prev_mmco5 ? 0 : cur_frame_num_offset;
   out_q.push_back(cur);
-  Pic* done = cur;
-  (void)done;
   cur = nullptr;
   output_ready();
 }
@@ -917,11 +911,14 @@ void Decoder::Impl::finish_picture() {
 void Decoder::Impl::conceal_missing() {
   Pic* ref = newest_ref();
   // a pseudo slice without deblocking for the macroblocks that never arrived
-  int idx = static_cast<int>(slice_dbk.size());
-  slice_dbk.push_back(SliceDeblock{1, 0, 0, 0, 0});
+  int idx = -1;
   for (int a = 0; a < mbw * mbh; ++a) {
     MbInfo& m = mbi[a];
     if (m.slice >= 0) continue;
+    if (idx < 0) {
+      idx = static_cast<int>(slice_dbk.size());
+      slice_dbk.push_back(SliceDeblock{1, 0, 0, 0, 0});
+    }
     note_error();
     int mx = a % mbw, my = a / mbw;
     for (int c = 0; c < 3; ++c) {
