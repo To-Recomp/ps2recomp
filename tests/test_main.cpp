@@ -252,6 +252,23 @@ static void test_analysis_pointer_table_past_reached_code() {
   CHECK(!b.functions.count(0x100200 + 0x20 * 5));
 }
 
+static void test_analysis_extra_entries() {
+  // A leaf function (no prologue) that only an overlay calls: the executable's own analysis never reaches it, but the entries the
+  // overlays name are seeds. An entry outside the code or off the word grid is ignored.
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  std::vector<std::uint32_t> w(0x40, NOP);
+  w[at(0x100000)] = ADDIU_SP_M16; w[at(0x100004)] = JR_RA; w[at(0x100008)] = ADDIU_SP_P16;  // the entry function
+  w[at(0x100020)] = 0x00851021; w[at(0x100024)] = JR_RA; w[at(0x100028)] = NOP;             // addu v0,a0,a1 ; jr ra
+  const Elf e = Elf::parse(make_elf(0x100000, {{0x100000, 0x100, 0x100, 5, words(w)}}));
+  CHECK(!analyze(e).functions.count(0x100020));
+  AnalysisOptions o;
+  o.extra_entries = {0x100020, 0x100022, 0x900000};
+  const Analysis a = analyze(e, o);
+  CHECK(a.functions.count(0x100020) && a.origins.at(0x100020) == Origin::DirectCall);
+  CHECK(!a.functions.count(0x100022) && !a.functions.count(0x900000));
+  CHECK(a.functions.at(0x100020).end == 0x10002C);
+}
+
 static void test_sdk_identification() {
   auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
   std::vector<std::uint32_t> w(0x100, 0);
@@ -431,6 +448,7 @@ int main() {
   test_analysis_sweep_rejects_data();
   test_analysis_jump_table();
   test_analysis_pointer_table_past_reached_code();
+  test_analysis_extra_entries();
   test_sdk_identification();
   test_sdk_rpc_bind();
   test_sdk_rpc_call();
