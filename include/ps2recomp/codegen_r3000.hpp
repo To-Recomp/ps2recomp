@@ -8,7 +8,7 @@ namespace ps2recomp::r3000 {
 // Turns every function found by `analyze` (with AnalysisOptions::isa = Isa::R3000) into C++ that runs on the ps1rt library. The files
 // are the ones of the PlayStation 2 generator (see codegen.hpp) with these differences:
 //   * a function is `void f_XXXXXXXX(ps1rt::Cpu&)`; register_<ns>() hands the table to ps1rt::register_functions, or, in overlay mode
-//     (GenOptions::overlay_size != 0), to ps1rt::register_overlay with the name <ns>, the base, size and FNV-1a hash of the image;
+//     (GenOptions::overlay_size != 0), to ps1rt::register_overlay with the name <ns>, the base, size and the FNV-1a hash of the bytes of its functions (an overlay is recognised by its code; its data changes at run time);
 //   * `jal` is a C++ call, `jr ra` a return, `jr rX` and `jalr` go through ps1rt::call (a jump table the analysis resolved becomes a
 //     switch over the table's targets, which are labels of the function);
 //   * the load delay slot is honoured: a load's register keeps its old value for the next executed instruction. In straight-line code

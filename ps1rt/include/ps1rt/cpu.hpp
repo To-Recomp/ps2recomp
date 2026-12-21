@@ -33,8 +33,8 @@ struct Cpu {
   u8* ram = nullptr;      // 2 MiB, mirrored four times up to 8 MiB
   u8* scratch = nullptr;  // 1 KiB at 0x1f800000
 
-  // Code overlay window: stores into [ovl_lo, ovl_lo + ovl_len) (physical addresses) set ovl_dirty, so the dispatcher re-identifies the
-  // overlay before the next call into it.
+  // Code overlay window (RAM offsets): a DMA into [ovl_lo, ovl_lo + ovl_len) or a FlushCache (the program flushes the instruction cache after
+  // it loads code, as the hardware requires) sets ovl_dirty, so the dispatcher re-identifies the overlay before the next call into it.
   u32 ovl_lo = 0, ovl_len = 0;
   bool ovl_dirty = true;
 
@@ -74,7 +74,6 @@ PS1RT_RAM_OR_SCRATCH(rd32, u32, 4)
     if (p < 0x800000u) {                                                                                      \
       if (c.cop0[12] & Cpu::kSrIsolateCache) return;                                                          \
       const u32 q = p & 0x1fffffu;                                                                            \
-      if (q - c.ovl_lo < c.ovl_len) c.ovl_dirty = true;                                                       \
       detail::store<T>(c.ram + q, v);                                                                         \
       return;                                                                                                 \
     }                                                                                                         \

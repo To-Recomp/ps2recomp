@@ -41,8 +41,14 @@ void identify(Cpu& c) {
   g_active = -1;
   for (std::size_t i = 0; i < overlays().size(); ++i) {
     const OverlayDesc& d = overlays()[i].desc;
-    const u32 off = d.base & 0x1fffff;
-    if (off + d.size <= c.m.ram.size() && fnv1a(c.m.ram.data() + off, d.size) == d.hash) {
+    u64 h = 0xcbf29ce484222325ull;
+    bool inside = true;
+    for (std::size_t k = 0; k < d.nranges && inside; ++k) {
+      const u32 lo = d.ranges[k].begin & 0x1fffff, n = d.ranges[k].end - d.ranges[k].begin;
+      inside = lo + n <= c.m.ram.size();
+      for (u32 j = 0; inside && j < n; ++j) h = (h ^ c.m.ram[lo + j]) * 0x100000001b3ull;
+    }
+    if (inside && h == d.hash) {
       g_active = static_cast<int>(i);
       break;
     }
@@ -109,6 +115,11 @@ void call(Cpu& c, u32 addr) {
   if (p < 4) {
     std::fprintf(stderr, "ps1rt: call of address 0x%08x (a null function pointer)\n", addr);
     std::abort();
+  }
+  static const bool trace = std::getenv("PS1RT_TRACE_INTERP") != nullptr;  // debugging aid: code that runs in the interpreter, once per address
+  if (trace) {
+    static std::unordered_map<u32, bool> seen;
+    if (seen.emplace(addr, true).second) std::fprintf(stderr, "[interp] call of 0x%08x (ra=%08x a0=%08x) is not generated code\n", addr, c.r[31], c.r[4]);
   }
   interpret(c, addr);
 }

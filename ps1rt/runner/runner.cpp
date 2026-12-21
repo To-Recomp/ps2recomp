@@ -25,7 +25,7 @@ namespace {
 struct Press { u64 frame; u16 mask; u64 hold; };
 
 struct Options {
-  std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix;
+  std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram;
   u64 frames = 0, shot_every = 0;
   bool realtime = false, window = true, trace = false;
   u32 cpi = 0;
@@ -70,6 +70,7 @@ bool parse(int argc, char** argv, Options& o) {
     else if (a == "--frames" && (v = next())) o.frames = std::strtoull(v, nullptr, 10);
     else if (a == "--shot" && (v = next())) o.shot = v;
     else if (a == "--shot-vram" && (v = next())) o.shot_vram = v;
+    else if (a == "--dump-ram" && (v = next())) o.dump_ram = v;
     else if (a == "--shot-every" && (v = next())) {
       const std::string s = v;
       const auto c = s.find(':');
@@ -206,6 +207,15 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     if (o.frames && f >= o.frames) {
       if (!o.shot.empty() && !m.gpu.save_png(o.shot)) std::fprintf(stderr, "cannot write %s\n", o.shot.c_str());
       if (!o.shot_vram.empty() && !m.gpu.save_png(o.shot_vram, true)) std::fprintf(stderr, "cannot write %s\n", o.shot_vram.c_str());
+      if (!o.dump_ram.empty()) {
+        std::FILE* f = std::fopen(o.dump_ram.c_str(), "wb");
+        if (f) {
+          std::fwrite(m.ram.data(), 1, m.ram.size(), f);
+          std::fclose(f);
+        } else {
+          std::fprintf(stderr, "cannot write %s\n", o.dump_ram.c_str());
+        }
+      }
       m.sio.flush();
       std::fprintf(stderr, "stopped after %llu frames (%llu cycles)\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(m.cpu.cycles));
       std::exit(0);

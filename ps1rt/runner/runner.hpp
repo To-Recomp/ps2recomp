@@ -13,6 +13,7 @@ namespace ps1rt {
 //   --frames N                stop after N video frames (default: run until the game returns)
 //   --shot PATH               write the final picture as PNG
 //   --shot-vram PATH          write the whole 1024x512 VRAM as PNG at the end
+//   --dump-ram PATH           write the 2 MiB of main RAM at the end
 //   --shot-every N:PREFIX     write PREFIX<frame>.png every N frames
 //   --press FRAME:BUTTONS:HOLD   hold BUTTONS (names joined by '+': select l3 r3 start up right down left l2 r2 l1 r1 triangle circle
 //                             cross square) for HOLD frames from frame FRAME; repeatable

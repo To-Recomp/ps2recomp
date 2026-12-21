@@ -14,9 +14,9 @@ u32 Dma::read(u32 off, unsigned size) {
       case 4: v = bcr_[ch]; break;
       case 8: v = chcr_[ch]; break;
     }
-  } else if (off == 0x70) {
+  } else if ((off & ~3u) == 0x70) {  // sub-word reads (libcd reads DICR's byte 2) see their lane of the register
     v = dpcr_;
-  } else if (off == 0x74) {
+  } else if ((off & ~3u) == 0x74) {
     const bool master = (dicr_ & (1u << 15)) || ((dicr_ & (1u << 23)) && (dicr_ & 0x7f000000u & ((dicr_ & 0x7f0000u) << 8)));
     v = (dicr_ & 0x7fffffffu) | (master ? 0x80000000u : 0);
   }
@@ -26,6 +26,16 @@ u32 Dma::read(u32 off, unsigned size) {
 }
 
 void Dma::write(u32 off, unsigned size, u32 value) {
+  if (off >= 0x74 && off < 0x78) {  // DICR: byte lanes act on their own bits; the flags (24..30) clear only through writes to their lane
+    const u32 shift = 8 * (off & 3), lane = (size >= 4 ? 0xffffffffu : ((1u << (8 * size)) - 1)) << shift, v = value << shift;
+    const bool was = ((dicr_ & (1u << 15)) || ((dicr_ & (1u << 23)) && (dicr_ & 0x7f000000u & ((dicr_ & 0x7f0000u) << 8))));
+    constexpr u32 kControl = 0x00ff803fu;
+    dicr_ = (dicr_ & ~(lane & kControl)) | (v & lane & kControl);
+    dicr_ &= ~(v & lane & 0x7f000000u);
+    const bool now = ((dicr_ & (1u << 15)) || ((dicr_ & (1u << 23)) && (dicr_ & 0x7f000000u & ((dicr_ & 0x7f0000u) << 8))));
+    if (now && !was) m_.raise(Irq::Dma);
+    return;
+  }
   if (size < 4) {  // sub-word accesses merge into the word
     const u32 old = read(off & ~3u, 4), shift = 8 * (off & 3), lane = ((1u << (8 * size)) - 1) << shift;
     value = (old & ~lane) | ((value << shift) & lane);

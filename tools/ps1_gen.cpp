@@ -28,12 +28,6 @@ using namespace ps2recomp;
 
 namespace {
 
-std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
-  std::uint64_t h = 0xcbf29ce484222325ull;
-  for (std::size_t i = 0; i < size; ++i) h = (h ^ data[i]) * 0x100000001b3ull;
-  return h;
-}
-
 struct OverlaySource {
   std::string name;
   std::vector<std::uint8_t> bytes;
@@ -172,7 +166,6 @@ int main(int argc, char** argv) {
       oo.instructions_per_file = opt.instructions_per_file;
       oo.overlay_base = o.base;
       oo.overlay_size = static_cast<std::uint32_t>(o.bytes.size());
-      oo.overlay_hash = fnv1a(o.bytes.data(), o.bytes.size());
       GenStats os;
       for (GenFile& f : r3000::generate(image, oa, oo, &os)) {
         if (f.name.size() > 4 && f.name.compare(f.name.size() - 4, 4, ".cpp") == 0) opt.overlay_sources.push_back(f.name);

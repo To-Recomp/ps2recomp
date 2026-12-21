@@ -13,9 +13,12 @@ struct FuncEntry { u32 addr; Fn fn; };
 // table must stay valid for the life of the program.
 void register_functions(const FuncEntry* entries, std::size_t count);
 
-// A code overlay: the functions generated from a code file that the game loads at [base, base + size) at run time. `hash` is the FNV-1a
-// 64-bit hash of the file's bytes (the same as overlay_hash() over memory). The dispatcher picks the overlay whose hash matches RAM.
-struct OverlayDesc { const char* name; u32 base, size; u64 hash; const FuncEntry* entries; std::size_t count; };
+// A code overlay: the functions generated from a code file that the game loads at [base, base + size) at run time. Overlay files mix code
+// with data the program changes while it runs, so the overlay is recognised by its code alone: `hash` is the FNV-1a 64-bit hash of the
+// bytes of `ranges` (virtual address ranges inside the overlay, concatenated in order). The dispatcher picks the overlay whose hash matches
+// RAM when the game has flushed the instruction cache (FlushCache) or a DMA wrote into the window.
+struct CodeRange { u32 begin, end; };
+struct OverlayDesc { const char* name; u32 base, size; u64 hash; const FuncEntry* entries; std::size_t count; const CodeRange* ranges; std::size_t nranges; };
 void register_overlay(const OverlayDesc& overlay);
 
 u64 fnv1a(const u8* data, std::size_t size);
