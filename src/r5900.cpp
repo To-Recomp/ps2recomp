@@ -3,6 +3,8 @@
 // instructions). Control flow is classified here; operand text is only for the disassembler.
 #include "ps2recomp/r5900.hpp"
 
+#include "ps2recomp/allegrex.hpp"
+
 #include <cstdio>
 
 namespace ps2recomp::r5900 {
@@ -410,6 +412,7 @@ std::string disassemble(const Insn& i) {
     case Fmt::None: std::snprintf(b, sizeof b, "%s", n); break;
     case Fmt::Code: std::snprintf(b, sizeof b, "%s 0x%x", n, (i.raw >> 6) & 0xFFFFF); break;
     case Fmt::Cop2Cmd: std::snprintf(b, sizeof b, "%s 0x%07x", n, i.raw & 0x1FFFFFF); break;
+    case Fmt::Ext: return std::string(n) + allegrex::operands(i);
     case Fmt::C2Mem: std::snprintf(b, sizeof b, "%s $c2r%u,%d(%s)", n, i.rt(), i.simm(), rs); break;
     case Fmt::RdRsRt: std::snprintf(b, sizeof b, "%s %s,%s,%s", n, rd, rs, rt); break;
     case Fmt::RdRtSa: std::snprintf(b, sizeof b, "%s %s,%s,%u", n, rd, rt, i.sa()); break;

@@ -53,6 +53,7 @@ enum class Fmt : std::uint8_t {
   Code,      // syscall / break
   Cop2Cmd,   // R3000A GTE command: cop2 0x<25 bits>
   C2Mem,     // R3000A lwc2 / swc2 gte_reg,imm(rs)
+  Ext,       // Allegrex instruction printed by allegrex::operands (ext/ins and the whole VFPU)
 };
 
 struct Insn {

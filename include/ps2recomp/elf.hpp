@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -33,6 +34,12 @@ public:
   // one executable segment (the format does not separate code from data); the entry is the header's initial pc. Throws Error on a
   // wrong magic or a size the file does not hold.
   static Elf from_psx(const std::vector<std::uint8_t>& bytes);
+  // A PlayStation Portable module: a plain (not encrypted) PRX (ELF32 LE, e_machine MIPS, e_type 0xffa0, relocatable) or an ELF with
+  // absolute addresses (ET_EXEC; no relocation then). A PRX is placed at `base` (the PSP's user modules start at 0x08804000) and the
+  // PSP relocation tables (sections or program headers of type 0x700000a0) are applied as the kernel does: R_MIPS_32, R_MIPS_26, and
+  // HI16/LO16 with the carry of the low half's sign. Throws Error on an encrypted ("~PSP") file, on the compressed relocation format
+  // (0x700000a1) and on any relocation type it does not handle.
+  static Elf from_prx(const std::vector<std::uint8_t>& bytes, std::uint32_t base = 0x08804000);
   // A code image without an ELF around it (an overlay): one readable, executable segment at `vaddr`.
   // The first `text_size` bytes are code, the rest is data.
   static Elf from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, std::uint32_t entry, std::uint32_t text_size);
@@ -40,6 +47,9 @@ public:
   std::uint32_t entry() const { return entry_; }
   std::uint32_t flags() const { return flags_; }  // e_flags; the R5900 sets 0x20924000 (MIPS III, "5900")
   const std::vector<Segment>& segments() const { return segments_; }
+  // PSP modules: the address of the module info structure (0 when unknown), and how many relocations of each MIPS type were applied.
+  std::uint32_t module_info() const { return module_info_; }
+  const std::map<unsigned, std::uint32_t>& relocation_counts() const { return relocations_; }
 
   // The segment containing `addr`, or nullptr.
   const Segment* find(std::uint32_t addr) const;
@@ -55,7 +65,8 @@ public:
   bool code_range(std::uint32_t& lo, std::uint32_t& hi) const;
 
 private:
-  std::uint32_t entry_ = 0, flags_ = 0;
+  std::uint32_t entry_ = 0, flags_ = 0, module_info_ = 0;
+  std::map<unsigned, std::uint32_t> relocations_;
   std::vector<Segment> segments_;
 };
 

@@ -8,6 +8,8 @@
 //   ps2-analyze overlay <image#FILE> [--base 0xADDR] [--list]   functions of a PS1 overlay (a code file the game loads at run time);
 //                                               without --base the load address is the one most `jal` targets agree on
 //   ps2-analyze bios <exe>                      PS1 BIOS call stubs (A0/B0/C0 tables) by function number
+//   ps2-analyze psp-info <prx>                  PSP module: segments, relocations applied, module info, imports with NID names, exports
+//   (a PSP PRX is detected by its ELF type; --base 0xADDR sets the load address, default 0x08804000; disasm/functions then use Allegrex)
 //   ps2-analyze sdk <elf>                       SDK functions identified by syscall number and library strings
 #include <algorithm>
 #include <cstdio>
@@ -19,7 +21,9 @@
 #include <vector>
 
 #include "ps2recomp/analysis.hpp"
+#include "ps2recomp/allegrex.hpp"
 #include "ps2recomp/elf.hpp"
+#include "ps2recomp/psp_module.hpp"
 #include "ps2recomp/r3000.hpp"
 #include "ps2recomp/r5900.hpp"
 #include "ps2rt/disc.hpp"
@@ -41,7 +45,9 @@ static const char* origin_name(Origin o) {
 }
 
 // The executable named by `spec` (see the header): a file or a file of a disc image. `psx` tells a PS-X EXE.
-static Elf load_exe(const std::string& spec, bool& psx) {
+static std::uint32_t g_psp_base = 0x08804000;
+
+static Elf load_exe(const std::string& spec, bool& psx, bool& psp) {
   std::vector<std::uint8_t> bytes;
   const auto hash = spec.find('#');
   if (hash != std::string::npos) {
@@ -56,7 +62,9 @@ static Elf load_exe(const std::string& spec, bool& psx) {
     std::fclose(f);
   }
   psx = bytes.size() >= 8 && std::memcmp(bytes.data(), "PS-X EXE", 8) == 0;
-  return psx ? Elf::from_psx(bytes) : Elf::parse(bytes);
+  psp = bytes.size() >= 20 && std::memcmp(bytes.data(), "\x7f" "ELF", 4) == 0 && bytes[16] == 0xa0 && bytes[17] == 0xff;
+  if (bytes.size() >= 4 && std::memcmp(bytes.data(), "~PSP", 4) == 0) psp = true;  // from_prx refuses it with a clear message
+  return psx ? Elf::from_psx(bytes) : psp ? Elf::from_prx(bytes, g_psp_base) : Elf::parse(bytes);
 }
 
 int main(int argc, char** argv) {
@@ -124,10 +132,37 @@ int main(int argc, char** argv) {
                   100.0 * a.reached_words / ((a.code_hi - a.code_lo) / 4), a.invalid_words);
       return 0;
     }
-    bool psx = false;
-    const Elf elf = load_exe(argv[2], psx);
-    const AnalysisOptions opts{psx ? Isa::R3000 : Isa::R5900};
-    auto decode = [&](std::uint32_t w, std::uint32_t pc) { return psx ? r3000::decode(w, pc) : r5900::decode(w, pc); };
+    for (int k = 3; k + 1 < argc; ++k)
+      if (std::strcmp(argv[k], "--base") == 0) g_psp_base = static_cast<std::uint32_t>(std::strtoul(argv[k + 1], nullptr, 0));
+    bool psx = false, psp = false;
+    const Elf elf = load_exe(argv[2], psx, psp);
+    const AnalysisOptions opts{psx ? Isa::R3000 : psp ? Isa::Allegrex : Isa::R5900};
+    auto decode = [&](std::uint32_t w, std::uint32_t pc) {
+      return psx ? r3000::decode(w, pc) : psp ? allegrex::decode(w, pc) : r5900::decode(w, pc);
+    };
+    if (cmd == "psp-info") {
+      if (!psp) throw Error("not a PSP PRX");
+      std::printf("entry 0x%08x, flags 0x%08x\n", elf.entry(), elf.flags());
+      for (const auto& sg : elf.segments())
+        std::printf("segment 0x%08x size 0x%x file 0x%x flags %c%c%c\n", sg.vaddr, sg.mem_size, sg.file_size, sg.flags & 4 ? 'r' : '-', sg.flags & 2 ? 'w' : '-', sg.flags & 1 ? 'x' : '-');
+      static const char* kinds[] = {"none", "16", "32", "rel32", "26", "hi16", "lo16", "gprel16"};
+      for (const auto& [t, n] : elf.relocation_counts()) std::printf("relocations type %u (%s): %u\n", t, t < 8 ? kinds[t] : "?", n);
+      const psp::ModuleInfo m = psp::read_module(elf);
+      std::printf("module \"%s\" attributes 0x%04x version 0x%04x gp 0x%08x info at 0x%08x\n", m.name.c_str(), m.attributes, m.version, m.gp, m.address);
+      std::map<std::string, std::vector<const psp::Import*>> by_lib;
+      for (const auto& i : m.imports) by_lib[i.library].push_back(&i);
+      unsigned unknown = 0;
+      for (const auto& [lib, v] : by_lib) {
+        unsigned miss = 0;
+        for (auto* i : v) miss += i->name == nullptr;
+        unknown += miss;
+        std::printf("import %s: %zu functions, %u without a name\n", lib.c_str(), v.size(), miss);
+        for (auto* i : v) std::printf("  %08x  %08x  %s\n", i->stub, i->nid, i->name ? i->name : "?");
+      }
+      std::printf("imports %zu in %zu libraries (%u unnamed), variables %zu\n", m.imports.size(), by_lib.size(), unknown, m.import_variables.size());
+      for (const auto& x : m.exports) std::printf("export %s %08x -> %08x%s\n", x.library.empty() ? "(module)" : x.library.c_str(), x.nid, x.address, x.is_variable ? " (variable)" : "");
+      return 0;
+    }
     if (cmd == "info") {
       if (psx) std::printf("PS-X EXE, R3000A, entry 0x%08x\n", elf.entry());
       else std::printf("entry 0x%08x, flags 0x%08x\n", elf.entry(), elf.flags());
