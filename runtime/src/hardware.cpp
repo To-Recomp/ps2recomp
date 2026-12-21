@@ -145,7 +145,9 @@ void EeHardware::gs_events() {
 u64 EeHardware::read(u32 addr, unsigned bytes) {
   if (addr >= kIpuRegs && addr < kIpuRegsEnd) {
     std::lock_guard<std::mutex> g(ipu_mu_);
-    return ipu_.read(addr, bytes);
+    const u64 rv = ipu_.read(addr, bytes);
+    if (log) std::fprintf(stderr, "[hw] ipu read  0x%08x -> 0x%llx\n", addr, static_cast<unsigned long long>(rv));
+    return rv;
   }
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
@@ -192,6 +194,7 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
   const u32 v = static_cast<u32>(value);
   if (addr >= kIpuRegs && addr < kIpuRegsEnd) {
     std::lock_guard<std::mutex> g(ipu_mu_);
+    if (log) std::fprintf(stderr, "[hw] ipu write 0x%08x = 0x%llx\n", addr, static_cast<unsigned long long>(value));
     ipu_.write(addr, bytes, value);
     ipu_pump();  // a command that ended (or a reset) lets queued channel 3/4 data move
     return;
@@ -343,6 +346,10 @@ void EeHardware::ipu_pump() {
         IpuSegment& s = ipu_from_.front();
         const u32 got = ipu_.dma_from_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(s.qwords) * 16), s.qwords);
         if (!got) break;
+        if (log) {
+          const u16* h = static_cast<const u16*>(static_cast<const void*>(mem_.ptr(s.addr, 16)));
+          std::fprintf(stderr, "[hw] ipu out %u qw to 0x%08x: %04x %04x %04x %04x %04x %04x %04x %04x\n", got, s.addr, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        }
         ipu_out_delivered_.fetch_add(got);
         s.addr += got * 16;
         s.qwords -= got;

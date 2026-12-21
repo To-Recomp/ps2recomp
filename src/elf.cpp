@@ -99,6 +99,15 @@ bool Elf::word(std::uint32_t addr, std::uint32_t& out) const {
   return true;
 }
 
+bool Elf::patch_word(std::uint32_t addr, std::uint32_t value) {
+  for (auto& s : segments_) {
+    if (addr < s.vaddr || (addr & 3) || addr - s.vaddr + 4 > s.file_size) continue;
+    for (unsigned i = 0; i < 4; ++i) s.data[addr - s.vaddr + i] = static_cast<std::uint8_t>(value >> (8 * i));
+    return true;
+  }
+  return false;
+}
+
 bool Elf::code_range(std::uint32_t& lo, std::uint32_t& hi) const {
   bool any = false;
   for (const auto& s : segments_) {

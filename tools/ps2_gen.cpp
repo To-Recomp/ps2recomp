@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ps2-gen: turns a PlayStation 2 executable into C++ that runs on the ps2rt library.
-//   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]...
+//   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]...
 //   ps2-gen - <out-dir> --iso GAME.ISO --config GAME.cfg
 // reads the executable and the overlays named in the config (lines `exe NAME` and `overlay NAME PATH`, `|` enters a CVM archive,
 // `#` starts a comment) from the player's disc image; the executable is also written to <out-dir>/NAME for the runner.
@@ -36,12 +36,26 @@ std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fputs("usage: ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]...\n", stderr);
+      std::fputs("usage: ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]...\n", stderr);
       return 2;
     }
     GenOptions opt;
     bool stats = false;
     std::vector<std::string> overlay_args;
+    // Instruction replacements for the recompiled code: NAME is `exe` or an overlay's name.
+    struct Patch {
+      std::string target;
+      std::uint32_t addr = 0, word = 0;
+    };
+    std::vector<Patch> patches;
+    auto add_patch = [&patches](const std::string& target, const std::string& addr, const std::string& word) {
+      if (target.empty() || addr.empty() || word.empty()) throw Error("a patch needs a target, an address and a word");
+      Patch p;
+      p.target = target;
+      p.addr = static_cast<std::uint32_t>(std::strtoul(addr.c_str(), nullptr, 0));
+      p.word = static_cast<std::uint32_t>(std::strtoul(word.c_str(), nullptr, 0));
+      patches.push_back(p);
+    };
     std::string iso_path, config_path;
     for (int i = 3; i < argc; ++i) {
       const std::string a = argv[i];
@@ -49,6 +63,12 @@ int main(int argc, char** argv) {
       else if (a == "--per-file" && i + 1 < argc) opt.instructions_per_file = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       else if (a == "--stats") stats = true;
       else if (a == "--overlay" && i + 1 < argc) overlay_args.push_back(argv[++i]);
+      else if (a == "--patch" && i + 1 < argc) {
+        const std::string arg = argv[++i];
+        const std::size_t eq = arg.find('='), colon = arg.find(':', eq == std::string::npos ? 0 : eq);
+        if (eq == std::string::npos || colon == std::string::npos) throw Error("--patch expects NAME=ADDRESS:WORD: " + arg);
+        add_patch(arg.substr(0, eq), arg.substr(eq + 1, colon - eq - 1), arg.substr(colon + 1));
+      }
       else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
       else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
       else {
@@ -78,6 +98,10 @@ int main(int argc, char** argv) {
         if (kind == "exe") {
           ls >> exe_name;
           if (!disc.read_file(exe_name, exe_bytes)) throw Error("the disc has no " + exe_name);
+        } else if (kind == "patch") {
+          std::string target, addr, word;
+          ls >> target >> addr >> word;
+          add_patch(target, addr, word);
         } else if (kind == "overlay") {
           OverlaySource o;
           ls >> o.name >> o.disc_path;
@@ -98,7 +122,10 @@ int main(int argc, char** argv) {
         overlay_args.push_back(o.name + "=" + f.string());
       }
     }
-    const Elf elf = exe_bytes.empty() ? Elf::load(argv[1]) : Elf::parse(exe_bytes);
+    Elf elf = exe_bytes.empty() ? Elf::load(argv[1]) : Elf::parse(exe_bytes);
+    for (const Patch& p : patches) {
+      if (p.target == "exe" && !elf.patch_word(p.addr, p.word)) throw Error("patch outside the executable's code: 0x" + std::to_string(p.addr));
+    }
     std::vector<GenFile> files;
     GenStats st;
     for (const std::string& arg : overlay_args) {
@@ -126,7 +153,10 @@ int main(int argc, char** argv) {
         if (!have_base) throw Error("overlay " + name + " has no known load address: use NAME=FILE@ADDRESS");
         entry = base;
       }
-      const Elf image = Elf::from_raw(base, bytes, entry, text);
+      Elf image = Elf::from_raw(base, bytes, entry, text);
+      for (const Patch& p : patches) {
+        if (p.target == name && !image.patch_word(p.addr, p.word)) throw Error("patch outside overlay " + name + ": 0x" + std::to_string(p.addr));
+      }
       AnalysisOptions ao;
       ao.whole_code_range = true;
       const Analysis oa = analyze(image, ao);

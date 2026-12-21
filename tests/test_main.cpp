@@ -123,6 +123,11 @@ static void test_elf() {
   std::uint32_t lo = 0, hi = 0;
   CHECK(e.code_range(lo, hi) && lo == 0x100000 && hi == 0x10000C);
 
+  // A patch replaces one instruction word of the recompiled code and refuses addresses with no file bytes behind them.
+  CHECK(e.patch_word(0x100008, 0x24020001) && e.word(0x100008, w) && w == 0x24020001);
+  CHECK(e.word(0x100004, w) && w == 0x03e00008);  // the neighbours are untouched
+  CHECK(!e.patch_word(0x10000C, 0) && !e.patch_word(0x100002, 0) && !e.patch_word(0x50, 0));
+
   // The linker's several overlapping .bss views become one segment; .bss never counts as code.
   Elf b = Elf::parse(make_elf(0x100000, {{0x100000, 12, 12, 7, code}, {0x200000, 0, 0x100, 7, {}}, {0x200000, 0, 0x300, 7, {}},
                                          {0x200080, 0, 0x40, 6, {}}}));
