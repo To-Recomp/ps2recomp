@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "sdl_frontend.hpp"
+
+#include <SDL.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <stdexcept>
+#include <vector>
+
+namespace ps2rt {
+
+namespace {
+
+enum Bit { kSelect = 0, kL3, kR3, kStart, kUp, kRight, kDown, kLeft, kL2, kR2, kL1, kR1, kTriangle, kCircle, kCross, kSquare };
+
+const char* const kBitNames[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+
+// Keyboard layout: arrows are the directional pad, X = cross, C = circle, Z = square, S = triangle, Enter = start, Backspace or right
+// shift = select, Q/W = L1/R1, E/R = L2/R2.
+int key_bit(SDL_Keycode k) {
+  switch (k) {
+    case SDLK_UP: return kUp;
+    case SDLK_DOWN: return kDown;
+    case SDLK_LEFT: return kLeft;
+    case SDLK_RIGHT: return kRight;
+    case SDLK_x: return kCross;
+    case SDLK_c: return kCircle;
+    case SDLK_z: return kSquare;
+    case SDLK_s: return kTriangle;
+    case SDLK_RETURN: return kStart;
+    case SDLK_RSHIFT: case SDLK_BACKSPACE: return kSelect;
+    case SDLK_q: return kL1;
+    case SDLK_w: return kR1;
+    case SDLK_e: return kL2;
+    case SDLK_r: return kR2;
+    default: return -1;
+  }
+}
+
+int button_bit(Uint8 b) {
+  switch (b) {
+    case SDL_CONTROLLER_BUTTON_A: return kCross;
+    case SDL_CONTROLLER_BUTTON_B: return kCircle;
+    case SDL_CONTROLLER_BUTTON_X: return kSquare;
+    case SDL_CONTROLLER_BUTTON_Y: return kTriangle;
+    case SDL_CONTROLLER_BUTTON_BACK: return kSelect;
+    case SDL_CONTROLLER_BUTTON_START: return kStart;
+    case SDL_CONTROLLER_BUTTON_LEFTSTICK: return kL3;
+    case SDL_CONTROLLER_BUTTON_RIGHTSTICK: return kR3;
+    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return kL1;
+    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return kR1;
+    case SDL_CONTROLLER_BUTTON_DPAD_UP: return kUp;
+    case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return kDown;
+    case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return kLeft;
+    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return kRight;
+    default: return -1;
+  }
+}
+
+std::uint8_t stick(Sint16 v) { return static_cast<std::uint8_t>((static_cast<int>(v) + 32768) >> 8); }
+
+}  // namespace
+
+int pad_bit_for_name(const std::string& name) {
+  for (int i = 0; i < 16; ++i) {
+    if (name == kBitNames[i]) return i;
+  }
+  return -1;
+}
+
+struct SdlFrontend::Impl {
+  Gs& gs;
+  PadInput& pad;
+  FrontendOptions options;
+  SDL_Window* window = nullptr;
+  SDL_Renderer* renderer = nullptr;
+  SDL_Texture* texture = nullptr;
+  int tex_w = 0, tex_h = 0;
+  SDL_AudioDeviceID audio = 0;
+  AudioSource source;
+  std::mutex source_mu;
+  SDL_GameController* controller = nullptr;
+  std::uint16_t keys_down = 0;     // bits set while a key holds the button
+  std::uint16_t pad_down = 0;      // bits set while a controller button holds it
+  std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
+  bool l2_axis = false, r2_axis = false;
+
+  Impl(Gs& g, PadInput& p, FrontendOptions o) : gs(g), pad(p), options(std::move(o)) {}
+
+  void publish() {
+    std::uint16_t down = keys_down | pad_down;
+    if (l2_axis) down |= 1u << kL2;
+    if (r2_axis) down |= 1u << kR2;
+    pad.buttons = static_cast<std::uint16_t>(~down);
+    pad.left_x = lx;
+    pad.left_y = ly;
+    pad.right_x = rx;
+    pad.right_y = ry;
+  }
+
+  void open_first_controller() {
+    if (controller) return;
+    for (int i = 0; i < SDL_NumJoysticks(); ++i) {
+      if (SDL_IsGameController(i)) {
+        controller = SDL_GameControllerOpen(i);
+        if (controller) return;
+      }
+    }
+  }
+
+  static void SDLCALL audio_callback(void* user, Uint8* stream, int len) {
+    auto* self = static_cast<Impl*>(user);
+    const std::size_t frames = static_cast<std::size_t>(len) / 4;
+    std::size_t got = 0;
+    {
+      std::lock_guard<std::mutex> g(self->source_mu);
+      if (self->source) got = self->source(reinterpret_cast<std::int16_t*>(stream), frames);
+    }
+    if (got < frames) std::memset(stream + got * 4, 0, (frames - got) * 4);
+  }
+
+  void open_audio() {
+    SDL_AudioSpec want;
+    SDL_zero(want);
+    want.freq = 48000;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    want.callback = &Impl::audio_callback;
+    want.userdata = this;
+    SDL_AudioSpec have;
+    audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (audio == 0) {
+      std::fprintf(stderr, "frontend: no sound device (%s)\n", SDL_GetError());
+      return;
+    }
+    SDL_PauseAudioDevice(audio, 0);
+  }
+
+  void ensure_texture(int w, int h) {
+    if (texture && w == tex_w && h == tex_h) return;
+    if (texture) SDL_DestroyTexture(texture);
+    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+    tex_w = w;
+    tex_h = h;
+    SDL_RenderSetLogicalSize(renderer, w, w * 3 / 4);  // the picture is shown at 4:3 whatever its pixel size
+  }
+};
+
+SdlFrontend::SdlFrontend(Gs& gs, PadInput& pad, FrontendOptions options) : impl_(new Impl(gs, pad, std::move(options))) {
+  Impl& s = *impl_;
+  if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
+    const std::string msg = std::string("SDL_Init: ") + SDL_GetError();
+    delete impl_;
+    throw std::runtime_error(msg);
+  }
+  const int scale = std::max(1, s.options.scale);
+  s.window = SDL_CreateWindow(s.options.title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640 * scale, 480 * scale,
+                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (s.options.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
+  if (!s.window) {
+    const std::string msg = std::string("SDL_CreateWindow: ") + SDL_GetError();
+    SDL_Quit();
+    delete impl_;
+    throw std::runtime_error(msg);
+  }
+  s.renderer = SDL_CreateRenderer(s.window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+  if (!s.renderer) s.renderer = SDL_CreateRenderer(s.window, -1, SDL_RENDERER_SOFTWARE);
+  if (!s.renderer) {
+    const std::string msg = std::string("SDL_CreateRenderer: ") + SDL_GetError();
+    SDL_DestroyWindow(s.window);
+    SDL_Quit();
+    delete impl_;
+    throw std::runtime_error(msg);
+  }
+  SDL_SetRenderDrawColor(s.renderer, 0, 0, 0, 255);
+  s.open_audio();
+  s.open_first_controller();
+}
+
+SdlFrontend::~SdlFrontend() {
+  Impl& s = *impl_;
+  if (s.audio) SDL_CloseAudioDevice(s.audio);
+  if (s.controller) SDL_GameControllerClose(s.controller);
+  if (s.texture) SDL_DestroyTexture(s.texture);
+  SDL_DestroyRenderer(s.renderer);
+  SDL_DestroyWindow(s.window);
+  SDL_Quit();
+  delete impl_;
+}
+
+void SdlFrontend::set_audio_source(AudioSource source) {
+  std::lock_guard<std::mutex> g(impl_->source_mu);
+  impl_->source = std::move(source);
+}
+
+bool SdlFrontend::run(const std::atomic<bool>& stop) {
+  Impl& s = *impl_;
+  Gs::Frame frame;
+  bool have_picture = false;
+  while (!stop) {
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+      switch (e.type) {
+        case SDL_QUIT: return true;
+        case SDL_KEYDOWN:
+        case SDL_KEYUP: {
+          if (e.key.repeat) break;
+          const bool down = e.type == SDL_KEYDOWN;
+          if (down && e.key.keysym.sym == SDLK_F11) {
+            const bool fs = (SDL_GetWindowFlags(s.window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+            SDL_SetWindowFullscreen(s.window, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+          }
+          const int bit = key_bit(e.key.keysym.sym);
+          if (bit >= 0) {
+            if (down) s.keys_down |= static_cast<std::uint16_t>(1u << bit);
+            else s.keys_down &= static_cast<std::uint16_t>(~(1u << bit));
+          }
+          break;
+        }
+        case SDL_CONTROLLERDEVICEADDED: s.open_first_controller(); break;
+        case SDL_CONTROLLERDEVICEREMOVED:
+          if (s.controller && e.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(s.controller))) {
+            SDL_GameControllerClose(s.controller);
+            s.controller = nullptr;
+            s.pad_down = 0;
+            s.lx = s.ly = s.rx = s.ry = 0x80;
+            s.l2_axis = s.r2_axis = false;
+            s.open_first_controller();
+          }
+          break;
+        case SDL_CONTROLLERBUTTONDOWN:
+        case SDL_CONTROLLERBUTTONUP: {
+          const int bit = button_bit(e.cbutton.button);
+          if (bit >= 0) {
+            if (e.type == SDL_CONTROLLERBUTTONDOWN) s.pad_down |= static_cast<std::uint16_t>(1u << bit);
+            else s.pad_down &= static_cast<std::uint16_t>(~(1u << bit));
+          }
+          break;
+        }
+        case SDL_CONTROLLERAXISMOTION:
+          switch (e.caxis.axis) {
+            case SDL_CONTROLLER_AXIS_LEFTX: s.lx = stick(e.caxis.value); break;
+            case SDL_CONTROLLER_AXIS_LEFTY: s.ly = stick(e.caxis.value); break;
+            case SDL_CONTROLLER_AXIS_RIGHTX: s.rx = stick(e.caxis.value); break;
+            case SDL_CONTROLLER_AXIS_RIGHTY: s.ry = stick(e.caxis.value); break;
+            case SDL_CONTROLLER_AXIS_TRIGGERLEFT: s.l2_axis = e.caxis.value > 16000; break;
+            case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: s.r2_axis = e.caxis.value > 16000; break;
+            default: break;
+          }
+          break;
+        default: break;
+      }
+    }
+    s.publish();
+    if (s.gs.read_frame(frame) && frame.width > 0 && frame.height > 0) {
+      s.ensure_texture(frame.width, frame.height);
+      SDL_UpdateTexture(s.texture, nullptr, frame.rgba.data(), frame.width * 4);
+      have_picture = true;
+    }
+    SDL_RenderClear(s.renderer);
+    if (have_picture) SDL_RenderCopy(s.renderer, s.texture, nullptr, nullptr);
+    SDL_RenderPresent(s.renderer);
+    if (!(SDL_GetWindowFlags(s.window) & SDL_WINDOW_SHOWN)) SDL_Delay(16);
+  }
+  return false;
+}
+
+}  // namespace ps2rt

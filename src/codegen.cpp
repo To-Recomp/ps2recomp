@@ -401,6 +401,7 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <string>
 #include <thread>
@@ -415,6 +416,9 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/kernel.hpp"
 #include "ps2rt/png.hpp"
 #include "ps2rt/vif.hpp"
+#ifdef PS2RT_SDL
+#include "sdl_frontend.hpp"
+#endif
 
 namespace {
 
@@ -437,7 +441,7 @@ struct Helpers {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--headless] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -451,12 +455,16 @@ int main(int argc, char** argv) {
   std::uint32_t watch_mem = 0;  // --watch-mem: report every change of this word, with the code running at the time
   std::vector<std::pair<std::uint32_t, std::uint32_t>> peeks;  // memory ranges to print when the program stops
   std::string iso;
-  bool iop_log = false, hw_log = false, profile = false;
+  bool iop_log = false, hw_log = false, profile = false, headless = false, fullscreen = false;
+  int scale = 1;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--trace") ps2rt::trace_enabled = true;
     else if (a == "--trace-depth" && i + 1 < argc) trace_depth = static_cast<std::size_t>(std::atoi(argv[++i]));
     else if (a == "--iop-log") iop_log = true;
+    else if (a == "--headless") headless = true;
+    else if (a == "--fullscreen") fullscreen = true;
+    else if (a == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
     else if (a == "--sys-log") cfg.trace_syscalls = true;
     else if (a == "--hw-log") hw_log = true;
     else if (a == "--profile") profile = true;
@@ -620,7 +628,46 @@ int main(int argc, char** argv) {
       });
     }
     const std::uint32_t entry = elf.entry();
-    kernel.run([entry](ps2rt::Cpu& c) { ps2rt::call(c, entry); });
+    const auto program = [entry](ps2rt::Cpu& c) { ps2rt::call(c, entry); };
+#ifdef PS2RT_SDL
+    std::unique_ptr<ps2rt::SdlFrontend> window;
+    if (!headless) {
+      try {
+        ps2rt::FrontendOptions fo;
+        fo.title = "@NS@";
+        fo.scale = scale;
+        fo.fullscreen = fullscreen;
+        window = std::make_unique<ps2rt::SdlFrontend>(gs, iop.pad_input(), fo);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "no window (%s): running without one\n", e.what());
+      }
+    }
+    if (window) {  // the machine runs on its own thread, the main thread shows the picture and reads the controller
+      std::atomic<bool> stop{false};
+      std::exception_ptr failure;
+      std::thread machine([&] {
+        try {
+          kernel.run(program);
+        } catch (...) {
+          failure = std::current_exception();
+        }
+        stop = true;
+      });
+      if (window->run(stop)) {  // the window was closed
+        std::fflush(stderr);
+        std::_Exit(0);
+      }
+      machine.join();
+      if (failure) std::rethrow_exception(failure);
+    } else {
+      kernel.run(program);
+    }
+#else
+    (void)headless;
+    (void)fullscreen;
+    (void)scale;
+    kernel.run(program);
+#endif
     std::printf("program ended, exit code %d\n", kernel.exit_code());
   } catch (const std::exception& e) {
     std::fprintf(stderr, "stopped: %s\n", e.what());
@@ -647,7 +694,8 @@ std::string cmake_text(const GenOptions& o, const std::vector<std::string>& sour
   c << ")\ntarget_include_directories(" << o.ns << "_recomp PUBLIC ${CMAKE_CURRENT_LIST_DIR})\ntarget_link_libraries(" << o.ns
     << "_recomp PUBLIC ps2rt)\nif(MSVC)\n  target_compile_options(" << o.ns << "_recomp PRIVATE /bigobj /MP)\nendif()\n"
     << "if(TARGET ps2recomp)\n  add_executable(" << o.ns << "_run ${CMAKE_CURRENT_LIST_DIR}/" << o.ns << "_main.cpp)\n  target_link_libraries(" << o.ns
-    << "_run PRIVATE " << o.ns << "_recomp ps2recomp)\nendif()\n";
+    << "_run PRIVATE " << o.ns << "_recomp ps2recomp)\n  if(TARGET ps2rt_sdl)\n    target_link_libraries(" << o.ns << "_run PRIVATE ps2rt_sdl)\n    target_compile_definitions(" << o.ns
+    << "_run PRIVATE PS2RT_SDL=1)\n  endif()\nendif()\n";
   return c.str();
 }
 
