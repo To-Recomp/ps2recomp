@@ -360,8 +360,9 @@ void Ge::prim(u32 type, u32 count) {
     bool ok = true;
     if (!read_vertex(vaddr_ + index * size, verts[i], ok)) return;
   }
-  const bool clear = reg_[CLEARMODE] & 1;
-  (void)clear;
+  if (trace && type == 6 && count >= 2 && m_.frames_shown >= static_cast<u64>(std::strtoull(std::getenv("PSPRT_GE_TRACE"), nullptr, 10)))
+    std::fprintf(stderr, "[ge]   sprite (%g,%g)-(%g,%g) uv (%g,%g)-(%g,%g) color %08x/%08x alpha-mat %02x clut %08x %08x %08x %08x %08x %08x\n", verts[0].x, verts[0].y, verts[1].x, verts[1].y,
+                 verts[0].u, verts[0].v, verts[1].u, verts[1].v, verts[0].color, verts[1].color, reg_[MATERIALALPHA] & 0xff, clut_[0], clut_[1], clut_[2], clut_[3], clut_[4], clut_[5]);
   switch (type) {
     case 0: for (u32 i = 0; i < count; ++i) draw_point(verts[i]); break;
     case 1: for (u32 i = 0; i + 1 < count; i += 2) draw_line(verts[i], verts[i + 1]); break;
