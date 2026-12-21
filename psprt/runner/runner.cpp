@@ -198,6 +198,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
   std::string disc_path, ms_dir, shot_prefix, shot_every_prefix, wav_path;
   u64 frames = 0, shot_every = 0;
   std::vector<Press> presses;
+  std::vector<std::pair<u32, u32>> peeks;  // --peek ADDR[:WORDS]: guest memory printed when the frame limit is reached
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
@@ -294,6 +295,17 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
         wav.sync();
       }
       if (std::getenv("PSPRT_DUMP_THREADS")) dump_threads();
+      for (const auto& [at, n] : peeks) {
+        for (u32 k = 0; k < n; ++k) {
+          const u32 a = at + 4 * k;
+          if (k % 8 == 0) std::fprintf(stderr, "%s[peek] %08x:", k ? "\n" : "", a);
+          const u32 p = a & 0x3fffffffu;
+          u32 v = 0;
+          if (p >= kRamBase && p - kRamBase < kRamSize) std::memcpy(&v, m.ram.data() + (p - kRamBase), 4);
+          std::fprintf(stderr, " %08x", v);
+        }
+        std::fputc('\n', stderr);
+      }
       std::fprintf(stderr, "stopped after %llu frames (%llu cycles)\n", static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_cycles));
       std::fflush(stderr);
       std::_Exit(0);

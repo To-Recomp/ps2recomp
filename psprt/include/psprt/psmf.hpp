@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Reader of PSMF movies (.pmf, the format of PSP games and of sceMpeg/scePsmf): a 0x800 byte PSMF header followed by an MPEG-2 program
+// stream with 2048 byte packs. Video is H.264 (PES stream 0xE0, one access unit per PES that carries a time stamp), audio is ATRAC3plus in
+// private stream 1 (0xBD) with a 4 byte header per packet and an 8 byte header per audio frame. Time stamps are in 90 kHz units.
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+#include "psprt/types.hpp"
+
+namespace psprt {
+
+class Psmf {
+public:
+  enum StreamKind { kOther = 0, kVideoAvc = 1, kAudioAtrac3plus = 2, kAudioPcm = 3 };
+
+  struct Stream {
+    StreamKind kind = kOther;
+    int stream_id = 0;   // MPEG-PS stream id (0xE0.. video, 0xBD private stream 1)
+    int private_id = 0;  // sub stream id in private stream 1
+    int width = 0, height = 0;  // video
+    int channels = 0;           // audio (from the stream table; the frame headers give the exact value)
+  };
+
+  // One video access unit: annex-B NAL units (AUD, SPS/PPS on key frames, SEI, slices) as stored, ready for h264::Decoder::decode.
+  struct AccessUnit {
+    std::vector<u8> data;
+    s64 pts = 0;
+    s64 dts = 0;
+  };
+
+  // One ATRAC3plus frame without its 8 byte stream header: exactly the block (frame_size bytes) the ATRAC3plus decoder takes.
+  struct AudioUnit {
+    std::vector<u8> data;
+    s64 pts = 0;
+    int channels = 0;
+    int sample_rate = 0;
+  };
+
+  // The buffer (the whole .pmf file) must stay alive and unchanged while the Psmf is used. False when it is not a PSMF file.
+  bool open(const u8* data, size_t size);
+  bool is_open() const { return data_ != nullptr; }
+
+  const std::string& version() const { return version_; }  // "0012" ...
+  u32 stream_offset() const { return stream_offset_; }      // byte offset of the program stream
+  u32 stream_size() const { return stream_size_; }
+  s64 start_pts() const { return start_pts_; }
+  s64 end_pts() const { return end_pts_; }
+  s64 duration_pts() const { return end_pts_ - start_pts_; }
+  const std::vector<Stream>& streams() const { return streams_; }
+  const Stream* video_stream() const;
+  const Stream* audio_stream() const;
+  int width() const;
+  int height() const;
+
+  // The next access unit / audio frame, false at the end of the stream. Video and audio have independent positions.
+  bool next_video(AccessUnit& out);
+  bool next_audio(AudioUnit& out);
+  // Back to the start (both).
+  void rewind();
+
+private:
+  struct Packet {
+    size_t start = 0;
+    size_t payload = 0;  // offset of the elementary stream bytes
+    size_t len = 0;      // their count
+    int id = 0;
+    bool has_pts = false, has_dts = false;
+    s64 pts = 0, dts = 0;
+  };
+  // Finds the next PES packet of stream id `want` (0xE0..0xEF or 0xBD) at or after pos; false at the end of the stream.
+  bool find_packet(size_t& pos, int want, Packet& out) const;
+
+  const u8* data_ = nullptr;
+  size_t size_ = 0;
+  std::string version_;
+  u32 stream_offset_ = 0, stream_size_ = 0;
+  s64 start_pts_ = 0, end_pts_ = 0;
+  std::vector<Stream> streams_;
+  size_t end_ = 0;  // end of the program stream inside the buffer
+
+  size_t vpos_ = 0;
+  bool v_have_next_ = false;
+  Packet v_next_;  // the first packet of the next access unit, found while finishing the previous one
+
+  // audio state
+  size_t apos_ = 0;
+  std::vector<u8> abuf_;
+  size_t abuf_base_ = 0;  // stream offset of abuf_[0] (counted over the audio payload bytes)
+  struct PtsMark {
+    size_t offset;
+    s64 pts;
+  };
+  std::vector<PtsMark> amarks_;
+  size_t a_total_ = 0;  // audio payload bytes loaded so far
+  bool a_have_last_ = false;
+  s64 a_last_pts_ = 0;
+  int a_last_rate_ = 44100;
+  bool a_eof_ = false;
+  bool load_audio_packet();
+};
+
+}  // namespace psprt
