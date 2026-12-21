@@ -206,6 +206,7 @@ struct Reach {
   std::set<std::uint32_t> labels;       // addresses some branch or table lands on
   std::set<std::uint32_t> back;         // the labels a backward branch lands on: where time is accounted
   std::set<std::uint32_t> slots;        // addresses that are the delay slot of the instruction before
+  std::set<std::uint32_t> walked;       // addresses control flow reaches as an instruction of its own (a slot may never be one)
 };
 
 class Generator {
@@ -263,9 +264,10 @@ private:
       std::uint32_t pc = work.front();
       work.pop_front();
       for (;;) {
-        if (!in_code(pc) || r.insns.count(pc)) break;
-        const Insn i = fetch(pc);
+        if (!in_code(pc) || r.walked.count(pc)) break;
+        const Insn i = r.insns.count(pc) ? r.insns.at(pc) : fetch(pc);
         r.insns.emplace(pc, i);
+        r.walked.insert(pc);
         if (!i.valid()) break;
         if (!i.has_delay_slot()) {
           if (i.falls_through()) {
@@ -476,6 +478,12 @@ private:
         if (r.back.count(pc)) body += fmt("  tick(c, %u);\n", block_len(r, pc));
       }
       count(i);
+      if (i.valid() && i.has_delay_slot() && !r.walked.count(pc)) {
+        // a branch in the delay slot of another: control never gets here as a branch, so its target is not part of the function
+        body += "  bad_code(c, " + addr(pc) + ", \"branch in a delay slot\");\n";
+        carry = 0;
+        continue;
+      }
       if (!i.valid()) {
         ++stats_.invalid_words;
         body += "  bad_code(c, " + addr(pc) + ", \"invalid instruction 0x" + fmt("%08x", i.raw) + "\");\n";
