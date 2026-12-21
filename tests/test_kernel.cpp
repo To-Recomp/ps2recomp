@@ -166,11 +166,11 @@ void test_suspend_resume() {
   e.kernel->run([](Cpu& c) {
     const s32 id = spawn(c, 0x100100, 1, 0, false);
     sys(c, START_THREAD, static_cast<u32>(id), 0);
-    CHECK(sys(c, SUSPEND_THREAD, static_cast<u32>(id)) == 0);
+    CHECK(sys(c, SUSPEND_THREAD, static_cast<u32>(id)) == id);  // the BIOS answers the thread id
     CHECK(sys(c, SUSPEND_THREAD, static_cast<u32>(id)) != 0);  // already suspended
     sys(c, ROTATE_QUEUE, 0);                                    // nothing ready: the suspended thread must not run
     note("main-1");
-    CHECK(sys(c, RESUME_THREAD, static_cast<u32>(id)) == 0);
+    CHECK(sys(c, RESUME_THREAD, static_cast<u32>(id)) == id);
     CHECK(sys(c, RESUME_THREAD, static_cast<u32>(id)) != 0);    // no longer suspended
     sys(c, ROTATE_QUEUE, 0);
     note("main-2");
