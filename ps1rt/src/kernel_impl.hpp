@@ -155,6 +155,9 @@ struct KernelState {
   void register_libc();
 };
 
+// Defined in kernel.cpp; declared here, not at block scope (MSVC declares a block-scope extern in the global namespace).
+void register_core(KernelState& k);
+
 // Memory helpers on virtual addresses (cpu.hpp's rd/wr for 8/16/32 bits, plus strings and blocks).
 std::string read_cstr(Cpu& c, u32 addr, std::size_t max = 4096);
 void write_bytes(Cpu& c, u32 addr, const u8* data, std::size_t len);
