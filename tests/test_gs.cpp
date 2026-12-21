@@ -1366,6 +1366,24 @@ void test_frame_output() {
     CHECK_EQ(f.width, 640);
     CHECK_EQ(f.height, 448);
   }
+  {  // interlaced frame read (SMODE2 INT=1, FFMD=1): each frame-buffer line serves two output lines; field read (FFMD=0) does not
+    Rig r;
+    r.upload32(32, 1, 0, 0, 2, 4, {C(10, 0, 0, 0x80), C(11, 0, 0, 0x80), C(20, 0, 0, 0x80), C(21, 0, 0, 0x80),
+                                   C(30, 0, 0, 0x80), C(31, 0, 0, 0x80), C(40, 0, 0, 0x80), C(41, 0, 0, 0x80)});
+    r.gs.priv_write(0x0000, 1);
+    r.gs.priv_write(0x0070, 1ull | (1ull << 9));
+    r.gs.priv_write(0x0080, (1ull << 32) | (3ull << 44));  // 2 x 4 output lines
+    r.gs.priv_write(0x0020, 3);
+    Gs::Frame f;
+    CHECK(r.gs.read_frame(f));
+    CHECK_EQ(f.height, 4);
+    const int want_frame[4] = {10, 10, 20, 20};  // lines 0 0 1 1 of the buffer, red of the left pixel
+    for (int y = 0; y < 4; ++y) CHECK_EQ(f.rgba[y * 2] & 0xFF, want_frame[y]);
+    r.gs.priv_write(0x0020, 1);
+    CHECK(r.gs.read_frame(f));
+    const int want_field[4] = {10, 20, 30, 40};
+    for (int y = 0; y < 4; ++y) CHECK_EQ(f.rgba[y * 2] & 0xFF, want_field[y]);
+  }
   {  // nothing enabled: no picture
     Rig r;
     Gs::Frame f;

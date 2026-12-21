@@ -361,6 +361,8 @@ bool Impl::frame_compose(Frame& out) {
     std::memcpy(priv, this->priv, sizeof priv);
   }
   const u64 pmode = priv[0];
+  // SMODE2 INT and FFMD both set: the display reads each frame-buffer line for two output lines (a field's worth of lines per field).
+  const bool double_lines = (priv[0x20 >> 4] & 3) == 3;
   Circuit c[2];
   int left = 1 << 30, top = 1 << 30;
   for (int i = 0; i < 2; ++i) {
@@ -410,7 +412,8 @@ bool Impl::frame_compose(Frame& out) {
       for (int i = 0; i < 2; ++i) {
         const Circuit& k = c[i];
         if (!k.on || x < k.x || y < k.y || x >= k.x + k.w || y >= k.y + k.h) continue;
-        col[i] = expand_pixel(vram, k.psm, k.fbp, k.fbw, k.dbx + static_cast<u32>(x - k.x), k.dby + static_cast<u32>(y - k.y), al[i]);
+        col[i] = expand_pixel(vram, k.psm, k.fbp, k.fbw, k.dbx + static_cast<u32>(x - k.x),
+                            k.dby + static_cast<u32>((y - k.y) >> (double_lines ? 1 : 0)), al[i]);
         has[i] = true;
       }
       u32 base = (has[0] && !slbg) ? col[0] : bg;
