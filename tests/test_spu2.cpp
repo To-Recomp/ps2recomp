@@ -330,6 +330,43 @@ void test_core0_feeds_core1() {
   CHECK(has(u.describe(), "core1=1"));
 }
 
+void test_autodma() {
+  // AutoDMA input: a 0x400-byte unit is 0x200 bytes of left samples then 0x200 of right ones, one frame per output frame, played
+  // through BVOL (0.5) and the master volume (0.5) when MMIX routes the memory input dry (bits 7/6).
+  Spu2 s;
+  setup_out(s);
+  s.write16(C1 + 0x198, 0x00C0);
+  s.write16(kMvol1 + 0x0C, 0x4000);
+  s.write16(kMvol1 + 0x0E, 0x4000);
+  std::vector<std::uint8_t> unit(0x400);
+  for (int i = 0; i < 0x100; ++i) {
+    const std::int16_t l = static_cast<std::int16_t>(1000 + i), r = static_cast<std::int16_t>(-2000 - i);
+    std::memcpy(&unit[2 * i], &l, 2);
+    std::memcpy(&unit[0x200 + 2 * i], &r, 2);
+  }
+  CHECK(!s.autodma(1));
+  s.write16(C1 + 0x1B0, 0x2);  // ADMAS bit 1: core 1
+  CHECK(s.autodma(1));
+  CHECK(!s.autodma(0));
+  s.dma_write(1, unit.data(), 0x400);
+  frames(s, 4);
+  auto o = grab(s, 4);
+  CHECK_EQ(o[0], 250);    // 1000 * 0.5 * 0.5
+  CHECK_EQ(o[1], -500);   // -2000 * 0.5 * 0.5
+  CHECK_EQ(o[2], 250);    // 1001 * 0.25 = 250.25 -> 250
+  CHECK_EQ(o[4], 250);    // 1002
+  CHECK_EQ(o[6], 250);    // 1003 * 0.25 = 250.75 -> 250
+  CHECK_EQ(o[7], -501);   // -2003 * 0.25 = -500.75 -> floor -501
+  // A transfer is not data in sound RAM.
+  CHECK_EQ(s.ram()[0], 0);
+  // Switching AutoDMA off drops what was not played; the memory input is silent again.
+  s.write16(C1 + 0x1B0, 0x0);
+  frames(s, 2);
+  auto q = grab(s, 2);
+  CHECK_EQ(q[0], 0);
+  CHECK_EQ(q[1], 0);
+}
+
 void test_loops_and_endx() {
   // Block A (no flags), B (loop start), C (loop end + repeat): the loop returns to B, not to A.
   Spu2 s;
@@ -838,6 +875,7 @@ int main() {
   test_volume_sweep();
   test_key_on_off();
   test_dma();
+  test_autodma();
   test_irqa();
   test_reverb();
   test_registers();

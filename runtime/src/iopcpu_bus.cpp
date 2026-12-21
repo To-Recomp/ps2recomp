@@ -168,6 +168,13 @@ void IopBus::dma_start(int ch) {
   }
   d.madr += bytes;
   const u64 now = clock_ ? *clock_ : 0;
+  if ((ch == 4 || ch == 7) && spu2_ && spu2_->autodma(ch == 4 ? 0 : 1)) {
+    // AutoDMA: the chip requests the data as it plays it, 48000 frames of 4 bytes a second, so a transfer ends when its last byte has
+    // been consumed and the next one continues where the previous one stopped.
+    const u64 start = std::max(now, adma_tail_[ch == 4 ? 0 : 1]);
+    adma_tail_[ch == 4 ? 0 : 1] = d.done_at = start + static_cast<u64>(bytes) * (kIopClockHz / (48000 * 4));
+    return;
+  }
   d.done_at = now + std::max<u64>(16, static_cast<u64>(words) * 4);
 }
 

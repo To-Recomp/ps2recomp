@@ -119,6 +119,8 @@ add_executable(ps2-gen tools/ps2_gen.cpp)
 target_link_libraries(ps2-gen PRIVATE ps2recomp ps2rt)
 add_executable(psp-gen tools/psp_gen.cpp)
 target_link_libraries(psp-gen PRIVATE ps2recomp ps2rt)
+add_executable(ps2-memcard tools/ps2_memcard.cpp)
+target_link_libraries(ps2-memcard PRIVATE ps2rt)
 add_executable(ps1-gen tools/ps1_gen.cpp)
 target_link_libraries(ps1-gen PRIVATE ps2recomp ps2rt)
 

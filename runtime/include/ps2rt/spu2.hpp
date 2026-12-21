@@ -11,8 +11,8 @@
 //  - interpolation between voice samples is linear, not the 4-point Gaussian of the chip;
 //  - the reverb runs at 24 kHz (both channels every second frame) with a 2-tap box filter at its input instead of the chip's
 //    FIR down/up-sampling; reverb memory accesses do not raise IRQA interrupts;
-//  - the memory-input path (BVOL, the 0x2000/0x2200 input buffers, AutoDMA) and the SPDIF input are silent; dma_write only
-//    moves data between IOP RAM and SPU RAM;
+//  - AutoDMA input is a FIFO of stereo frames played through BVOL and the MMIX memory-input bits; the 0x2000/0x2200 input buffers
+//    in sound RAM are not written and an ADMA IRQA match is not detected; the SPDIF input is silent;
 //  - key-on/off take effect immediately when the register is written, not at the next 1/48000 s boundary;
 //  - the exact MMIX bit assignment is documented in spu2_mix.cpp; EVOL/AVOL/BVOL are plain signed volumes without sweep;
 //  - the ATTR bits "unknown", the AutoDMA status and the SPDIF block only store what is written.
@@ -42,6 +42,9 @@ class Spu2 {
   // DMA between IOP RAM and SPU RAM at the core's transfer address (TSA, advancing, wrapping at 2 MB).
   void dma_write(int core, const std::uint8_t* data, std::uint32_t bytes);
   void dma_read(int core, std::uint8_t* out, std::uint32_t bytes);
+  // True while the core's AutoDMA input (ADMAS) is enabled: dma_write then feeds the memory-input FIFO (units of 0x400 bytes, 0x200
+  // bytes of left samples then 0x200 bytes of right samples) instead of the sound RAM, and the core plays it at 48 kHz.
+  bool autodma(int core) const;
 
   // reason 0: the core's IRQA address was reached with IRQ enabled. The callback is invoked without internal locks held (it may
   // call back into this object), from the thread that triggered the event (run() or a register access/DMA).

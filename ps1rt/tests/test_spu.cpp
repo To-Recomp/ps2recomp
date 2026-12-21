@@ -718,7 +718,7 @@ void test_thread_safety() {
     t.w(MVOLL, 0x2000 + (i & 0xfff));
     t.w(ESA, 0xf000);
     (void)t.r(ENDX0);
-    if (i % 100 == 0) t.s.tick(static_cast<u64>(i) * 768);
+    if (i % 100 == 0) t.s.tick(768 * 100);  // the game side advances the chip by 100 frames per hundred register writes
   }
   done = true;
   audio.join();

@@ -77,7 +77,7 @@ The tests use synthetic executables and instruction words; no game data. `ps2rt_
 The generated project builds a `game_run` target (when `ps2recomp` is part of the same CMake build):
 
 ```
-game_run <executable.elf> --iso GAME.ISO [--headless] [--memcard FILE] [--scale N] [--fullscreen]
+game_run <executable.elf> --iso GAME.ISO [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen]
          [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD]
          [--trace] [--trace-depth N] [--trace-first N] [--watch ADDR] [--watch-mem ADDR] [--profile] [--profile-thread N]
          [--iop-log] [--iop-cpu-log] [--sys-log] [--hw-log] [--peek ADDR WORDS]
@@ -91,7 +91,7 @@ With SDL2 the game opens a window and reads the keyboard and a game controller (
 - Code that is generated or decompressed at run time, and overlays that are not listed to `ps2-gen`, fault with `not the start of a recompiled function`.
 - Not verified against hardware or a reference emulator: the MMI multiply-accumulate family (`pmaddh`, `phmadh`, `phmsbh`, `pmulth`, `pdivbw` ...), the VU0 flag registers, the FPU's rounding on additions with very different exponents, the kernel error codes, the GS (mipmaps and antialiasing are ignored, the half-pixel convention rests on one game's sprite layout), the VU1 flag timing, the SPU2 (linear interpolation, reverb at half rate, MMIX bit layout) and the IPU (its IDCT is within one level of a reference IDCT, not bit exact; no concealment vectors, no 4:2:2/4:4:4). Instruction semantics follow the EE manuals and PCSX2's behaviour as I know it.
 - The IOP processor model runs one instruction per clock without caches, and its kernel libraries cover what the modules of one game import (`sceSifCallRpc` from IOP code, `ioman`, `cdvdman` and `fileio` imports are not implemented).
-- Memory card: slot 1 is an 8 MB image file (`--memcard`, default `memcard0.ps2` next to the program, created and formatted by the game); slot 2 and the multitap report nothing. Raw page access and bad-block handling are not emulated.
+- Memory card: slot 1 is an 8 MB image file (`--memcard`, default `memcard0.ps2` next to the program, created and formatted when missing; `ps2-memcard format|ls|free FILE` formats or inspects an image); slot 2 and the multitap report nothing. Raw page access and bad-block handling are not emulated.
 - `setjmp`/`longjmp` and any code that returns to an address other than its caller cannot work: a recompiled function returns to its C++ caller.
 - Threads have separate VU0 register files, which a real EE does not.
 - SDK identification is incomplete by design: only functions with a syscall or a self-naming/library string are found. A function that loads a message printed by a game's own code could be tagged wrongly if the message starts like an SDK one.

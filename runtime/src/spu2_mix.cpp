@@ -5,7 +5,7 @@
 //
 // Mixer routing (MMIX, per core). Each group of four bits is {dry L, dry R, wet L, wet R}:
 //   bits 11..8  the core's own voices (after the per-voice VMIX masks)
-//   bits  7..4  the memory input (BVOL path; silent in this model)
+//   bits  7..4  the memory input (BVOL path: the AutoDMA FIFO)
 //   bits  3..0  external input A: core 0's output for core 1, nothing for core 0
 // "Dry" goes straight to the output, "wet" feeds the reverb. The reverb return is added to the output scaled by EVOL.
 // The assignment of the groups is the usual reading of the libsd constants (SD_MMIX_*), not verified against hardware.
@@ -282,11 +282,21 @@ void Spu2::Impl::step_core(int ci, const std::int32_t in_a[2], std::int32_t out[
   }
 
   const std::int32_t a_l = mul15(in_a[0], c.avol[0]), a_r = mul15(in_a[1], c.avol[1]);
+  std::int32_t b_l = 0, b_r = 0;  // memory input (AutoDMA)
+  if (c.adma) {
+    if (c.adma_fifo.empty()) {
+      ++c.adma_underruns;
+    } else {
+      b_l = mul15(c.adma_fifo.front().first, c.bvol[0]);
+      b_r = mul15(c.adma_fifo.front().second, c.bvol[1]);
+      c.adma_fifo.pop_front();
+    }
+  }
   const std::uint16_t m = c.mmix;
-  const std::int32_t dry_l = clamp16(((m & 0x800) ? dry[0] : 0) + ((m & 0x8) ? a_l : 0));
-  const std::int32_t dry_r = clamp16(((m & 0x400) ? dry[1] : 0) + ((m & 0x4) ? a_r : 0));
-  const std::int32_t wet_l = clamp16(((m & 0x200) ? wet[0] : 0) + ((m & 0x2) ? a_l : 0));
-  const std::int32_t wet_r = clamp16(((m & 0x100) ? wet[1] : 0) + ((m & 0x1) ? a_r : 0));
+  const std::int32_t dry_l = clamp16(((m & 0x800) ? dry[0] : 0) + ((m & 0x8) ? a_l : 0) + ((m & 0x80) ? b_l : 0));
+  const std::int32_t dry_r = clamp16(((m & 0x400) ? dry[1] : 0) + ((m & 0x4) ? a_r : 0) + ((m & 0x40) ? b_r : 0));
+  const std::int32_t wet_l = clamp16(((m & 0x200) ? wet[0] : 0) + ((m & 0x2) ? a_l : 0) + ((m & 0x20) ? b_l : 0));
+  const std::int32_t wet_r = clamp16(((m & 0x100) ? wet[1] : 0) + ((m & 0x1) ? a_r : 0) + ((m & 0x10) ? b_r : 0));
 
   if (c.attr & kAttrEffectEnable) {
     reverb(c, wet_l, wet_r);

@@ -159,15 +159,12 @@ void IopCpu::step() {
 
   const u32 pending = (cause & 0x300u) | (bus_.irq() ? 0x400u : 0u);
   if ((sr & 1u) && (pending & sr & 0xFF00u)) {
+    flush_load();  // the interrupted load has completed when the handler runs; a handler would otherwise see it land in its own registers
     if (hooks_ && hooks_->on_exception(*this, kInt, ipc, bd)) {
       // handled in software (the state is intact, or the hook switched to another context): execute what is at pc now
       ipc = pc;
       bd = delay_next_;
     } else {
-      if (ld_reg_) {
-        r[ld_reg_] = ld_val_;
-        ld_reg_ = 0;
-      }
       ++cycles;
       exception(kInt, ipc, bd);
       return;

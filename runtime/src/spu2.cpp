@@ -106,6 +106,25 @@ void Spu2::Impl::transfer(int ci, std::uint8_t* host, std::uint32_t bytes, bool 
   c.statx = static_cast<std::uint16_t>((c.statx & ~kStatxBusy) | kStatxReady);
 }
 
+void Spu2::Impl::adma_write(int ci, const std::uint8_t* host, std::uint32_t bytes) {
+  Core& c = core[ci];
+  c.adma_bytes += bytes;
+  dma_to_spu[ci & 1] += bytes;
+  c.adma_partial.insert(c.adma_partial.end(), host, host + bytes);
+  const std::size_t units = c.adma_partial.size() / kAdmaUnitBytes;
+  for (std::size_t u = 0; u < units; ++u) {
+    const std::uint8_t* base = c.adma_partial.data() + u * kAdmaUnitBytes;
+    for (std::uint32_t i = 0; i < kAdmaUnitBytes / 4; ++i) {
+      std::int16_t l, r;
+      std::memcpy(&l, base + 2 * i, 2);
+      std::memcpy(&r, base + kAdmaUnitBytes / 2 + 2 * i, 2);
+      c.adma_fifo.emplace_back(l, r);
+    }
+  }
+  c.adma_partial.erase(c.adma_partial.begin(), c.adma_partial.begin() + static_cast<std::ptrdiff_t>(units * kAdmaUnitBytes));
+  while (c.adma_fifo.size() > kAdmaFifoFrames) c.adma_fifo.pop_front();
+}
+
 void Spu2::Impl::write_voice_reg(int ci, int v, std::uint32_t sub, std::uint16_t value) {
   Voice& vo = core[ci].v[v];
   switch (sub) {
@@ -195,6 +214,13 @@ void Spu2::Impl::write_reg(std::uint32_t off, std::uint16_t value) {
   }
   switch (r) {
     case 0x198: c.mmix = value; break;
+    case 0x1B0:  // ADMAS: bit `core` starts the core's AutoDMA input; clearing it drops what has not been played
+      c.adma = (value >> ci & 1) != 0;
+      if (!c.adma) {
+        c.adma_fifo.clear();
+        c.adma_partial.clear();
+      }
+      break;
     case 0x19A:
       c.attr = value;
       if (!(value & kAttrIrqEnable)) c.statx &= static_cast<std::uint16_t>(~kStatxIrq);
@@ -280,7 +306,15 @@ void Spu2::write16(std::uint32_t off, std::uint16_t value) {
 }
 
 void Spu2::dma_write(int core, const std::uint8_t* data, std::uint32_t bytes) {
-  with_lock(*impl_, [&] { impl_->transfer(core & 1, const_cast<std::uint8_t*>(data), bytes, true); });
+  with_lock(*impl_, [&] {
+    if (impl_->core[core & 1].adma) impl_->adma_write(core & 1, data, bytes);
+    else impl_->transfer(core & 1, const_cast<std::uint8_t*>(data), bytes, true);
+  });
+}
+
+bool Spu2::autodma(int core) const {
+  std::lock_guard<std::mutex> lk(impl_->m);
+  return impl_->core[core & 1].adma;
 }
 
 void Spu2::dma_read(int core, std::uint8_t* out, std::uint32_t bytes) {
@@ -332,9 +366,13 @@ std::string Spu2::describe() const {
   for (int c = 0; c < 2; ++c)
     for (const Voice& v : s.core[c].v)
       if (v.phase != Phase::Off) ++on[c];
-  char buf[300];
-  std::snprintf(buf, sizeof buf, "spu2: keyed-on voices core0=%d core1=%d, DMA to the chip %llu+%llu bytes, frames produced=%llu dropped=%llu queued=%zu",
-                on[0], on[1], static_cast<unsigned long long>(s.dma_to_spu[0]), static_cast<unsigned long long>(s.dma_to_spu[1]),
+  char buf[400];
+  std::snprintf(buf, sizeof buf,
+                "spu2: keyed-on voices core0=%d core1=%d, AutoDMA core0=%s core1=%s (%llu+%llu bytes, %llu+%llu underrun frames), DMA to the chip %llu+%llu bytes, frames produced=%llu dropped=%llu queued=%zu",
+                on[0], on[1], s.core[0].adma ? "on" : "off", s.core[1].adma ? "on" : "off", static_cast<unsigned long long>(s.core[0].adma_bytes),
+                static_cast<unsigned long long>(s.core[1].adma_bytes), static_cast<unsigned long long>(s.core[0].adma_underruns),
+                static_cast<unsigned long long>(s.core[1].adma_underruns), static_cast<unsigned long long>(s.dma_to_spu[0]),
+                static_cast<unsigned long long>(s.dma_to_spu[1]),
                 static_cast<unsigned long long>(s.produced), static_cast<unsigned long long>(s.dropped), s.ring_count);
   return buf;
 }

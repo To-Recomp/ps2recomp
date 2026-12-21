@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic MDEC streams only; the IDCT is compared with an independent floating-point reference.
 #include <cmath>
+
+namespace {
+constexpr double kPi = 3.14159265358979323846, kSqrt1_2 = 0.70710678118654752440;  // M_PI and M_SQRT1_2 are not in MSVC's <cmath>
+}
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -85,7 +89,7 @@ void ref_idct(const int zz_vals[64], double out[64]) {
       double s = 0;
       for (int v = 0; v < 8; ++v)
         for (int u = 0; u < 8; ++u)
-          s += (u ? 1 : M_SQRT1_2) * (v ? 1 : M_SQRT1_2) * F[v][u] * std::cos((2 * x + 1) * u * M_PI / 16) * std::cos((2 * y + 1) * v * M_PI / 16);
+          s += (u ? 1 : kSqrt1_2) * (v ? 1 : kSqrt1_2) * F[v][u] * std::cos((2 * x + 1) * u * kPi / 16) * std::cos((2 * y + 1) * v * kPi / 16);
       out[x + y * 8] = s / 4;
     }
 }
