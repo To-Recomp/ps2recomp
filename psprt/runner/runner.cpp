@@ -10,6 +10,7 @@
 #include "ps2recomp/elf.hpp"
 #include "ps2recomp/psp_module.hpp"
 #include "ps2rt/disc.hpp"
+#include "psprt/audio.hpp"
 #include "psprt/kernel.hpp"
 #include "psprt/ops.hpp"
 
@@ -107,6 +108,56 @@ bool write_png(const std::string& path, const std::vector<u32>& rgba, int w, int
   return true;
 }
 
+// 44.1 kHz 16-bit stereo WAV written as the audio arrives; the header is patched on `sync`, so the file is valid whenever the run ends.
+class WavWriter {
+ public:
+  bool open(const std::string& path) {
+    f_ = std::fopen(path.c_str(), "wb");
+    if (!f_) return false;
+    sync();
+    return true;
+  }
+  ~WavWriter() {
+    if (f_) {
+      sync();
+      std::fclose(f_);
+    }
+  }
+  void write(const s16* stereo, u32 frames) {
+    if (!f_) return;
+    std::fseek(f_, 0, SEEK_END);
+    std::fwrite(stereo, 4, frames, f_);
+    bytes_ += static_cast<u64>(frames) * 4;
+  }
+  void sync() {
+    if (!f_) return;
+    auto le32 = [](u32 v) { return std::vector<u8>{static_cast<u8>(v), static_cast<u8>(v >> 8), static_cast<u8>(v >> 16), static_cast<u8>(v >> 24)}; };
+    std::vector<u8> h;
+    auto put = [&](const void* p, size_t n) { h.insert(h.end(), static_cast<const u8*>(p), static_cast<const u8*>(p) + n); };
+    auto put32 = [&](u32 v) { const auto b = le32(v); h.insert(h.end(), b.begin(), b.end()); };
+    auto put16 = [&](u32 v) { h.push_back(static_cast<u8>(v)); h.push_back(static_cast<u8>(v >> 8)); };
+    put("RIFF", 4);
+    put32(static_cast<u32>(36 + bytes_));
+    put("WAVEfmt ", 8);
+    put32(16);
+    put16(1);
+    put16(2);
+    put32(kAudioRate);
+    put32(kAudioRate * 4);
+    put16(4);
+    put16(16);
+    put("data", 4);
+    put32(static_cast<u32>(bytes_));
+    std::fseek(f_, 0, SEEK_SET);
+    std::fwrite(h.data(), 1, h.size(), f_);
+    std::fflush(f_);
+  }
+
+ private:
+  std::FILE* f_ = nullptr;
+  u64 bytes_ = 0;
+};
+
 // The frame buffer the game last set, as RGBA.
 std::vector<u32> read_display(Machine& m, int& w, int& h) {
   w = 480;
@@ -144,7 +195,7 @@ std::vector<u32> read_display(Machine& m, int& w, int& h) {
 }  // namespace
 
 int run_game(int argc, char** argv, void (*register_game)(), const char* module_path) {
-  std::string disc_path, ms_dir, shot_prefix, shot_every_prefix;
+  std::string disc_path, ms_dir, shot_prefix, shot_every_prefix, wav_path;
   u64 frames = 0, shot_every = 0;
   std::vector<Press> presses;
   for (int i = 1; i < argc; ++i) {
@@ -152,6 +203,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
     auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
     if (a == "--disc") disc_path = next();
     else if (a == "--ms-dir") ms_dir = next();
+    else if (a == "--wav") wav_path = next();
     else if (a == "--frames") frames = std::strtoull(next().c_str(), nullptr, 10);
     else if (a == "--shot") shot_prefix = next();
     else if (a == "--shot-every") {
@@ -174,7 +226,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
     }
   }
   if (disc_path.empty()) {
-    std::fputs("usage: --disc GAME.iso [--ms-dir DIR] [--frames N] [--shot PREFIX] [--shot-every N:PREFIX] [--press FRAME:BUTTONS:HOLD]\n", stderr);
+    std::fputs("usage: --disc GAME.iso [--ms-dir DIR] [--wav FILE] [--frames N] [--shot PREFIX] [--shot-every N:PREFIX] [--press FRAME:BUTTONS:HOLD]\n", stderr);
     return 2;
   }
   ps2rt::Disc disc;
@@ -210,9 +262,21 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
   register_game();
 
   g_machine = &machine;
+  WavWriter wav;
+  if (!wav_path.empty()) {
+    if (!wav.open(wav_path)) {
+      std::fprintf(stderr, "cannot write %s\n", wav_path.c_str());
+      return 1;
+    }
+    machine.audio_sink = [&wav](const s16* stereo, u32 frames) { wav.write(stereo, frames); };
+  }
   u64 frame = 0;
   machine.on_vblank = [&](Machine& m) {
     ++frame;
+    if (!wav_path.empty()) {
+      audio_update(m);
+      wav.sync();
+    }
     u32 buttons = 0;
     for (const auto& p : presses)
       if (frame >= p.frame && frame < p.frame + p.hold) buttons |= p.buttons;
@@ -225,6 +289,10 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* module_
     if (shot_every && frame % shot_every == 0) shot(shot_every_prefix + std::to_string(frame) + ".png");
     if (frames && frame >= frames) {
       if (!shot_prefix.empty()) shot(shot_prefix + ".png");
+      if (!wav_path.empty()) {
+        audio_drain(m);
+        wav.sync();
+      }
       std::fprintf(stderr, "stopped after %llu frames (%llu cycles)\n", static_cast<unsigned long long>(frame), static_cast<unsigned long long>(g_cycles));
       std::fflush(stderr);
       std::_Exit(0);

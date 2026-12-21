@@ -26,6 +26,9 @@ struct Machine {
   u32 pad_buttons = 0;
   u8 pad_lx = 128, pad_ly = 128;
 
+  // Receives everything sceAudio plays: interleaved stereo s16 at 44.1 kHz, in virtual time order (see audio.hpp).
+  std::function<void(const s16* stereo, u32 frames)> audio_sink;
+
   // Called at every vertical blank, on the thread that runs the kernel's clock.
   std::function<void(Machine&)> on_vblank;
 

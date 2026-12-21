@@ -30,6 +30,9 @@ void register_hle_io();
 void register_hle_system();
 void register_hle_utility();
 void register_hle_savedata();
+void register_hle_audio();  // sceAudio (hle_audio.cpp)
+void register_hle_atrac();  // sceAtrac3plus (hle_atrac.cpp)
+void register_hle_sas();    // sceSasCore (hle_sas.cpp)
 void register_all_hle();
 
 // Blocks the current thread for the vertical blank (sceDisplayWaitVblank*).

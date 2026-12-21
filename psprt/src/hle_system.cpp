@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// HLE of sceDisplay, sceCtrl, sceAudio, sceGe_user (software GE, see ge.hpp), sceUtility, power, impose
-// and the media libraries (sceAtrac3plus, sceMpeg, sceSasCore: not yet implemented, they answer with errors the game can live with).
+// HLE of sceDisplay, sceCtrl, sceGe_user (software GE, see ge.hpp), sceUtility, power, impose
+// and the media libraries still missing (sceMpeg). sceAudio, sceAtrac3plus and sceSasCore are in hle_audio/atrac/sas.cpp.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -57,25 +57,6 @@ void CtrlReadBufferPositive(Cpu& c) {
     for (u32 k = 10; k < 16; ++k) wr8(c, at + k, 0);
   }
   ret(c, count ? 1 : 0);
-}
-
-// ---- Audio ----------------------------------------------------------------------------------------------------------------------------
-u32 g_audio_len[8] = {};
-void AudioChReserve(Cpu& c) {
-  int ch = static_cast<int>(arg(c, 0));
-  if (ch < 0) ch = 0;
-  g_audio_len[ch & 7] = arg(c, 1);
-  ret(c, static_cast<u32>(ch));
-}
-void AudioOutput(Cpu& c) {  // the call takes as long as the samples take to play
-  const u32 len = g_audio_len[arg(c, 0) & 7] ? g_audio_len[arg(c, 0) & 7] : 1024;
-  block_current(c, WaitType::Delay, 0, true, static_cast<u64>(len) * 1000000 / 44100);
-  ret(c, 0);
-}
-void AudioGetChannelRestLength(Cpu& c) { ret(c, 0); }
-void AudioSetChannelDataLen(Cpu& c) {
-  g_audio_len[arg(c, 0) & 7] = arg(c, 1);
-  ret(c, 0);
 }
 
 // ---- Graphics engine ------------------------------------------------------------------------------------------------------------------
@@ -136,15 +117,6 @@ void register_hle_system() {
   register_hle("sceDisplayGetCurrentHcount", DisplayGetCurrentHcount);
   register_hle("sceCtrlSetSamplingMode", Zero);
   register_hle("sceCtrlReadBufferPositive", CtrlReadBufferPositive);
-  register_hle("sceAudioChReserve", AudioChReserve);
-  register_hle("sceAudioChRelease", Zero);
-  register_hle("sceAudioOutputBlocking", AudioOutput);
-  register_hle("sceAudioOutputPanned", Zero);
-  register_hle("sceAudioOutputPannedBlocking", AudioOutput);
-  register_hle("sceAudioGetChannelRestLength", AudioGetChannelRestLength);
-  register_hle("sceAudioSetChannelDataLen", AudioSetChannelDataLen);
-  register_hle("sceAudioChangeChannelConfig", Zero);
-  register_hle("sceAudioChangeChannelVolume", Zero);
   register_hle("sceGeEdramGetAddr", GeEdramGetAddr);
   register_hle("sceGeListEnQueue", GeListEnQueue);
   register_hle("sceGeListEnQueueHead", GeListEnQueueHead);
