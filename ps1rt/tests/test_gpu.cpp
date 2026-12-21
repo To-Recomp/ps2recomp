@@ -791,9 +791,11 @@ void test_png(Fixture& f) {
     if (order.compare(order.size() - 4, 4, "IDAT") == 0) idat.insert(idat.end(), b.begin() + o + 8, b.begin() + o + 8 + len);
     o += 12 + len;
   }
+  std::fputs("png step 0\n", stderr);
   CHECK(crc_ok);
   CHECK(order == "IHDRIDATIEND");
   CHECK_EQ(o, b.size());
+  std::fputs("png step 1\n", stderr);
   // Inflate the stored blocks and check the first pixel and the Adler-32.
   std::vector<unsigned char> raw;
   size_t z = 2;
@@ -806,18 +808,21 @@ void test_png(Fixture& f) {
     z += 5 + n;
     if (last) break;
   }
+  std::fputs("png step 2\n", stderr);
   CHECK_EQ(raw.size(), 240u * (1 + 3 * 320));
   CHECK_EQ(raw[0], 0);
   CHECK_EQ(raw[1], (0xe0 >> 3) << 3 | (0xe0 >> 3) >> 2);  // R byte of the 0x3070e0 fill colour (R is the low byte)
   u32 a = 1, bb = 0;
   for (unsigned char c : raw) { a = (a + c) % 65521; bb = (bb + a) % 65521; }
   CHECK_EQ(be32(idat, z), (bb << 16) | a);
+  std::fputs("png step 3\n", stderr);
   std::remove(path.c_str());
 
   // Whole VRAM
   CHECK(f.g.save_png(tmp_path("ps1rt_gpu_test_vram.png"), true));
   std::ifstream in2(tmp_path("ps1rt_gpu_test_vram.png"), std::ios::binary);
   std::vector<unsigned char> b2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
+  std::fputs("png step 4\n", stderr);
   CHECK_EQ(be32(b2, 16), 1024);
   CHECK_EQ(be32(b2, 20), 512);
   std::filesystem::remove(tmp_path("ps1rt_gpu_test_vram.png"));
