@@ -817,6 +817,7 @@ void test_png(Fixture& f) {
   for (unsigned char c : raw) { a = (a + c) % 65521; bb = (bb + a) % 65521; }
   CHECK_EQ(be32(idat, z), (bb << 16) | a);
   std::fputs("png step 3\n", stderr);
+  in.close();
   std::remove(path.c_str());
 
   // Whole VRAM
@@ -829,7 +830,9 @@ void test_png(Fixture& f) {
   std::fputs("png step 10\n", stderr);
   CHECK_EQ(be32(b2, 20), 512);
   std::fputs("png step 11\n", stderr);
-  std::filesystem::remove(tmp_path("ps1rt_gpu_test_vram.png"));
+  in2.close();  // Windows cannot delete a file that is still open; the throwing overload would terminate the test
+  std::error_code ec;
+  std::filesystem::remove(tmp_path("ps1rt_gpu_test_vram.png"), ec);
   // Disabled display: nothing to save
   f.gp1(0x03000001);
   std::fputs("png step 13\n", stderr);
