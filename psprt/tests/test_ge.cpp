@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Software GE: synthetic display lists drawn into a test-owned guest memory, exact pixels checked.
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "psprt/ge.hpp"
+
+using namespace psprt;
+
+static int g_fail = 0;
+#define CHECK(c)                                                              \
+  do {                                                                        \
+    if (!(c)) {                                                               \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                \
+      g_fail++;                                                               \
+    }                                                                         \
+  } while (0)
+#define CHECK_EQ(a, b)                                                                                       \
+  do {                                                                                                       \
+    const unsigned long long va = (a), vb = (b);                                                             \
+    if (va != vb) {                                                                                          \
+      std::printf("FAIL %s:%d: %s = %llx, expected %llx\n", __FILE__, __LINE__, #a, va, vb);                 \
+      g_fail++;                                                                                              \
+    }                                                                                                        \
+  } while (0)
+
+namespace {
+
+constexpr u32 kList = 0x48900000, kVerts = 0x08a00000, kTex = 0x08b00000, kClut = 0x08c00000, kFb = 0x04000000, kZb = 0x04088000;
+constexpr u32 kBlack = 0xff000000;
+
+struct Env {
+  std::vector<u8> ram = std::vector<u8>(kRamSize), vram = std::vector<u8>(kVramSize), scratch = std::vector<u8>(kScratchSize);
+  Cpu c;
+  Ge ge;
+  Env() {
+    c.ram = ram.data();
+    c.vram = vram.data();
+    c.scratch = scratch.data();
+  }
+  u8* p(u32 a) { return detail::host(c, a, 1); }
+  u32 px(int x, int y) {  // 8888 framebuffer pixel
+    u32 v;
+    std::memcpy(&v, vram.data() + (y * 512 + x) * 4, 4);
+    return v;
+  }
+  void put32(u32 a, u32 v) { std::memcpy(p(a), &v, 4); }
+  void put16(u32 a, u32 v) { std::memcpy(p(a), &v, 2); }
+};
+
+// Display list builder: words are written to guest memory at `at`.
+struct List {
+  Env& e;
+  u32 at, n = 0;
+  explicit List(Env& env, u32 addr = kList) : e(env), at(addr) {}
+  u32 here() const { return at + n * 4; }
+  List& cmd(u32 op, u32 data = 0) {
+    e.put32(at + n * 4, op << 24 | (data & 0xffffff));
+    n++;
+    return *this;
+  }
+  List& f(u32 op, float v) {
+    u32 b;
+    std::memcpy(&b, &v, 4);
+    return cmd(op, b >> 8);
+  }
+  // Frame buffer 8888 at VRAM 0, 480x272, scissor to it.
+  List& target() {
+    cmd(0x9c, 0).cmd(0x9d, 0x040000 | 512).cmd(0xd2, 3).cmd(0xd4, 0).cmd(0xd5, (271 << 10) | 479);
+    return cmd(0x10, 0x080000);  // BASE
+  }
+  List& prim(u32 type, u32 count, u32 vaddr) { return cmd(0x01, vaddr & 0xffffff).cmd(0x04, type << 16 | count); }
+  List& end() { return cmd(0x0f).cmd(0x0c); }
+};
+
+// Through-mode vertex: color 8888 + position s16 (12 bytes) or with s16 texcoords first (16 bytes).
+constexpr u32 kVtCol = 7 << 2 | 2 << 7 | 1u << 23;
+constexpr u32 kVtTex = 2 | 7 << 2 | 2 << 7 | 1u << 23;
+
+void vcol(Env& e, u32 at, u32 color, int x, int y, int z = 0) {
+  e.put32(at, color);
+  e.put16(at + 4, static_cast<u32>(x));
+  e.put16(at + 6, static_cast<u32>(y));
+  e.put16(at + 8, static_cast<u32>(z));
+}
+void vtex(Env& e, u32 at, int u, int v, u32 color, int x, int y, int z = 0) {
+  e.put16(at, static_cast<u32>(u));
+  e.put16(at + 2, static_cast<u32>(v));
+  vcol(e, at + 4, color, x, y, z);
+}
+
+void rect_col(Env& e, u32 at, u32 color, int x0, int y0, int x1, int y1, int z = 0) {
+  vcol(e, at, color, x0, y0, z);
+  vcol(e, at + 12, color, x1, y1, z);
+}
+
+void test_fill_and_scissor() {
+  Env e;
+  rect_col(e, kVerts, 0xff3040ff, 10, 20, 14, 23);
+  List l(e);
+  l.target().cmd(0x12, kVtCol).prim(6, 2, kVerts).end();
+  const int id = e.ge.enqueue(e.c, kList, 0, 0, false);
+  CHECK(id >= 1);
+  CHECK_EQ(e.ge.list_status(id), Ge::kDone);
+  int n = 0;
+  for (int y = 0; y < 272; y++)
+    for (int x = 0; x < 480; x++) {
+      const bool in = x >= 10 && x < 14 && y >= 20 && y < 23;
+      CHECK_EQ(e.px(x, y), in ? 0xff3040ffu : 0u);
+      n += in;
+    }
+  CHECK_EQ(n, 12);
+
+  // Scissor (inclusive x2/y2).
+  Env s;
+  rect_col(s, kVerts, 0xff00ff00, 0, 0, 100, 100);
+  List ls(s);
+  ls.target().cmd(0xd4, (5 << 10) | 7).cmd(0xd5, (9 << 10) | 11).cmd(0x12, kVtCol).prim(6, 2, kVerts).end();
+  s.ge.enqueue(s.c, kList, 0, 0, false);
+  for (int y = 0; y < 15; y++)
+    for (int x = 0; x < 20; x++) CHECK_EQ(s.px(x, y), (x >= 7 && x <= 11 && y >= 5 && y <= 9) ? 0xff00ff00u : 0u);
+}
+
+// Texture setup: address, width, size, format.
+void tex_state(List& l, u32 addr, int bufw, int w_log, int h_log, int fmt, u32 func = 3) {
+  l.cmd(0xa0, addr & 0xffffff).cmd(0xa8, ((addr >> 8) & 0xff0000) | bufw).cmd(0xb8, w_log | h_log << 8).cmd(0xc3, fmt).cmd(0xc9, func).cmd(0x1e, 1);
+  l.cmd(0xcb);
+}
+
+void test_textures() {
+  // 565, replace.
+  {
+    Env e;
+    const u16 t[8] = {0xf800, 0x07e0, 0x001f, 0xffff, 0x0000, 0x8410, 0xf81f, 0x07ff};  // 4x2
+    for (int i = 0; i < 8; i++) e.put16(kTex + i * 2, t[i]);
+    vtex(e, kVerts, 0, 0, 0xffffffff, 20, 30);
+    vtex(e, kVerts + 16, 4, 2, 0xffffffff, 24, 32);
+    List l(e);
+    l.target();
+    tex_state(l, kTex, 4, 2, 1, 0);
+    l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+    e.ge.enqueue(e.c, kList, 0, 0, false);
+    // PSP 565: red in the low bits, blue in the high bits.
+    const u32 want[8] = {0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff, 0xff000000, 0xff848284, 0xffff00ff, 0xff00ffff};
+    for (int i = 0; i < 8; i++) CHECK_EQ(e.px(20 + i % 4, 30 + i / 4), want[i]);
+    CHECK_EQ(e.px(24, 30), 0u);
+    CHECK_EQ(e.px(20, 32), 0u);
+  }
+  // Flipped horizontally, 8888, modulate with the vertex color (white keeps the texel, grey halves it).
+  {
+    Env e;
+    const u32 t[4] = {0xff0000ff, 0xff00ff00, 0xffff0000, 0x80ffffff};  // 2x2
+    for (int i = 0; i < 4; i++) e.put32(kTex + i * 4, t[i]);
+    vtex(e, kVerts, 2, 0, 0xffffffff, 0, 0);
+    vtex(e, kVerts + 16, 0, 2, 0xffffffff, 2, 2);
+    List l(e);
+    l.target();
+    tex_state(l, kTex, 2, 1, 1, 3, 0);
+    l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+    e.ge.enqueue(e.c, kList, 0, 0, false);
+    CHECK_EQ(e.px(0, 0), 0xff00ff00u);
+    CHECK_EQ(e.px(1, 0), 0xff0000ffu);
+    CHECK_EQ(e.px(0, 1), 0xffffffffu);  // alpha of the texture unused: vertex alpha 255
+    CHECK_EQ(e.px(1, 1), 0xffff0000u);
+  }
+  // CLUT4 (low nibble first) with start offset, CLUT8 with shift and mask.
+  {
+    Env e;
+    for (int i = 0; i < 32; i++) e.put32(kClut + i * 4, 0xff000000 | (i * 8));  // entry i: blue-less red ramp
+    // 4x2 CLUT4: bytes 0x10,0x32, 0x54,0x76 per row of 2 bytes; texel x: nibble.
+    const u8 t4[4] = {0x10, 0x32, 0x54, 0x76};
+    std::memcpy(e.p(kTex), t4, 4);
+    vtex(e, kVerts, 0, 0, 0xffffffff, 0, 0);
+    vtex(e, kVerts + 16, 4, 2, 0xffffffff, 4, 2);
+    List l(e);
+    l.target();
+    tex_state(l, kTex, 4, 2, 1, 4);
+    l.cmd(0xb0, kClut & 0xffffff).cmd(0xb1, 0x080000).cmd(0xc5, 3 | 0x0f << 8 | 1 << 16).cmd(0xc4, 4);  // start 1 => entries 16+
+    l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+    e.ge.enqueue(e.c, kList, 0, 0, false);
+    const int want[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    for (int i = 0; i < 8; i++) CHECK_EQ(e.px(i % 4, i / 4), 0xff000000u | ((16 + want[i]) * 8));
+
+    Env f;
+    for (int i = 0; i < 256; i++) f.put32(kClut + i * 4, 0xff000000 | i);
+    for (int i = 0; i < 4; i++) f.p(kTex)[i] = static_cast<u8>(0x10 * (i + 1) + 1);  // 0x11 0x21 0x31 0x41
+    vtex(f, kVerts, 0, 0, 0xffffffff, 0, 0);
+    vtex(f, kVerts + 16, 4, 1, 0xffffffff, 4, 1);
+    List l2(f);
+    l2.target();
+    tex_state(l2, kTex, 8, 2, 0, 5);
+    l2.cmd(0xb0, kClut & 0xffffff).cmd(0xb1, 0x080000).cmd(0xc5, 3 | 4 << 2 | 0x0f << 8).cmd(0xc4, 32);  // index >> 4 & 0xf
+    l2.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+    f.ge.enqueue(f.c, kList, 0, 0, false);
+    for (int i = 0; i < 4; i++) CHECK_EQ(f.px(i, 0), 0xff000000u | (i + 1));
+  }
+  // Swizzled CLUT8 texture 32x16 (2x2 blocks of 16x8 bytes) matches the linear read.
+  {
+    Env e;
+    for (int i = 0; i < 256; i++) e.put32(kClut + i * 4, 0xff000000 | static_cast<u32>(i) << 8);
+    u8* t = e.p(kTex);
+    for (int y = 0; y < 16; y++)
+      for (int x = 0; x < 32; x++) {
+        const int blk = (y / 8) * 2 + x / 16;
+        t[blk * 128 + (y % 8) * 16 + x % 16] = static_cast<u8>(y * 32 + x) ^ 0x5a;
+      }
+    vtex(e, kVerts, 0, 0, 0xffffffff, 0, 0);
+    vtex(e, kVerts + 16, 32, 16, 0xffffffff, 32, 16);
+    List l(e);
+    l.target();
+    tex_state(l, kTex, 32, 5, 4, 5);
+    l.cmd(0xc2, 1).cmd(0xb0, kClut & 0xffffff).cmd(0xb1, 0x080000).cmd(0xc5, 3 | 0xff << 8).cmd(0xc4, 32);
+    l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+    e.ge.enqueue(e.c, kList, 0, 0, false);
+    bool ok = true;
+    for (int y = 0; y < 16; y++)
+      for (int x = 0; x < 32; x++) ok &= e.px(x, y) == (0xff000000u | static_cast<u32>(static_cast<u8>(y * 32 + x) ^ 0x5a) << 8);
+    CHECK(ok);
+  }
+  // DXT1 hand-computed (DXT colours are plain RGB565, red in the high bits): c0 = red, c1 = blue (4 colours: red, blue, 2/3 red, 1/3 red), second block 3 colours with transparent black.
+  {
+    Env e;
+    u8 blk[16] = {0x00, 0xf8, 0x1f, 0x00, 0xe4, 0x1b, 0x00, 0x55,  // block 0
+                  0x1f, 0x00, 0x00, 0xf8, 0xe4, 0xe4, 0xe4, 0xe4};  // block 1: c0 = blue < c1 = red
+    std::memcpy(e.p(kTex), blk, 16);
+    vtex(e, kVerts, 0, 0, 0xffffffff, 0, 0);
+    vtex(e, kVerts + 16, 8, 4, 0xffffffff, 8, 4);
+    List l(e);
+    l.target();
+    tex_state(l, kTex, 8, 3, 2, 8);
+    l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+    e.ge.enqueue(e.c, kList, 0, 0, false);
+    const u32 red = 0xff0000ff, blue = 0xffff0000, c2 = 0xff5500aa, c3 = 0xffaa0055;
+    const u32 row0[4] = {red, blue, c2, c3}, row1[4] = {c3, c2, blue, red};
+    for (int x = 0; x < 4; x++) {
+      CHECK_EQ(e.px(x, 0), row0[x]);
+      CHECK_EQ(e.px(x, 1), row1[x]);
+      CHECK_EQ(e.px(x, 2), red);
+      CHECK_EQ(e.px(x, 3), blue);
+    }
+    // block 1: colours blue, red, (blue+red)/2 = (127,0,127), transparent black; row 0 indices 0,1,2,3.
+    CHECK_EQ(e.px(4, 0), blue);
+    CHECK_EQ(e.px(5, 0), red);
+    CHECK_EQ(e.px(6, 0), 0xff7f007fu);
+    CHECK_EQ(e.px(7, 0), 0xff000000u);
+  }
+  // DXT5 alpha: a0 = 200, a1 = 40 (a0 > a1: 8 steps), texel 1 uses index 7 = (a0 + 6 a1) / 7 = 62, with replace + texture alpha + alpha blend onto black.
+  {
+    Env e;
+    u8 blk[16] = {200, 40, 0x38, 0x00, 0x00, 0, 0, 0,  // alpha indices: texel0 = 0, texel1 = 7 (bits 3..5 = 111)
+                  0xe0, 0xff, 0xe0, 0xff, 0, 0, 0, 0};  // c0 = c1 = white-ish (0xffe0 = 565 r31 g63 b0 = yellow)
+    blk[2] = 7 << 3;
+    std::memcpy(e.p(kTex), blk, 16);
+    vtex(e, kVerts, 0, 0, 0xffffffff, 0, 0);
+    vtex(e, kVerts + 16, 4, 4, 0xffffffff, 4, 4);
+    List l(e);
+    l.target();
+    tex_state(l, kTex, 4, 2, 2, 10, 3 | 0x100);
+    l.cmd(0x21, 1).cmd(0xdf, 2 | 3 << 4);
+    l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+    e.ge.enqueue(e.c, kList, 0, 0, false);
+    // alpha 200 over 0: yellow * 200/255 -> r = (255*200+127)/255 = 200
+    CHECK_EQ(e.px(0, 0) & 0xffffff, 0x00c8c8u);
+    // index 7 with a0 > a1 is (a0 + 6*a1)/7 = 62
+    CHECK_EQ(e.px(1, 0) & 255, static_cast<u32>((255 * 62 + 127) / 255));
+  }
+}
+
+void test_blend() {
+  Env e;
+  // Destination: pixel (0,0) = rgb(200, 100, 0), alpha 255. Source white-ish (100, 100, 100) alpha 128.
+  e.put32(kFb, 0xff0064c8);
+  rect_col(e, kVerts, 0x80646464, 0, 0, 1, 1);
+  List l(e);
+  l.target().cmd(0x21, 1).cmd(0xdf, 2 | 3 << 4).cmd(0x12, kVtCol).prim(6, 2, kVerts).end();
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  // r: (100*128 + 127)/255 = 50, 200*127: (25400+127)/255 = 100 -> 150; g: 50 + (12700+127)/255 = 50 + 50 = 100; b: 50 + 0
+  CHECK_EQ(e.px(0, 0) & 0xffffff, 0x326496u);
+  // Fix colour blend: src * 1 + dst * fix(B = 0x808080): dst halved
+  Env f;
+  f.put32(kFb, 0xff000000 | 200);
+  rect_col(f, kVerts, 0xff000010, 0, 0, 1, 1);
+  List lf(f);
+  lf.target().cmd(0x21, 1).cmd(0xdf, 2 | 10 << 4).cmd(0xe1, 0x808080).cmd(0x12, kVtCol).prim(6, 2, kVerts).end();
+  f.ge.enqueue(f.c, kList, 0, 0, false);
+  // alpha 255 src factor => src full; dst * 128/255: (200*128+127)/255 = 100; plus src 0x10 -> r = 116 (src r = 0x00: the colour is 0xff000010 -> r = 0x10)
+  CHECK_EQ(f.px(0, 0) & 255, 116u);
+}
+
+void test_gouraud_triangle() {
+  Env e;
+  vcol(e, kVerts, 0xff0000ff, 0, 0);
+  vcol(e, kVerts + 12, 0xff00ff00, 8, 0);
+  vcol(e, kVerts + 24, 0xffff0000, 0, 8);
+  List l(e);
+  l.target().cmd(0x50, 1).cmd(0x12, kVtCol).prim(3, 3, kVerts).end();
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  int n = 0;
+  for (int y = 0; y < 10; y++)
+    for (int x = 0; x < 10; x++) {
+      const bool in = x + y <= 6;
+      CHECK_EQ(e.px(x, y) != 0, in);
+      n += in;
+    }
+  CHECK_EQ(n, 28);
+  // Pixel (0,0) is at barycentric (0.9375, 0.0313 ...): dominated by red, and the sum of the weights is exact.
+  const u32 p = e.px(0, 0);
+  CHECK((p & 255) > 200 && ((p >> 8) & 255) < 20 && ((p >> 16) & 255) < 20);
+  // Flat shading takes the last vertex.
+  Env f;
+  vcol(f, kVerts, 0xff0000ff, 0, 0);
+  vcol(f, kVerts + 12, 0xff00ff00, 8, 0);
+  vcol(f, kVerts + 24, 0xffff0000, 0, 8);
+  List lf(f);
+  lf.target().cmd(0x50, 0).cmd(0x12, kVtCol).prim(3, 3, kVerts).end();
+  f.ge.enqueue(f.c, kList, 0, 0, false);
+  CHECK_EQ(f.px(0, 0), 0xffff0000u);
+  CHECK_EQ(f.px(3, 3), 0xffff0000u);
+}
+
+void identity(List& l) {
+  const float id43[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}, id44[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  l.cmd(0x3a, 0);
+  for (float f : id43) l.f(0x3b, f);
+  l.cmd(0x3c, 0);
+  for (float f : id43) l.f(0x3d, f);
+  l.cmd(0x3e, 0);
+  for (float f : id44) l.f(0x3f, f);
+}
+
+// A clockwise-on-screen triangle through identity matrices and a 480x272 viewport; returns the pixel at its centre.
+u32 draw_3d_triangle(int cull_enable, int cull_data) {
+  Env e;
+  // Vertices: colour 8888 + float xyz (16 bytes).
+  const float pos[3][3] = {{0, 0.5f, 0}, {0.5f, -0.5f, 0}, {-0.5f, -0.5f, 0}};
+  for (int i = 0; i < 3; i++) {
+    e.put32(kVerts + i * 16, 0xff0000ff);
+    std::memcpy(e.p(kVerts + i * 16 + 4), pos[i], 12);
+  }
+  List l(e);
+  l.target();
+  identity(l);
+  l.f(0x42, 240).f(0x43, -136).f(0x44, 32767).f(0x45, 2048).f(0x46, 2048).f(0x47, 32767);
+  l.cmd(0x4c, (2048 - 240) * 16).cmd(0x4d, (2048 - 136) * 16);
+  l.cmd(0x1d, cull_enable).cmd(0x9b, cull_data);
+  l.cmd(0x12, 7 << 2 | 3 << 7).prim(3, 3, kVerts).end();
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  if (!cull_enable) {
+    // NDC (0,0.5) -> screen (240, 68); (0.5,-0.5) -> (360, 204); (-0.5,-0.5) -> (120, 204).
+    CHECK_EQ(e.px(240, 200), 0xff0000ffu);
+    CHECK_EQ(e.px(130, 200), 0xff0000ffu);
+    CHECK_EQ(e.px(240, 60), 0u);
+    CHECK_EQ(e.px(240, 210), 0u);
+    CHECK_EQ(e.px(100, 200), 0u);
+    CHECK_EQ(e.px(10, 10), 0u);
+  }
+  return e.px(240, 150);
+}
+
+void test_3d_triangle() {
+  CHECK_EQ(draw_3d_triangle(0, 0), 0xff0000ffu);
+  // The winding is clockwise on screen: front face = CW (GE data 1) keeps it, CCW (data 0) culls it.
+  CHECK_EQ(draw_3d_triangle(1, 1), 0xff0000ffu);
+  CHECK_EQ(draw_3d_triangle(1, 0), 0u);
+}
+
+void test_flow() {
+  // JUMP skips a draw, CALL/RET draw blue then green; uncached list address, BASE-relative targets.
+  Env e;
+  rect_col(e, kVerts, 0xff0000ff, 0, 0, 4, 4);          // red: must stay hidden
+  rect_col(e, kVerts + 0x100, 0xffff0000, 8, 0, 12, 4);  // blue
+  rect_col(e, kVerts + 0x200, 0xff00ff00, 16, 0, 20, 4);  // green
+  List l(e);
+  l.target().cmd(0x12, kVtCol);
+  l.cmd(0x08, 0);                         // JUMP: patched below
+  const u32 jump_at = l.n - 1;
+  l.prim(6, 2, kVerts);                   // skipped
+  const u32 l2 = l.here();
+  l.cmd(0x0a, 0);                         // CALL: patched
+  const u32 call_at = l.n - 1;
+  l.prim(6, 2, kVerts + 0x200).end();
+  const u32 l3 = l.here();
+  l.prim(6, 2, kVerts + 0x100).cmd(0x0b);
+  e.put32(kList + jump_at * 4, 0x08000000 | (l2 & 0xffffff));
+  e.put32(kList + call_at * 4, 0x0a000000 | (l3 & 0xffffff));
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  CHECK_EQ(e.px(1, 1), 0u);
+  CHECK_EQ(e.px(9, 1), 0xffff0000u);
+  CHECK_EQ(e.px(17, 1), 0xff00ff00u);
+
+  // Stall / resume: only the first rect is drawn until the stall address moves.
+  Env s;
+  rect_col(s, kVerts, 0xff0000ff, 0, 0, 4, 4);
+  rect_col(s, kVerts + 0x100, 0xff00ff00, 8, 0, 12, 4);
+  List ls(s);
+  ls.target().cmd(0x12, kVtCol).prim(6, 2, kVerts);
+  const u32 stall1 = ls.here();
+  ls.prim(6, 2, kVerts + 0x100).end();
+  const u32 stall2 = ls.here();
+  const int id = s.ge.enqueue(s.c, kList, stall1, 0, false);
+  CHECK_EQ(s.px(1, 1), 0xff0000ffu);
+  CHECK_EQ(s.px(9, 1), 0u);
+  CHECK_EQ(s.ge.list_status(id), Ge::kStalled);
+  CHECK_EQ(s.ge.draw_status(), Ge::kStalled);
+  CHECK_EQ(s.ge.update_stall(s.c, id, stall2), 0u);
+  CHECK_EQ(s.px(9, 1), 0xff00ff00u);
+  CHECK_EQ(s.ge.list_status(id), Ge::kDone);
+  CHECK_EQ(s.ge.draw_status(), Ge::kDone);
+}
+
+void test_events() {
+  Env e;
+  List l(e);
+  l.cmd(0x0e, 2 << 16 | 0x1234).cmd(0x0c, 0);  // SIGNAL (continue) + END: signal, the list goes on
+  l.cmd(0x0f, 0x55).cmd(0x0c);
+  const int id = e.ge.enqueue(e.c, kList, 0, 3, false);
+  auto ev = e.ge.take_events();
+  CHECK_EQ(ev.size(), 2u);
+  if (ev.size() == 2) {
+    CHECK(!ev[0].finish);
+    CHECK_EQ(ev[0].value, 0x1234u);
+    CHECK_EQ(ev[0].cb, 3);
+    CHECK(ev[1].finish);
+    CHECK_EQ(ev[1].value, 0x55u);
+    CHECK_EQ(ev[1].list, static_cast<u32>(id));
+  }
+  CHECK_EQ(e.ge.list_status(id), Ge::kDone);
+  CHECK(e.ge.take_events().empty());
+
+  // SIGNAL with behaviour JUMP: the target is split over SIGNAL (high 16 bits) and END (low 16 bits).
+  Env j;
+  rect_col(j, kVerts, 0xff0000ff, 0, 0, 2, 2);
+  List lj(j);
+  lj.target().cmd(0x12, kVtCol);
+  const u32 jn = lj.n;
+  lj.cmd(0x0e, 0).cmd(0x0c, 0);  // patched
+  rect_col(j, kVerts + 0x100, 0xff00ff00, 4, 0, 6, 2);
+  lj.prim(6, 2, kVerts + 0x100);  // skipped
+  const u32 target = lj.here();
+  lj.prim(6, 2, kVerts).end();
+  j.put32(kList + jn * 4, 0x0e000000 | 0x10 << 16 | (target >> 16));
+  j.put32(kList + jn * 4 + 4, 0x0c000000 | (target & 0xffff));
+  j.ge.enqueue(j.c, kList, 0, 0, false);
+  CHECK_EQ(j.px(1, 1), 0xff0000ffu);
+  CHECK_EQ(j.px(5, 1), 0u);
+}
+
+void test_transfer() {
+  Env e;
+  for (int i = 0; i < 32; i++) e.put32(kTex + i * 4, 0x11000000u + static_cast<u32>(i));  // 8x4 source, stride 8
+  List l(e);
+  l.cmd(0xb2, kTex & 0xffffff).cmd(0xb3, 0x080000 | 8).cmd(0xb4, 0x10000).cmd(0xb5, 0x040000 | 512);
+  l.cmd(0xeb, 0).cmd(0xec, 3 | 2 << 10).cmd(0xee, 7 | 3 << 10).cmd(0xea, 1).end();
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  for (int y = 0; y < 4; y++)
+    for (int x = 0; x < 8; x++) {
+      u32 v;
+      std::memcpy(&v, e.vram.data() + 0x10000 + ((y + 2) * 512 + x + 3) * 4, 4);
+      CHECK_EQ(v, 0x11000000u + static_cast<u32>(y * 8 + x));
+    }
+  CHECK_EQ(e.px(0, 0), 0u);
+  // 16-bit mode copies two bytes per pixel.
+  Env f;
+  for (int i = 0; i < 16; i++) f.put16(kTex + i * 2, 0x100u + i);
+  List lf(f);
+  lf.cmd(0xb2, kTex & 0xffffff).cmd(0xb3, 0x080000 | 4).cmd(0xb4, 0).cmd(0xb5, 0x040000 | 256);
+  lf.cmd(0xeb, 0).cmd(0xec, 0).cmd(0xee, 3 | 3 << 10).cmd(0xea, 0).end();
+  f.ge.enqueue(f.c, kList, 0, 0, false);
+  for (int y = 0; y < 4; y++)
+    for (int x = 0; x < 4; x++) {
+      u16 v;
+      std::memcpy(&v, f.vram.data() + (y * 256 + x) * 2, 2);
+      CHECK_EQ(v, 0x100u + static_cast<u32>(y * 4 + x));
+    }
+}
+
+void test_depth() {
+  Env e;
+  rect_col(e, kVerts, 0, 0, 0, 16, 16, 65535);              // clears the z buffer (colour clear too: black alpha 0 stays 0)
+  rect_col(e, kVerts + 0x100, 0xff0000ff, 0, 0, 4, 4, 100);   // red at z 100
+  rect_col(e, kVerts + 0x200, 0xff00ff00, 0, 0, 4, 4, 200);   // green at 200: rejected
+  rect_col(e, kVerts + 0x300, 0xffff0000, 2, 0, 6, 4, 50);    // blue at 50: passes
+  List l(e);
+  l.target().cmd(0x9e, 0x088000).cmd(0x9f, 0x040000 | 512).cmd(0x12, kVtCol);
+  l.cmd(0xd3, 1 | 0x400).prim(6, 2, kVerts).cmd(0xd3, 0);
+  l.cmd(0x23, 1).cmd(0xde, 4);
+  l.prim(6, 2, kVerts + 0x100).prim(6, 2, kVerts + 0x200).prim(6, 2, kVerts + 0x300).end();
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  CHECK_EQ(e.px(0, 0), 0xff0000ffu);
+  CHECK_EQ(e.px(3, 3), 0xffff0000u);  // overlap x 2..3: blue wins
+  CHECK_EQ(e.px(5, 1), 0xffff0000u);
+  CHECK_EQ(e.px(1, 1), 0xff0000ffu);
+  u16 z;
+  std::memcpy(&z, e.vram.data() + 0x88000 + (1 * 512 + 1) * 2, 2);
+  CHECK_EQ(z, 100u);
+  std::memcpy(&z, e.vram.data() + 0x88000 + (3 * 512 + 3) * 2, 2);
+  CHECK_EQ(z, 50u);
+  std::memcpy(&z, e.vram.data() + 0x88000 + (10 * 512 + 10) * 2, 2);
+  CHECK_EQ(z, 65535u);
+}
+
+void test_speed() {
+  Env e;
+  const int n = 5000;
+  for (int i = 0; i < n; i++) {
+    const int x = (i % 14) * 32, y = (i / 14 % 8) * 32;
+    vtex(e, kVerts + i * 32, 0, 0, 0xffffffff, x, y);
+    vtex(e, kVerts + i * 32 + 16, 32, 32, 0xffffffff, x + 32, y + 32);
+  }
+  for (int i = 0; i < 32 * 32; i++) e.put32(kTex + i * 4, 0x80ff8040u);
+  List l(e);
+  l.target();
+  tex_state(l, kTex, 32, 5, 5, 3, 0);
+  l.cmd(0x21, 1).cmd(0xdf, 2 | 3 << 4).cmd(0x12, kVtTex).prim(6, 2 * n, kVerts).end();
+  const auto t0 = std::chrono::steady_clock::now();
+  e.ge.enqueue(e.c, kList, 0, 0, false);
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("5000 blended textured 32x32 sprites: %.1f ms\n", s * 1000);
+  CHECK(s < 1.0);
+  CHECK(e.px(5, 5) != 0);
+}
+
+}  // namespace
+
+int main() {
+  test_fill_and_scissor();
+  test_textures();
+  test_blend();
+  test_gouraud_triangle();
+  test_3d_triangle();
+  test_flow();
+  test_events();
+  test_transfer();
+  test_depth();
+  test_speed();
+  if (g_fail) {
+    std::printf("%d failures\n", g_fail);
+    return 1;
+  }
+  std::printf("ge: ok\n");
+  return 0;
+}

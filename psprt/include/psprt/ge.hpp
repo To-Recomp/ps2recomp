@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+// Software Graphics Engine: a display-list interpreter and rasterizer that draws into guest memory (VRAM or RAM).
+//
+// Execution model: lists run synchronously. enqueue() and update_stall() execute the list up to its stall address, FINISH/END, so by the time
+// the HLE call returns every list is either complete or stalled and sceGeDrawSync/ListSync never have to wait. Lists are queued in order: a
+// stalled list holds back the ones behind it (a head-queued list goes in front). FINISH/SIGNAL events are collected and delivered to the guest
+// callbacks by ge_deliver_events() once the HLE call has returned.
+//
+// Callback arguments (call_guest): signal_func(signal & 0xffff, signal_arg, list id), finish_func(finish data & 0xffff, finish_arg, list id).
+// The callback used is the one whose id was given to enqueue (cbid); an unknown id delivers nothing. SIGNAL behaviours: handler
+// (1 suspend, 2 continue, 3 pause: all continue at once), 8 sync (nothing), 0x10 JUMP, 0x11 CALL, 0x12 RET, 0x13/0x14 RJUMP/RCALL (relative to
+// BASE/OFFSETADDR), 0x15/0x16 OJUMP/OCALL (relative to ORIGIN). The signal acts when the END command that follows it executes.
+//
+// Supported: every state command of the game's lists (matrices with data ports, viewport/offset/scissor, enables, texture state with all
+// formats incl. CLUT4/8/16/32 and DXT1/3/5, swizzling, CLUT load with shift/mask/start, tex funcs, blend, alpha/stencil/depth tests, logic op,
+// colour/alpha mask, clear mode, fog, basic lighting (ambient + diffuse, directional/point/spot), texture matrix generation, block transfer),
+// vertex decoding of every component type (weights up to 8 with BONE matrices; morph vertices use the first target), index 8/16/32, through mode,
+// points, lines, line strips, triangles, strips, fans and rectangles (rect/sprite through mode is exact pixel for pixel; sampling is
+// nearest in 2D and perspective-correct, bilinear when the mag filter asks for it, in 3D).
+// Limits: BEZIER/SPLINE are skipped (logged), BBOX always reports "visible" (BJUMP never jumps), no mipmaps (level 0 only), no dithering,
+// no colour test, no specular lighting, environment-mapped texgen falls back to UV, a command budget of 100M per run aborts runaway lists,
+// the vertex z range is clipped only at the near plane, framebuffer/z writes need the range to be backed by memory.
+#include <vector>
+
+#include "psprt/cpu.hpp"
+
+namespace psprt {
+
+struct GeCallbackData {
+  u32 signal_func, signal_arg, finish_func, finish_arg;
+};
+
+struct GeEvent {
+  bool finish;
+  int cb;
+  u32 value, list;
+};
+
+class Ge {
+ public:
+  enum Status { kDone = 0, kQueued = 1, kDrawing = 2, kStalled = 3, kPaused = 4 };
+
+  // Queues a list (stall 0 = none) and runs the queue. Returns the list id (>= 1).
+  int enqueue(Cpu& c, u32 list, u32 stall, int cbid, bool head);
+  // Moves the stall address of a list and runs the queue. Returns 0, or kErrBadList.
+  int update_stall(Cpu& c, int id, u32 stall);
+  // Runs the queue as far as the stall addresses allow.
+  void run(Cpu& c);
+  // Status of a list (kDone for finished/unknown ids); draw_status() is kDone when no list is pending.
+  int list_status(int id) const;
+  int draw_status() const;
+  // Drops every unfinished list (sceGeBreak).
+  void cancel_all();
+
+  int set_callback(const GeCallbackData& d);  // returns its id (>= 0)
+  bool unset_callback(int id);
+  std::vector<GeEvent> take_events();
+  bool callback(int id, GeCallbackData& out) const;
+
+  static constexpr u32 kErrBadList = 0x80000100;
+
+ private:
+  friend struct GeTestAccess;
+  struct List {
+    int id, cb;
+    u32 start, pc, stall;
+    std::vector<u32> calls;
+    int state;
+  };
+  struct Tex {
+    u32 addr = 0;
+    int bufw = 0, w = 0, h = 0, fmt = 0;
+    bool swizzle = false, clamp_u = false, clamp_v = false, linear = false;
+    int clut_fmt = 0, clut_shift = 0, clut_mask = 0xff, clut_start = 0;
+    const u8* mem = nullptr;
+  };
+  struct Vtx {
+    float x, y, z, iw;   // screen position (pixels, depth in 0..65535), 1/w (1 in through mode)
+    float u, v;          // texture coordinates (texels in through mode; multiplied by iw otherwise)
+    float c[4];          // colour 0..255 (r, g, b, a)
+    float fog;           // 0..1, 1 = no fog
+  };
+
+  void exec(Cpu& c, List& l, u32 op, u32 data);
+  void prim(Cpu& c, u32 data);
+  void transfer(Cpu& c);
+  void load_clut(Cpu& c);
+  struct VLayout {
+    int size = 0, wo = 0, to = 0, co = 0, no = 0, po = 0;
+    int wfmt = 0, tfmt = 0, cfmt = 0, nfmt = 0, pfmt = 0, nw = 0;
+    bool through = false;
+  } vl_;
+  void decode_vertex(const u8* p, Vtx& out) const;
+  void to_screen(Vtx& v) const;
+  void draw(int type, Vtx* v, int n);
+  void tri3d(const Vtx& a, const Vtx& b, const Vtx& c);
+  void tri(const Vtx& a, const Vtx& b, const Vtx& c3);
+  void rect(const Vtx& a, const Vtx& b);
+  void line(const Vtx& a, const Vtx& b);
+  void point(const Vtx& a);
+  void fragment(int x, int y, float z, float iw, float u, float v, const float* col, float fog);
+  bool setup_target(Cpu& c);
+  bool setup_tex(Cpu& c);
+  u32 tex_texel(int x, int y) const;
+  u32 tex_sample(float u, float v) const;
+  void signal_event(bool finish, const List& l, u32 value);
+  u32 rel_addr(u32 data) const;
+  float fl(u32 idx) const;
+
+  u32 reg_[256] = {};
+  float world_[12] = {}, view_[12] = {}, proj_[16] = {}, tgen_[12] = {}, bone_[96] = {};
+  u32 world_i_ = 0, view_i_ = 0, proj_i_ = 0, tgen_i_ = 0, bone_i_ = 0;
+  u32 base_ = 0, offset_addr_ = 0, origin_ = 0, vaddr_ = 0, iaddr_ = 0;
+  u8 clut_raw_[1024] = {};
+  u32 prev_signal_ = 0;
+  bool prev_was_signal_ = false;
+
+  // Per-draw snapshot.
+  struct Target {
+    u8 *fb = nullptr, *zb = nullptr;
+    int fb_stride = 0, z_stride = 0, fmt = 3;
+    int sx1 = 0, sy1 = 0, sx2 = 0, sy2 = 0;  // scissor, x2/y2 exclusive
+    bool through = false;
+    bool clear = false, clear_color = false, clear_alpha = false, clear_depth = false;
+    bool blend = false, atest = false, stest = false, ztest = false, zwrite = false, logic = false, tex = false, fog = false, flat = false;
+    int tfunc = 0;
+    bool talpha = false, tdouble = false;
+  } t_;
+  Tex tex_;
+  Cpu* cpu_ = nullptr;
+
+  std::vector<List> queue_;
+  int next_id_ = 1;
+  std::vector<GeEvent> events_;
+  std::vector<GeCallbackData> cbs_;
+  std::vector<bool> cb_used_;
+};
+
+Ge& ge();
+// Delivers the queued FINISH/SIGNAL events to the guest callbacks (call after the HLE call that ran the list).
+void ge_deliver_events(Cpu& c);
+
+}  // namespace psprt

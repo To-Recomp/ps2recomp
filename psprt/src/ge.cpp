@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Software GE, part 1: queue, command interpreter, vertex decoding and transformation (see psprt/ge.hpp). Rasterization is in ge_raster.cpp.
+#include "psprt/ge.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "ge_internal.hpp"
+#include "psprt/kernel.hpp"
+
+namespace psprt {
+
+u8* ge_mem(Cpu& c, u32 a, u32 len) {
+  const u32 p = a & 0x3fffffffu;
+  if (p - kVramBase < 0x00800000u) {
+    const u32 o = (p - kVramBase) & (kVramSize - 1);
+    return o + len <= kVramSize ? c.vram + o : nullptr;
+  }
+  return detail::host(c, a, len);
+}
+
+Ge& ge() {
+  static Ge g;
+  return g;
+}
+
+float Ge::fl(u32 idx) const {
+  const u32 b = reg_[idx] << 8;
+  float f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+
+u32 Ge::rel_addr(u32 data) const { return base_ + (data & 0x00ffffffu) + offset_addr_; }
+
+// ---- Queue ----------------------------------------------------------------------------------------------------------------------------
+int Ge::enqueue(Cpu& c, u32 list, u32 stall, int cbid, bool head) {
+  List l;
+  l.id = next_id_++;
+  l.cb = cbid;
+  l.start = l.pc = list;
+  l.stall = stall;
+  l.state = kQueued;
+  const int id = l.id;
+  if (head) {
+    // In front of every list that has not started; a list already drawing or stalled keeps its place.
+    auto it = queue_.begin();
+    while (it != queue_.end() && it->state >= kDrawing) ++it;
+    queue_.insert(it, std::move(l));
+  } else {
+    queue_.push_back(std::move(l));
+  }
+  run(c);
+  return id;
+}
+
+int Ge::update_stall(Cpu& c, int id, u32 stall) {
+  for (auto& l : queue_) {
+    if (l.id == id) {
+      l.stall = stall;
+      run(c);
+      return 0;
+    }
+  }
+  return 0;  // already complete
+}
+
+int Ge::list_status(int id) const {
+  for (const auto& l : queue_)
+    if (l.id == id) return l.state;
+  return kDone;
+}
+
+int Ge::draw_status() const { return queue_.empty() ? kDone : queue_.front().state; }
+
+void Ge::cancel_all() { queue_.clear(); }
+
+int Ge::set_callback(const GeCallbackData& d) {
+  for (size_t i = 0; i < cbs_.size(); i++) {
+    if (!cb_used_[i]) {
+      cbs_[i] = d;
+      cb_used_[i] = true;
+      return static_cast<int>(i);
+    }
+  }
+  cbs_.push_back(d);
+  cb_used_.push_back(true);
+  return static_cast<int>(cbs_.size() - 1);
+}
+
+bool Ge::unset_callback(int id) {
+  if (id < 0 || static_cast<size_t>(id) >= cbs_.size() || !cb_used_[id]) return false;
+  cb_used_[id] = false;
+  return true;
+}
+
+bool Ge::callback(int id, GeCallbackData& out) const {
+  if (id < 0 || static_cast<size_t>(id) >= cbs_.size() || !cb_used_[id]) return false;
+  out = cbs_[id];
+  return true;
+}
+
+std::vector<GeEvent> Ge::take_events() {
+  std::vector<GeEvent> e;
+  e.swap(events_);
+  return e;
+}
+
+void Ge::signal_event(bool finish, const List& l, u32 value) { events_.push_back({finish, l.cb, value & 0xffff, static_cast<u32>(l.id)}); }
+
+void Ge::run(Cpu& c) {
+  cpu_ = &c;
+  u64 budget = 100000000;
+  while (!queue_.empty()) {
+    List& l = queue_.front();
+    l.state = kDrawing;
+    bool done = false;
+    while (true) {
+      if (l.stall && ((l.pc ^ l.stall) & 0x3fffffffu) == 0) {
+        l.state = kStalled;
+        return;
+      }
+      if (budget-- == 0) {
+        std::fprintf(stderr, "ge: command budget exhausted in list %08x, aborted\n", l.start);
+        done = true;
+        break;
+      }
+      const u8* p = ge_mem(c, l.pc, 4);
+      if (!p) {
+        std::fprintf(stderr, "ge: list %08x runs out of memory at %08x\n", l.start, l.pc);
+        done = true;
+        break;
+      }
+      const u32 w = detail::load<u32>(p);
+      l.pc += 4;
+      const u32 op = w >> 24, data = w & 0x00ffffffu;
+      if (op == 0x0c) {  // END
+        if (prev_was_signal_) {
+          prev_was_signal_ = false;
+          const u32 sig = prev_signal_ & 0xffff, beh = (prev_signal_ >> 16) & 0xff;
+          const u32 target = ((sig << 16) | (data & 0xffff)) & ~3u;
+          switch (beh) {
+            case 1: case 2: case 3: signal_event(false, l, sig); break;
+            case 0x10: l.pc = target; break;
+            case 0x11: if (l.calls.size() < 32) l.calls.push_back(l.pc); l.pc = target; break;
+            case 0x12: if (!l.calls.empty()) { l.pc = l.calls.back(); l.calls.pop_back(); } break;
+            case 0x13: l.pc = (target + base_ + offset_addr_) & ~3u; break;
+            case 0x14: if (l.calls.size() < 32) l.calls.push_back(l.pc); l.pc = (target + base_ + offset_addr_) & ~3u; break;
+            case 0x15: l.pc = (target + origin_) & ~3u; break;
+            case 0x16: if (l.calls.size() < 32) l.calls.push_back(l.pc); l.pc = (target + origin_) & ~3u; break;
+            default: break;
+          }
+          continue;
+        }
+        done = true;
+        break;
+      }
+      reg_[op] = data;
+      prev_was_signal_ = prev_was_signal_ && op == 0x0c;
+      exec(c, l, op, data);
+    }
+    if (done) queue_.erase(queue_.begin());
+  }
+}
+
+// ---- Commands -------------------------------------------------------------------------------------------------------------------------
+void Ge::exec(Cpu& c, List& l, u32 op, u32 data) {
+  auto fdata = [&] {
+    const u32 b = data << 8;
+    float f;
+    std::memcpy(&f, &b, 4);
+    return f;
+  };
+  switch (op) {
+    case 0x01: vaddr_ = rel_addr(data); break;
+    case 0x02: iaddr_ = rel_addr(data); break;
+    case 0x04: prim(c, data); break;
+    case 0x05: case 0x06: std::fprintf(stderr, "ge: %s skipped\n", op == 5 ? "BEZIER" : "SPLINE"); break;
+    case 0x08: l.pc = rel_addr(data) & ~3u; break;
+    case 0x0a:
+      if (l.calls.size() < 32) l.calls.push_back(l.pc);
+      l.pc = rel_addr(data) & ~3u;
+      break;
+    case 0x0b:
+      if (!l.calls.empty()) {
+        l.pc = l.calls.back();
+        l.calls.pop_back();
+      }
+      break;
+    case 0x0e:
+      prev_was_signal_ = true;
+      prev_signal_ = data;
+      break;
+    case 0x0f: signal_event(true, l, data); break;
+    case 0x10: base_ = (data & 0x00ff0000u) << 8; break;
+    case 0x13: offset_addr_ = data << 8; break;
+    case 0x14: origin_ = l.pc - 4; break;
+    case 0x2a: bone_i_ = data & 0x7f; break;
+    case 0x2b: if (bone_i_ < 96) bone_[bone_i_++] = fdata(); break;
+    case 0x3a: world_i_ = data & 15; break;
+    case 0x3b: if (world_i_ < 12) world_[world_i_++] = fdata(); break;
+    case 0x3c: view_i_ = data & 15; break;
+    case 0x3d: if (view_i_ < 12) view_[view_i_++] = fdata(); break;
+    case 0x3e: proj_i_ = data & 15; break;
+    case 0x3f: if (proj_i_ < 16) proj_[proj_i_++] = fdata(); break;
+    case 0x40: tgen_i_ = data & 15; break;
+    case 0x41: if (tgen_i_ < 12) tgen_[tgen_i_++] = fdata(); break;
+    case 0xc4: load_clut(c); break;
+    case 0xea: transfer(c); break;
+    default: break;
+  }
+}
+
+void Ge::load_clut(Cpu& c) {
+  const u32 addr = (reg_[0xb0] & 0x00ffffffu) | ((reg_[0xb1] & 0x000f0000u) << 8);
+  const u32 n = std::min<u32>((reg_[0xc4] & 0x3f) * 32, 1024);
+  if (n == 0) return;
+  const u8* p = ge_mem(c, addr, n);
+  if (p) std::memcpy(clut_raw_, p, n);
+}
+
+void Ge::transfer(Cpu& c) {
+  const u32 src = (reg_[0xb2] & 0x00ffffffu) | ((reg_[0xb3] & 0x00ff0000u) << 8), sw = reg_[0xb3] & 0x7ff;
+  const u32 dst = (reg_[0xb4] & 0x00ffffffu) | ((reg_[0xb5] & 0x00ff0000u) << 8), dw = reg_[0xb5] & 0x7ff;
+  const u32 sx = reg_[0xeb] & 0x3ff, sy = (reg_[0xeb] >> 10) & 0x3ff, dx = reg_[0xec] & 0x3ff, dy = (reg_[0xec] >> 10) & 0x3ff;
+  const u32 w = (reg_[0xee] & 0x3ff) + 1, h = ((reg_[0xee] >> 10) & 0x3ff) + 1, bpp = (reg_[0xea] & 1) ? 4 : 2;
+  for (u32 y = 0; y < h; y++) {
+    const u8* s = ge_mem(c, src + ((sy + y) * sw + sx) * bpp, w * bpp);
+    u8* d = ge_mem(c, dst + ((dy + y) * dw + dx) * bpp, w * bpp);
+    if (!s || !d) return;
+    std::memmove(d, s, w * bpp);
+  }
+}
+
+// ---- Vertices -------------------------------------------------------------------------------------------------------------------------
+namespace {
+
+inline int esize(int fmt) { return fmt == 3 ? 4 : fmt; }  // 1 -> 1 byte, 2 -> 2 bytes, 3 -> float
+
+inline float comp(const u8* p, int fmt, bool is_signed, float scale8, float scale16) {
+  switch (fmt) {
+    case 1: return (is_signed ? static_cast<float>(static_cast<s8>(*p)) : static_cast<float>(*p)) * scale8;
+    case 2: {
+      const u16 v = detail::load<u16>(p);
+      return (is_signed ? static_cast<float>(static_cast<s16>(v)) : static_cast<float>(v)) * scale16;
+    }
+    default: return detail::load<float>(p);
+  }
+}
+
+inline void mul43(const float* m, const float* v, float* o) {  // 4x3 matrix (columns of three), point
+  o[0] = m[0] * v[0] + m[3] * v[1] + m[6] * v[2] + m[9];
+  o[1] = m[1] * v[0] + m[4] * v[1] + m[7] * v[2] + m[10];
+  o[2] = m[2] * v[0] + m[5] * v[1] + m[8] * v[2] + m[11];
+}
+inline void mul33(const float* m, const float* v, float* o) {  // direction
+  o[0] = m[0] * v[0] + m[3] * v[1] + m[6] * v[2];
+  o[1] = m[1] * v[0] + m[4] * v[1] + m[7] * v[2];
+  o[2] = m[2] * v[0] + m[5] * v[1] + m[8] * v[2];
+}
+
+inline float clamp01(float f) { return f < 0 ? 0 : f > 1 ? 1 : f; }
+
+}  // namespace
+
+void Ge::prim(Cpu& c, u32 data) {
+  const u32 vt = reg_[0x12], count = data & 0xffff, type = (data >> 16) & 7;
+  VLayout& L = vl_;
+  L = VLayout();
+  L.tfmt = vt & 3;
+  L.cfmt = (vt >> 2) & 7;
+  L.nfmt = (vt >> 5) & 3;
+  L.pfmt = (vt >> 7) & 3;
+  L.wfmt = (vt >> 9) & 3;
+  const int idx = (vt >> 11) & 3;
+  L.nw = L.wfmt ? static_cast<int>((vt >> 14) & 7) + 1 : 0;
+  const int morph = static_cast<int>((vt >> 18) & 7) + 1;
+  L.through = (vt >> 23) & 1;
+  int off = 0, maxal = 1;
+  auto place = [&](int align, int size) {
+    off = (off + align - 1) & ~(align - 1);
+    const int o = off;
+    off += size;
+    maxal = std::max(maxal, align);
+    return o;
+  };
+  if (L.wfmt) L.wo = place(esize(L.wfmt), L.nw * esize(L.wfmt));
+  if (L.tfmt) L.to = place(esize(L.tfmt), 2 * esize(L.tfmt));
+  if (L.cfmt) L.co = L.cfmt == 7 ? place(4, 4) : place(2, 2);
+  if (L.nfmt) L.no = place(esize(L.nfmt), 3 * esize(L.nfmt));
+  if (L.pfmt) L.po = place(esize(L.pfmt), 3 * esize(L.pfmt));
+  L.size = ((off + maxal - 1) & ~(maxal - 1)) * morph;
+  if (!L.pfmt || count == 0 || L.size == 0) return;
+  if (type > 6) return;
+
+  const int isz = idx == 1 ? 1 : idx == 2 ? 2 : idx == 3 ? 4 : 0;
+  const u8* ib = nullptr;
+  if (isz) {
+    ib = ge_mem(c, iaddr_, count * isz);
+    if (!ib) return;
+  }
+  // The vertices may be anywhere in the index range: bound the memory needed.
+  std::vector<Vtx> verts(count);
+  if (!isz) {
+    const u8* vb = ge_mem(c, vaddr_, count * L.size);
+    if (!vb) return;
+    for (u32 i = 0; i < count; i++) decode_vertex(vb + i * L.size, verts[i]);
+    vaddr_ += count * L.size;
+  } else {
+    for (u32 i = 0; i < count; i++) {
+      const u32 ix = isz == 1 ? ib[i] : isz == 2 ? detail::load<u16>(ib + 2 * i) : detail::load<u32>(ib + 4 * i);
+      const u8* vp = ge_mem(c, vaddr_ + ix * L.size, L.size);
+      if (!vp) return;
+      decode_vertex(vp, verts[i]);
+    }
+    iaddr_ += count * isz;
+  }
+  if (!setup_target(c)) return;
+  if (!setup_tex(c)) return;
+  draw(static_cast<int>(type), verts.data(), static_cast<int>(count));
+}
+
+void Ge::decode_vertex(const u8* p, Vtx& o) const {
+  const VLayout& L = vl_;
+  float w[8] = {};
+  for (int i = 0; i < L.nw && i < 8; i++) w[i] = comp(p + L.wo + i * esize(L.wfmt), L.wfmt, false, 1.0f / 128, 1.0f / 32768);
+  float uv[2] = {0, 0};
+  if (L.tfmt) {
+    const int es = esize(L.tfmt);
+    for (int i = 0; i < 2; i++) uv[i] = comp(p + L.to + i * es, L.tfmt, false, L.through ? 1.0f : 1.0f / 128, L.through ? 1.0f : 1.0f / 32768);
+  }
+  float col[4] = {};
+  bool hascol = L.cfmt != 0;
+  if (hascol) {
+    if (L.cfmt == 7) {
+      for (int i = 0; i < 4; i++) col[i] = p[L.co + i];
+    } else {
+      const u32 v = detail::load<u16>(p + L.co);
+      auto x5 = [](u32 b) { return static_cast<float>((b << 3) | (b >> 2)); };
+      if (L.cfmt == 4) {
+        col[0] = x5(v & 31);
+        col[1] = static_cast<float>(((v >> 5) & 63) << 2 | ((v >> 5) & 63) >> 4);
+        col[2] = x5(v >> 11);
+        col[3] = 255;
+      } else if (L.cfmt == 5) {
+        col[0] = x5(v & 31);
+        col[1] = x5((v >> 5) & 31);
+        col[2] = x5((v >> 10) & 31);
+        col[3] = (v & 0x8000) ? 255.f : 0.f;
+      } else {
+        for (int i = 0; i < 4; i++) col[i] = static_cast<float>(((v >> (4 * i)) & 15) * 17);
+      }
+    }
+  }
+  float n[3] = {0, 0, 1};
+  if (L.nfmt) {
+    const int es = esize(L.nfmt);
+    for (int i = 0; i < 3; i++) n[i] = comp(p + L.no + i * es, L.nfmt, true, 1.0f / 128, 1.0f / 32768);
+  }
+  float pos[3];
+  {
+    const int es = esize(L.pfmt);
+    for (int i = 0; i < 3; i++) pos[i] = comp(p + L.po + i * es, L.pfmt, !L.through, L.through ? 1.0f : 1.0f / 128, L.through ? 1.0f : 1.0f / 32768);
+  }
+
+  if (!hascol) {
+    col[0] = static_cast<float>(reg_[0x5c] & 0xff);
+    col[1] = static_cast<float>((reg_[0x5c] >> 8) & 0xff);
+    col[2] = static_cast<float>((reg_[0x5c] >> 16) & 0xff);
+    col[3] = static_cast<float>(reg_[0x5d] & 0xff);
+  }
+
+  if (L.through) {
+    o.x = pos[0];
+    o.y = pos[1];
+    o.z = std::min(std::max(pos[2], 0.0f), 65535.0f);
+    o.iw = 1;
+    o.u = uv[0];
+    o.v = uv[1];
+    std::memcpy(o.c, col, sizeof col);
+    o.fog = 1;
+    return;
+  }
+
+  // 3D: skinning, world, lighting, view, projection.
+  float mp[3] = {pos[0], pos[1], pos[2]}, mn[3] = {n[0], n[1], n[2]};
+  if (L.nw > 0) {
+    float sp[3] = {0, 0, 0}, sn[3] = {0, 0, 0};
+    for (int i = 0; i < L.nw && i < 8; i++) {
+      if (w[i] == 0) continue;
+      float t[3];
+      mul43(bone_ + 12 * i, pos, t);
+      for (int k = 0; k < 3; k++) sp[k] += w[i] * t[k];
+      mul33(bone_ + 12 * i, n, t);
+      for (int k = 0; k < 3; k++) sn[k] += w[i] * t[k];
+    }
+    std::memcpy(mp, sp, sizeof sp);
+    std::memcpy(mn, sn, sizeof sn);
+  }
+  float wp[3], wn[3];
+  mul43(world_, mp, wp);
+  mul33(world_, mn, wn);
+
+  if (reg_[0x17] & 1) {
+    float nn[3] = {wn[0], wn[1], wn[2]};
+    float len = std::sqrt(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]);
+    if (len > 0) for (float& f : nn) f /= len;
+    if (reg_[0x51] & 1) for (float& f : nn) f = -f;
+    auto rgb = [&](u32 r, float* out) {
+      out[0] = (reg_[r] & 0xff) / 255.f;
+      out[1] = ((reg_[r] >> 8) & 0xff) / 255.f;
+      out[2] = ((reg_[r] >> 16) & 0xff) / 255.f;
+    };
+    const u32 mu = reg_[0x53] & 7;
+    float amb_m[3], dif_m[3], emi[3], scene[3];
+    float vc[3] = {col[0] / 255.f, col[1] / 255.f, col[2] / 255.f};
+    rgb(0x55, amb_m);
+    rgb(0x56, dif_m);
+    rgb(0x54, emi);
+    rgb(0x5c, scene);
+    if (hascol && (mu & 1)) std::memcpy(amb_m, vc, sizeof vc);
+    if (hascol && (mu & 2)) std::memcpy(dif_m, vc, sizeof vc);
+    float res[3];
+    for (int k = 0; k < 3; k++) res[k] = emi[k] + scene[k] * amb_m[k];
+    for (int i = 0; i < 4; i++) {
+      if (!(reg_[0x18 + i] & 1)) continue;
+      const int type = (reg_[0x5f + i] >> 8) & 3;
+      float lp[3] = {fl(0x63 + 3 * i), fl(0x64 + 3 * i), fl(0x65 + 3 * i)};
+      float L3[3];
+      float att = 1;
+      if (type == 0) {
+        std::memcpy(L3, lp, sizeof lp);
+      } else {
+        for (int k = 0; k < 3; k++) L3[k] = lp[k] - wp[k];
+        const float d = std::sqrt(L3[0] * L3[0] + L3[1] * L3[1] + L3[2] * L3[2]);
+        att = 1.0f / std::max(fl(0x7b + 3 * i) + fl(0x7c + 3 * i) * d + fl(0x7d + 3 * i) * d * d, 1e-6f);
+        att = std::min(att, 1.0f);
+      }
+      const float ll = std::sqrt(L3[0] * L3[0] + L3[1] * L3[1] + L3[2] * L3[2]);
+      if (ll > 0) for (float& f : L3) f /= ll;
+      if (type == 2) {
+        float d3[3] = {fl(0x6f + 3 * i), fl(0x70 + 3 * i), fl(0x71 + 3 * i)};
+        const float dl = std::sqrt(d3[0] * d3[0] + d3[1] * d3[1] + d3[2] * d3[2]);
+        float cosang = dl > 0 ? -(L3[0] * d3[0] + L3[1] * d3[1] + L3[2] * d3[2]) / dl : 0;
+        if (cosang < fl(0x8b + i)) att = 0;
+        else att *= std::pow(std::max(cosang, 0.0f), fl(0x87 + i));
+      }
+      const float ndl = std::max(nn[0] * L3[0] + nn[1] * L3[1] + nn[2] * L3[2], 0.0f);
+      float la[3], ld[3];
+      rgb(0x8f + 3 * i, la);
+      rgb(0x90 + 3 * i, ld);
+      for (int k = 0; k < 3; k++) res[k] += att * (la[k] * amb_m[k] + ld[k] * dif_m[k] * ndl);
+    }
+    for (int k = 0; k < 3; k++) col[k] = clamp01(res[k]) * 255.f;
+    col[3] = (hascol && (mu & 1)) ? col[3] : static_cast<float>(reg_[0x5d] & 0xff);
+  }
+
+  // Texture coordinates.
+  if (L.tfmt || (reg_[0xc0] & 3) == 1) {
+    const u32 mode = reg_[0xc0] & 3;
+    if (mode == 1) {
+      float in[3];
+      switch ((reg_[0xc0] >> 8) & 3) {
+        case 0: std::memcpy(in, pos, sizeof in); break;
+        case 1: in[0] = uv[0]; in[1] = uv[1]; in[2] = 0; break;
+        default: {
+          std::memcpy(in, n, sizeof in);
+          if (((reg_[0xc0] >> 8) & 3) == 2) {
+            const float len = std::sqrt(in[0] * in[0] + in[1] * in[1] + in[2] * in[2]);
+            if (len > 0) for (float& f : in) f /= len;
+          }
+        }
+      }
+      float t[3];
+      mul43(tgen_, in, t);
+      o.u = t[0];
+      o.v = t[1];
+    } else {
+      o.u = uv[0] * fl(0x48) + fl(0x4a);
+      o.v = uv[1] * fl(0x49) + fl(0x4b);
+    }
+  } else {
+    o.u = o.v = 0;
+  }
+
+  float vp[3];
+  mul43(view_, wp, vp);
+  const float* P = proj_;
+  o.x = P[0] * vp[0] + P[4] * vp[1] + P[8] * vp[2] + P[12];
+  o.y = P[1] * vp[0] + P[5] * vp[1] + P[9] * vp[2] + P[13];
+  o.z = P[2] * vp[0] + P[6] * vp[1] + P[10] * vp[2] + P[14];
+  o.iw = P[3] * vp[0] + P[7] * vp[1] + P[11] * vp[2] + P[15];  // clip w until to_screen
+  std::memcpy(o.c, col, sizeof col);
+  o.fog = 1;
+}
+
+// Clip space -> screen space (viewport, offset); iw becomes 1/w, texture coordinates are premultiplied by it.
+void Ge::to_screen(Vtx& v) const {
+  const float w = v.iw, iw = 1.0f / w;
+  v.fog = 1;
+  if (t_.fog) v.fog = clamp01((fl(0xcd) - w) * fl(0xce));
+  v.x = v.x * iw * fl(0x42) + fl(0x45) - static_cast<float>(reg_[0x4c] & 0xffff) / 16.0f;
+  v.y = v.y * iw * fl(0x43) + fl(0x46) - static_cast<float>(reg_[0x4d] & 0xffff) / 16.0f;
+  v.z = std::min(std::max(v.z * iw * fl(0x44) + fl(0x47), 0.0f), 65535.0f);
+  v.iw = iw;
+  v.u *= iw;
+  v.v *= iw;
+}
+
+}  // namespace psprt
+
+namespace psprt {
+
+void ge_deliver_events(Cpu& c) {
+  Ge& g = ge();
+  auto ev = g.take_events();
+  for (const GeEvent& e : ev) {
+    GeCallbackData d;
+    if (!g.callback(e.cb, d)) continue;
+    const u32 fn = e.finish ? d.finish_func : d.signal_func, arg = e.finish ? d.finish_arg : d.signal_arg;
+    if (fn) call_guest(c, fn, e.value, arg, e.list, 0);
+  }
+}
+
+}  // namespace psprt

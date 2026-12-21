@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// HLE of sceDisplay, sceCtrl, sceAudio, sceGe_user (until the GE lands: lists complete at once, nothing is drawn), sceUtility, power, impose
+// HLE of sceDisplay, sceCtrl, sceAudio, sceGe_user (software GE, see ge.hpp), sceUtility, power, impose
 // and the media libraries (sceAtrac3plus, sceMpeg, sceSasCore: not yet implemented, they answer with errors the game can live with).
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "kernel_internal.hpp"
 #include "psprt/dispatch.hpp"
+#include "psprt/ge.hpp"
 #include "psprt/ops.hpp"
 
 namespace psprt {
@@ -77,10 +79,37 @@ void AudioSetChannelDataLen(Cpu& c) {
 }
 
 // ---- Graphics engine ------------------------------------------------------------------------------------------------------------------
-int g_list_id = 1;
 void GeEdramGetAddr(Cpu& c) { ret(c, kVramBase); }
-void GeListEnQueue(Cpu& c) { ret(c, static_cast<u32>(g_list_id++)); }
-void GeSetCallback(Cpu& c) { ret(c, 1); }
+// sceGeListEnQueue(list, stall, cbid, arg): the list runs at once (see ge.hpp); callbacks are delivered when the call is done.
+void GeListEnQueue(Cpu& c) {
+  const int id = ge().enqueue(c, arg(c, 0), arg(c, 1), static_cast<int>(arg(c, 2)), false);
+  ge_deliver_events(c);
+  ret(c, static_cast<u32>(id));
+}
+void GeListEnQueueHead(Cpu& c) {
+  const int id = ge().enqueue(c, arg(c, 0), arg(c, 1), static_cast<int>(arg(c, 2)), true);
+  ge_deliver_events(c);
+  ret(c, static_cast<u32>(id));
+}
+void GeListUpdateStallAddr(Cpu& c) {
+  const int r = ge().update_stall(c, static_cast<int>(arg(c, 0)), arg(c, 1));
+  ge_deliver_events(c);
+  ret(c, static_cast<u32>(r));
+}
+void GeListSync(Cpu& c) { ret(c, static_cast<u32>(ge().list_status(static_cast<int>(arg(c, 0))))); }
+void GeDrawSync(Cpu& c) { ret(c, static_cast<u32>(ge().draw_status())); }
+void GeBreak(Cpu& c) {
+  ge().cancel_all();
+  ret(c, 0);
+}
+void GeSetCallback(Cpu& c) {
+  const u8* p = guest_ptr(c, arg(c, 0), sizeof(GeCallbackData));
+  if (!p) return ret(c, kErrIllegalAddr);
+  GeCallbackData d;
+  std::memcpy(&d, p, sizeof d);
+  ret(c, static_cast<u32>(ge().set_callback(d)));
+}
+void GeUnsetCallback(Cpu& c) { ret(c, ge().unset_callback(static_cast<int>(arg(c, 0))) ? 0 : 0x80000100u); }
 
 // ---- Utility --------------------------------------------------------------------------------------------------------------------------
 void UtilityGetSystemParamInt(Cpu& c) {
@@ -118,14 +147,14 @@ void register_hle_system() {
   register_hle("sceAudioChangeChannelVolume", Zero);
   register_hle("sceGeEdramGetAddr", GeEdramGetAddr);
   register_hle("sceGeListEnQueue", GeListEnQueue);
-  register_hle("sceGeListEnQueueHead", GeListEnQueue);
-  register_hle("sceGeListUpdateStallAddr", Zero);
-  register_hle("sceGeListSync", Zero);
-  register_hle("sceGeDrawSync", Zero);
-  register_hle("sceGeBreak", Zero);
+  register_hle("sceGeListEnQueueHead", GeListEnQueueHead);
+  register_hle("sceGeListUpdateStallAddr", GeListUpdateStallAddr);
+  register_hle("sceGeListSync", GeListSync);
+  register_hle("sceGeDrawSync", GeDrawSync);
+  register_hle("sceGeBreak", GeBreak);
   register_hle("sceGeContinue", Zero);
   register_hle("sceGeSetCallback", GeSetCallback);
-  register_hle("sceGeUnsetCallback", Zero);
+  register_hle("sceGeUnsetCallback", GeUnsetCallback);
   register_hle("sceUtilityGetSystemParamInt", UtilityGetSystemParamInt);
   register_hle("sceKernelPowerLock", Zero);
   register_hle("sceKernelPowerUnlock", Zero);
