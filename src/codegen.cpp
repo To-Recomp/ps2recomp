@@ -451,7 +451,7 @@ struct Helpers {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--headless] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--headless] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -466,6 +466,7 @@ int main(int argc, char** argv) {
   std::uint32_t watch_mem = 0;  // --watch-mem: report every change of this word, with the code running at the time
   std::vector<std::pair<std::uint32_t, std::uint32_t>> peeks;  // memory ranges to print when the program stops
   std::string iso;
+  std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
   bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false;
   int scale = 1;
   for (int i = 2; i < argc; ++i) {
@@ -479,6 +480,7 @@ int main(int argc, char** argv) {
     else if (a == "--iop-log") iop_log = true;
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
+    else if (a == "--memcard" && i + 1 < argc) memcard = argv[++i];
     else if (a == "--fullscreen") fullscreen = true;
     else if (a == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
     else if (a == "--sys-log") cfg.trace_syscalls = true;
@@ -551,6 +553,7 @@ int main(int argc, char** argv) {
     ps2rt::Spu2 spu2;
     iop.set_log(iop_log);
     iop.set_spu2(&spu2);
+    iop.set_memcard_path(memcard);
     iop.set_cpu_trace(iop_cpu_log);
     iop.set_cpu_enabled(true);  // the program's own IOP modules (sound, streaming) run on the emulated IOP processor
     iop.attach(kernel);

@@ -28,6 +28,7 @@ namespace ps2rt {
 class IopRuntime;
 class Spu2;      // spu2.hpp
 class Spu2Port;  // iop_cpu.hpp
+class MemCard;   // memcard.hpp
 
 // One RPC from the EE to a server. `send` holds the bytes the EE sent; `recv` is zero-filled to the size the EE asked for and
 // is copied back when the call completes `delay_ns` later (a service that moves data on its own writes the EE's memory).
@@ -67,6 +68,10 @@ public:
   void schedule(u64 delay_ns, std::function<void()> fn);
   // Sends a command packet (header included, at most 112 bytes of payload) to the EE.
   void post_command(u32 cid, const std::vector<u8>& payload, u32 opt = 0);
+
+  // The memory card in slot 0 of port 0: the image file `path` (created as an unformatted card when it does not exist); empty: no card.
+  void set_memcard_path(std::string path);
+  MemCard* memcard() { return memcard_.get(); }
 
   PadInput& pad_input() { return pad_input_; }
   Memory& ee() { return ee_; }
@@ -168,6 +173,7 @@ private:
   bool cpu_trace_ = false;
   bool raise_pending_ = false;
   PadInput pad_input_;
+  std::unique_ptr<MemCard> memcard_;
 };
 
 // Registers the standard servers (see iop_services.cpp).

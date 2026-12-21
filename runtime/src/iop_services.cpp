@@ -8,6 +8,7 @@
 
 #include "ps2rt/iop.hpp"
 #include "ps2rt/iop_runtime.hpp"
+#include "ps2rt/memcard.hpp"
 #include "ps2rt/runtime.hpp"
 
 namespace ps2rt {
@@ -420,16 +421,230 @@ void mtapman(Iop&, RpcCall& c) {
   }
 }
 
-// ---- mcserv (0x80000400): no memory card inserted ----------------------------------------------------------------------------
+// ---- mcserv (0x80000400): the memory card server, in front of the virtual card (memcard.hpp) ------------------------------------
+//
+// Requests are libmc's: either a descriptor (fd, port, slot, size, offset, origin, buffer, param, 16 data bytes) or a name request
+// (port, slot, flags, maxent, table address, 1024-byte name). Data between the card and the EE goes straight to or from EE memory
+// (the real server DMAs it); the small "end parameter" block libmc passes in `param` is filled with what mcGetInfo reports and
+// otherwise zeroed, which tells libmc there is nothing to patch up after a read. The EE polls mcSync for the one-word result.
 
-void mcserv(Iop&, RpcCall& c) {
-  if (c.fno == 254) {  // initialisation: result, server version, mcman version
-    out32(c, 0, 0);
-    out32(c, 4, 0x300);  // mcserv version
-    out32(c, 8, 0x300);  // mcman version
-  } else {
-    out32(c, 0, static_cast<u32>(-1));
+enum class McOp { Init, GetInfo, Open, Close, Seek, Read, Write, Flush, ChDir, GetDir, SetInfo, Delete, Format, Unformat, GetEntSpace,
+                  ChgPriority, CheckBlock, EraseBlock, ReadPage, WritePage, Unknown };
+
+struct McCommand {
+  McOp op = McOp::Unknown;
+  bool old_layout = false;  // the MCSERV numbering: smaller end-parameter block, mcGetInfo without the "formatted" word
+};
+
+McCommand mc_command(u32 fno) {
+  switch (fno) {
+    // XMCSERV numbering
+    case 0xFE: return {McOp::Init, false};
+    case 0x01: return {McOp::GetInfo, false};
+    case 0x02: return {McOp::Open, false};
+    case 0x03: return {McOp::Close, false};
+    case 0x04: return {McOp::Seek, false};
+    case 0x05: return {McOp::Read, false};
+    case 0x06: return {McOp::Write, false};
+    case 0x0A: return {McOp::Flush, false};
+    case 0x0C: return {McOp::ChDir, false};
+    case 0x0D: return {McOp::GetDir, false};
+    case 0x0E: return {McOp::SetInfo, false};
+    case 0x0F: return {McOp::Delete, false};
+    case 0x10: return {McOp::Format, false};
+    case 0x11: return {McOp::Unformat, false};
+    case 0x12: return {McOp::GetEntSpace, false};
+    case 0x14: return {McOp::ChgPriority, false};
+    case 0x33: return {McOp::CheckBlock, false};
+    // MCSERV numbering
+    case 0x70: return {McOp::Init, true};
+    case 0x71: return {McOp::Open, true};
+    case 0x72: return {McOp::Close, true};
+    case 0x73: return {McOp::Read, true};
+    case 0x74: return {McOp::Write, true};
+    case 0x75: return {McOp::Seek, true};
+    case 0x76: return {McOp::GetDir, true};
+    case 0x77: return {McOp::Format, true};
+    case 0x78: return {McOp::GetInfo, true};
+    case 0x79: return {McOp::Delete, true};
+    case 0x7A: return {McOp::Flush, true};
+    case 0x7B: return {McOp::ChDir, true};
+    case 0x7C: return {McOp::SetInfo, true};
+    case 0x7D: return {McOp::EraseBlock, true};
+    case 0x7E: return {McOp::ReadPage, true};
+    case 0x7F: return {McOp::WritePage, true};
+    case 0x80: return {McOp::Unformat, true};
+    default: return {};
   }
+}
+
+// A host pointer to EE memory, or null when the guest gave an address outside plain memory.
+u8* ee_span(Iop& iop, u32 addr, std::size_t n) {
+  if (!addr || !n) return nullptr;
+  try {
+    return iop.ee().ptr(addr, n);
+  } catch (const Fault&) {
+    return nullptr;
+  }
+}
+
+void mcserv(Iop& iop, RpcCall& c) {
+  constexpr s32 kDenied = MemCard::kDeniedPermit, kNoCard = MemCard::kFailDetect;
+  MemCard* mc = iop.memcard();
+  const McCommand cmd = mc_command(c.fno);
+  s32 result = kDenied;  // what libmc reads as "not handled"
+  u64 moved = 0;
+
+  // descriptor request
+  const s32 fd = static_cast<s32>(arg32(c, 0));
+  const s32 d_port = static_cast<s32>(arg32(c, 4)), d_slot = static_cast<s32>(arg32(c, 8));
+  const s32 d_size = static_cast<s32>(arg32(c, 12)), d_offset = static_cast<s32>(arg32(c, 16)), d_origin = static_cast<s32>(arg32(c, 20));
+  const u32 d_buffer = arg32(c, 24), d_param = arg32(c, 28);
+  // name request
+  const s32 n_port = static_cast<s32>(arg32(c, 0)), n_slot = static_cast<s32>(arg32(c, 4)), n_flags = static_cast<s32>(arg32(c, 8));
+  const s32 n_maxent = static_cast<s32>(arg32(c, 12));
+  const u32 n_table = arg32(c, 16);
+  const std::string n_name = cstr(c, 20, 1024);
+
+  switch (cmd.op) {
+    case McOp::Init:
+      result = 0;
+      break;
+    case McOp::GetInfo: {
+      s32 r = kNoCard, type = 0, fre = 0, fmt = 0;
+      if (mc) {
+        r = mc->detect(d_port, d_slot);
+        type = mc->card_type(d_port, d_slot);
+        if (r >= MemCard::kChangedCard) {
+          fre = mc->free_clusters(d_port, d_slot);
+          fmt = mc->formatted(d_port, d_slot) ? 1 : 0;
+        }
+      }
+      if (u8* p = ee_span(iop, d_param, cmd.old_layout ? 64 : 192)) {
+        std::memset(p, 0, cmd.old_layout ? 64 : 192);
+        std::memcpy(p, &type, 4);
+        std::memcpy(p + 4, &fre, 4);
+        if (!cmd.old_layout) std::memcpy(p + 144, &fmt, 4);
+      }
+      result = r;
+      break;
+    }
+    case McOp::Open:
+      result = mc ? mc->open(n_port, n_slot, n_name, n_flags) : kNoCard;
+      break;
+    case McOp::Close:
+      result = mc ? mc->close(fd) : kDenied;
+      break;
+    case McOp::Seek:
+      result = mc ? mc->seek(fd, d_offset, d_origin) : kDenied;
+      break;
+    case McOp::Flush:
+      result = mc ? mc->flush(fd) : kDenied;
+      break;
+    case McOp::Read: {
+      result = kDenied;
+      if (mc) {
+        u8* dst = d_size > 0 ? ee_span(iop, d_buffer, static_cast<std::size_t>(d_size)) : nullptr;
+        if (d_size > 0 && !dst) {
+          result = kDenied;
+        } else {
+          result = mc->read(fd, dst, d_size);
+          if (result > 0) {
+            invalidate_overlays(d_buffer, d_buffer + static_cast<u32>(result));
+            moved = static_cast<u64>(result);
+          }
+        }
+      }
+      if (u8* p = ee_span(iop, d_param, cmd.old_layout ? 64 : 192)) std::memset(p, 0, cmd.old_layout ? 64 : 192);  // nothing to patch up
+      break;
+    }
+    case McOp::Write: {
+      if (!mc) break;
+      s32 total = 0;
+      const s32 head = c.send.size() >= 48 ? std::min<s32>(std::max<s32>(d_origin, 0), 16) : 0;  // the bytes up to the buffer's 16-byte boundary travel in the request
+      result = 0;
+      if (head > 0) {
+        result = mc->write(fd, c.send.data() + 32, head);
+        if (result != head) break;
+        total = result;
+      }
+      if (d_size > 0) {
+        const u8* src = ee_span(iop, d_buffer, static_cast<std::size_t>(d_size));
+        if (!src) {
+          result = kDenied;
+          break;
+        }
+        const s32 r = mc->write(fd, src, d_size);
+        if (r != d_size) {
+          result = r < 0 ? r : r + total;
+          break;
+        }
+        total += d_size;
+        moved = static_cast<u64>(d_size);
+      }
+      result = total;
+      break;
+    }
+    case McOp::ChDir: {
+      std::string cur;
+      result = mc ? mc->chdir(n_port, n_slot, n_name, cur) : kNoCard;
+      if (u8* p = ee_span(iop, n_table, 1024)) {  // the current directory goes to the address given in the table field
+        std::memset(p, 0, 1024);
+        std::memcpy(p, cur.c_str(), std::min<std::size_t>(cur.size(), 1023));
+      }
+      break;
+    }
+    case McOp::GetDir: {
+      if (!mc) {
+        result = kNoCard;
+        break;
+      }
+      std::vector<MemCard::DirEntry> list;
+      result = n_maxent > 0 ? mc->get_dir(n_port, n_slot, n_name, n_flags, n_maxent, list) : 0;
+      if (result > 0) {
+        if (u8* p = ee_span(iop, n_table, list.size() * MemCard::DirEntry::kBytes)) {
+          for (std::size_t i = 0; i < list.size(); ++i) list[i].to_bytes(p + i * MemCard::DirEntry::kBytes);
+        }
+      }
+      break;
+    }
+    case McOp::SetInfo: {
+      if (!mc) {
+        result = kNoCard;
+        break;
+      }
+      const u8* p = ee_span(iop, n_table, MemCard::DirEntry::kBytes);
+      result = p ? mc->set_file_info(n_port, n_slot, n_name, MemCard::DirEntry::from_bytes(p), n_flags) : kDenied;
+      break;
+    }
+    case McOp::Delete:
+      result = mc ? mc->remove(n_port, n_slot, n_name) : kNoCard;
+      break;
+    case McOp::Format:
+      result = mc ? mc->format(d_port, d_slot) : kNoCard;
+      break;
+    case McOp::Unformat:
+      result = mc ? mc->unformat(d_port, d_slot) : kNoCard;
+      break;
+    case McOp::GetEntSpace:
+      result = mc ? mc->ent_space(n_port, n_slot, n_name) : kNoCard;
+      break;
+    case McOp::ChgPriority:
+    case McOp::CheckBlock:
+      result = 0;
+      break;
+    case McOp::EraseBlock:
+    case McOp::ReadPage:
+    case McOp::WritePage:  // raw page access is not offered by the virtual card
+    case McOp::Unknown:
+      iop.log("mcserv: request 0x%02x is not supported", c.fno);
+      break;
+  }
+  iop.log("mcserv: request 0x%02x -> %d", c.fno, result);
+  out32(c, 0, static_cast<u32>(result));
+  out32(c, 4, 0x300);  // mcserv version
+  out32(c, 8, 0x300);  // mcman version
+  c.delay_ns = 300000 + moved * 20;
 }
 
 }  // namespace

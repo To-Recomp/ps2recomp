@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/iop.hpp"
 #include "ps2rt/iop_runtime.hpp"
+#include "ps2rt/memcard.hpp"
 
 #include <algorithm>
 #include <cstdarg>
@@ -45,6 +46,18 @@ Iop::Iop(Memory& ee, Disc* disc) : ee_(ee), disc_(disc), ram_(kRamSize), heap_ne
 }
 
 Iop::~Iop() = default;
+
+void Iop::set_memcard_path(std::string path) {
+  std::lock_guard<std::mutex> lock(mu_);
+  memcard_.reset();
+  if (path.empty()) return;
+  auto card = std::make_unique<MemCard>();
+  if (card->attach(path)) {
+    memcard_ = std::move(card);
+  } else {
+    std::fprintf(stderr, "[iop] memory card image %s: %s; the program sees no card\n", path.c_str(), card->error().c_str());
+  }
+}
 
 void Iop::log(const char* fmt, ...) {
   if (!log_) return;
@@ -263,6 +276,7 @@ void Iop::reset(const u8* pkt) {
   }
   heap_next_ = kHeapLo;
   last_run_ns_ = 0;
+  if (memcard_) memcard_->reinsert();  // mcman starts over: the first operation finds the card "changed"
   regs_[4] = 0;
   schedule(30000000, [this] {
     regs_[2] = kCmdBuf;
