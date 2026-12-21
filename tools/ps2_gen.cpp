@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ps2-gen: turns a PlayStation 2 executable into C++ that runs on the ps2rt library.
 //   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]...
+//   ps2-gen - <out-dir> --iso GAME.ISO --config GAME.cfg
+// reads the executable and the overlays named in the config (lines `exe NAME` and `overlay NAME PATH`, `|` enters a CVM archive,
+// `#` starts a comment) from the player's disc image; the executable is also written to <out-dir>/NAME for the runner.
 // An overlay is a code image the program loads at run time (see ps2rt::register_overlay). A file that starts with the "MWo3" header
 // (Metrowerks-style overlays: load address at offset 8, code from offset 0x80) needs no address.
 #include <cstdio>
@@ -10,12 +13,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "ps2recomp/analysis.hpp"
 #include "ps2recomp/codegen.hpp"
 #include "ps2recomp/elf.hpp"
+#include "ps2rt/disc.hpp"
 
 using namespace ps2recomp;
 
@@ -37,18 +42,63 @@ int main(int argc, char** argv) {
     GenOptions opt;
     bool stats = false;
     std::vector<std::string> overlay_args;
+    std::string iso_path, config_path;
     for (int i = 3; i < argc; ++i) {
       const std::string a = argv[i];
       if (a == "--namespace" && i + 1 < argc) opt.ns = argv[++i];
       else if (a == "--per-file" && i + 1 < argc) opt.instructions_per_file = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       else if (a == "--stats") stats = true;
       else if (a == "--overlay" && i + 1 < argc) overlay_args.push_back(argv[++i]);
+      else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
+      else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
       else {
         std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
         return 2;
       }
     }
-    const Elf elf = Elf::load(argv[1]);
+    // The executable and overlays come from files, or from the disc image when --iso and --config are given.
+    struct OverlaySource {
+      std::string name, file, disc_path;
+    };
+    std::vector<OverlaySource> sources;
+    std::vector<std::uint8_t> exe_bytes;
+    std::string exe_name;
+    if (!iso_path.empty() || !config_path.empty()) {
+      if (iso_path.empty() || config_path.empty()) throw Error("--iso and --config go together");
+      ps2rt::Disc disc;
+      if (!disc.open(iso_path)) throw Error("cannot read " + iso_path + " as an ISO 9660 image");
+      std::ifstream cfg(config_path);
+      if (!cfg) throw Error("cannot read " + config_path);
+      std::string line;
+      while (std::getline(cfg, line)) {
+        if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+        std::istringstream ls(line);
+        std::string kind;
+        if (!(ls >> kind)) continue;
+        if (kind == "exe") {
+          ls >> exe_name;
+          if (!disc.read_file(exe_name, exe_bytes)) throw Error("the disc has no " + exe_name);
+        } else if (kind == "overlay") {
+          OverlaySource o;
+          ls >> o.name >> o.disc_path;
+          if (o.name.empty() || o.disc_path.empty()) throw Error("bad overlay line in " + config_path + ": " + line);
+          sources.push_back(o);
+        } else {
+          throw Error("unknown line in " + config_path + ": " + line);
+        }
+      }
+      if (exe_bytes.empty()) throw Error(config_path + " names no executable (exe NAME)");
+      std::filesystem::create_directories(argv[2]);
+      std::ofstream(std::filesystem::path(argv[2]) / exe_name, std::ios::binary).write(reinterpret_cast<const char*>(exe_bytes.data()), static_cast<std::streamsize>(exe_bytes.size()));
+      for (const auto& o : sources) {
+        std::vector<std::uint8_t> b;
+        if (!disc.read_file(o.disc_path, b)) throw Error("the disc has no " + o.disc_path);
+        const std::filesystem::path f = std::filesystem::path(argv[2]) / ("overlay_" + o.name + ".bin");
+        std::ofstream(f, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        overlay_args.push_back(o.name + "=" + f.string());
+      }
+    }
+    const Elf elf = exe_bytes.empty() ? Elf::load(argv[1]) : Elf::parse(exe_bytes);
     std::vector<GenFile> files;
     GenStats st;
     for (const std::string& arg : overlay_args) {

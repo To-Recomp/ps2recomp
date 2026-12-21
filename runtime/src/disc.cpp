@@ -47,9 +47,9 @@ void Disc::read(std::uint32_t lsn, std::uint32_t count, std::uint8_t* out) {
   file_.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(n) * kSector);
 }
 
-bool Disc::list(const Entry& dir, std::vector<std::pair<std::string, Entry>>& out) {
+bool Disc::list(const Entry& dir, std::uint32_t base, std::vector<std::pair<std::string, Entry>>& out) {
   std::vector<std::uint8_t> data((dir.size + kSector - 1) / kSector * kSector);
-  read(dir.lsn, static_cast<std::uint32_t>(data.size() / kSector), data.data());
+  read(dir.lsn, static_cast<std::uint32_t>(data.size() / kSector), data.data());  // dir.lsn is absolute, the records' are relative to `base`
   std::size_t at = 0;
   while (at < dir.size) {
     const std::uint8_t len = data[at];
@@ -60,7 +60,7 @@ bool Disc::list(const Entry& dir, std::vector<std::pair<std::string, Entry>>& ou
     const std::uint8_t* r = data.data() + at;
     const std::uint8_t nlen = r[32];
     Entry e;
-    e.lsn = le32(r + 2);
+    e.lsn = le32(r + 2) + base;
     e.size = le32(r + 10);
     e.directory = (r[25] & 2) != 0;
     std::string name(reinterpret_cast<const char*>(r + 33), nlen);
@@ -75,14 +75,27 @@ bool Disc::list(const Entry& dir, std::vector<std::pair<std::string, Entry>>& ou
   return true;
 }
 
-bool Disc::find(const std::string& path, Entry& out) {
-  if (!open_) return false;
-  std::string p = path;
-  const auto colon = p.find(':');
-  if (colon != std::string::npos) p.erase(0, colon + 1);
-  const auto semi = p.find(';');
-  if (semi != std::string::npos) p.resize(semi);
-  Entry cur = root_;
+// A CVM archive is a short header ("CVMH") in front of an ISO 9660 volume of its own; the primary volume descriptor sits at the
+// sector 16 of that volume, which tells where the volume starts.
+bool Disc::cvm_root(const Entry& archive, std::uint32_t& base, Entry& root) {
+  std::uint8_t head[kSector];
+  read(archive.lsn, 1, head);
+  if (std::memcmp(head, "CVMH", 4) != 0) return false;
+  for (std::uint32_t k = 16; k < 40; ++k) {
+    std::uint8_t pvd[kSector];
+    read(archive.lsn + k, 1, pvd);
+    if (pvd[0] == 1 && std::memcmp(pvd + 1, "CD001", 5) == 0) {
+      base = archive.lsn + k - 16;
+      root.lsn = le32(pvd + 156 + 2) + base;
+      root.size = le32(pvd + 156 + 10);
+      root.directory = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Disc::find_below(Entry cur, std::uint32_t base, const std::string& p, Entry& out) {
   std::size_t at = 0;
   while (at < p.size()) {
     if (p[at] == '/' || p[at] == '\\') {
@@ -95,7 +108,7 @@ bool Disc::find(const std::string& path, Entry& out) {
     at = end;
     if (!cur.directory) return false;
     std::vector<std::pair<std::string, Entry>> entries;
-    list(cur, entries);
+    list(cur, base, entries);
     bool found = false;
     for (const auto& e : entries) {
       if (e.first == part) {
@@ -107,6 +120,68 @@ bool Disc::find(const std::string& path, Entry& out) {
     if (!found) return false;
   }
   out = cur;
+  return true;
+}
+
+bool Disc::find(const std::string& path, Entry& out) {
+  if (!open_) return false;
+  std::string p = path;
+  std::string inner;
+  const auto bar = p.find('|');
+  if (bar != std::string::npos) {
+    inner = p.substr(bar + 1);
+    p.resize(bar);
+  }
+  const auto colon = p.find(':');
+  if (colon != std::string::npos) p.erase(0, colon + 1);
+  const auto semi = p.find(';');
+  if (semi != std::string::npos) p.resize(semi);
+  Entry cur;
+  if (!find_below(root_, 0, p, cur)) return false;
+  if (bar == std::string::npos) {
+    out = cur;
+    return true;
+  }
+  std::uint32_t base = 0;
+  Entry root;
+  if (!cvm_root(cur, base, root)) return false;
+  std::string q = inner;
+  const auto semi2 = q.find(';');
+  if (semi2 != std::string::npos) q.resize(semi2);
+  return find_below(root, base, q, out);
+}
+
+bool Disc::read_file(const std::string& path, std::vector<std::uint8_t>& out) {
+  Entry e;
+  if (!find(path, e) || e.directory) return false;
+  const std::uint32_t sectors = (e.size + kSector - 1) / kSector;
+  out.assign(static_cast<std::size_t>(sectors) * kSector, 0);
+  read(e.lsn, sectors, out.data());
+  out.resize(e.size);
+  return true;
+}
+
+void Disc::walk(const Entry& dir, std::uint32_t base, const std::string& prefix, std::vector<std::pair<std::string, Entry>>& out) {
+  std::vector<std::pair<std::string, Entry>> entries;
+  list(dir, base, entries);
+  for (const auto& e : entries) {
+    if (e.second.directory) walk(e.second, base, prefix + e.first + "/", out);
+    else out.emplace_back(prefix + e.first, e.second);
+  }
+}
+
+bool Disc::list_tree(const std::string& archive, std::vector<std::pair<std::string, Entry>>& out) {
+  if (!open_) return false;
+  if (archive.empty()) {
+    walk(root_, 0, "", out);
+    return true;
+  }
+  Entry a;
+  if (!find(archive, a)) return false;
+  std::uint32_t base = 0;
+  Entry root;
+  if (!cvm_root(a, base, root)) return false;
+  walk(root, base, "", out);
   return true;
 }
 

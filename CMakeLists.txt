@@ -67,7 +67,7 @@ endif()
 add_executable(ps2-analyze tools/ps2_analyze.cpp)
 target_link_libraries(ps2-analyze PRIVATE ps2recomp)
 add_executable(ps2-gen tools/ps2_gen.cpp)
-target_link_libraries(ps2-gen PRIVATE ps2recomp)
+target_link_libraries(ps2-gen PRIVATE ps2recomp ps2rt)
 
 include(CTest)
 if(BUILD_TESTING)

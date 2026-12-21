@@ -242,6 +242,60 @@ void test_disc() {
   CHECK(!bad.open("this-file-does-not-exist.iso"));
 }
 
+// CRI's CVM archives: a 3-sector header, then an ISO 9660 volume whose sector numbers count from its own start.
+void test_disc_cvm() {
+  std::vector<unsigned char> img(70 * 2048, 0);
+  unsigned char* pvd = &img[16 * 2048];
+  pvd[0] = 1;
+  std::memcpy(pvd + 1, "CD001", 5);
+  std::vector<unsigned char> root(2048, 0);
+  std::size_t at = 0;
+  dir_record(root, at, 20, 2048, true, std::string(1, '\0'));
+  dir_record(root, at, 20, 2048, true, std::string(1, '\1'));
+  dir_record(root, at, 30, 40 * 2048, false, "ARC.CVM;1");
+  std::memcpy(&img[20 * 2048], root.data(), 2048);
+  std::memcpy(pvd + 156, root.data(), 34);
+  // the archive at sector 30: header sectors 30..32, volume from 33 (its sector 16 is 49)
+  std::memcpy(&img[30 * 2048], "CVMH", 4);
+  unsigned char* ipvd = &img[49 * 2048];
+  ipvd[0] = 1;
+  std::memcpy(ipvd + 1, "CD001", 5);
+  std::vector<unsigned char> iroot(2048, 0);
+  at = 0;
+  dir_record(iroot, at, 20, 2048, true, std::string(1, '\0'));
+  dir_record(iroot, at, 20, 2048, true, std::string(1, '\1'));
+  dir_record(iroot, at, 21, 2048, true, "SUB");
+  dir_record(iroot, at, 22, 6, false, "FILE.BIN;1");
+  std::memcpy(&img[53 * 2048], iroot.data(), 2048);  // inner sector 20
+  std::memcpy(ipvd + 156, iroot.data(), 34);
+  std::vector<unsigned char> isub(2048, 0);
+  at = 0;
+  dir_record(isub, at, 21, 2048, true, std::string(1, '\0'));
+  dir_record(isub, at, 20, 2048, true, std::string(1, '\1'));
+  dir_record(isub, at, 23, 3, false, "X.BIN;1");
+  std::memcpy(&img[54 * 2048], isub.data(), 2048);  // inner sector 21
+  std::memcpy(&img[55 * 2048], "inner!", 6);          // inner sector 22
+  std::memcpy(&img[56 * 2048], "abc", 3);             // inner sector 23
+  const char* path = "ps2rt_test_cvm.iso";
+  {
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+  }
+  Disc d;
+  CHECK(d.open(path));
+  Disc::Entry e;
+  CHECK(d.find("cdrom0:\\ARC.CVM;1|/FILE.BIN;1", e) && e.lsn == 55 && e.size == 6);  // absolute sector of the inner file
+  CHECK(d.find("ARC.CVM|SUB/X.BIN", e) && e.lsn == 56 && e.size == 3);
+  CHECK(!d.find("ARC.CVM|SUB/NOPE", e));
+  CHECK(!d.find("README.TXT|X", e));
+  std::vector<unsigned char> bytes;
+  CHECK(d.read_file("ARC.CVM|FILE.BIN", bytes) && bytes.size() == 6 && std::memcmp(bytes.data(), "inner!", 6) == 0);
+  CHECK(d.read_file("ARC.CVM|SUB/X.BIN", bytes) && bytes.size() == 3 && std::memcmp(bytes.data(), "abc", 3) == 0);
+  std::vector<std::pair<std::string, Disc::Entry>> tree;
+  CHECK(d.list_tree("ARC.CVM", tree) && tree.size() == 2);
+  std::remove(path);
+}
+
 
 // The file service of this SDK's libc: requests start with a completion semaphore and the address of a result word and end
 // with a slot index; the answer is the result stored in EE memory, a record in the slot table and command 0x80000011.
@@ -356,6 +410,7 @@ void test_fileio() {
 int main() {
   test_sif_protocol();
   test_disc();
+  test_disc_cvm();
   test_fileio();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

@@ -27,12 +27,22 @@ public:
   };
   // Looks `path` up ("cdrom0:\\DIR\\FILE.EXT;1", "/DIR/FILE.EXT" ...): the device prefix and the version suffix are optional, the
   // comparison ignores case.
+  // A path may continue inside an archive in CRI's CVM format with `|`: "cdrom0:\\TOSROOT.CVM|/R_RD_OV_BTL.BIN;1". The returned lsn is
+  // absolute (readable with read()).
   bool find(const std::string& path, Entry& out);
+  // The whole file at `path` (see find).
+  bool read_file(const std::string& path, std::vector<std::uint8_t>& out);
+  // Every file below the root as "NAME" / "DIR/NAME" paths with their entries, directories first-level only when `archive` is empty;
+  // with a CVM archive path (see find) the files inside it.
+  bool list_tree(const std::string& archive, std::vector<std::pair<std::string, Entry>>& out);
   // The name of the volume (the label), for diagnostics.
   const std::string& label() const { return label_; }
 
 private:
-  bool list(const Entry& dir, std::vector<std::pair<std::string, Entry>>& out);
+  bool list(const Entry& dir, std::uint32_t base, std::vector<std::pair<std::string, Entry>>& out);
+  bool cvm_root(const Entry& archive, std::uint32_t& base, Entry& root);
+  bool find_below(Entry cur, std::uint32_t base, const std::string& path, Entry& out);
+  void walk(const Entry& dir, std::uint32_t base, const std::string& prefix, std::vector<std::pair<std::string, Entry>>& out);
   std::ifstream file_;
   std::mutex mu_;
   bool open_ = false;
