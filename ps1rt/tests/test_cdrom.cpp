@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // CD-ROM controller test on a synthetic disc: a Mode 2 data track (with a licence sector and four XA-ADPCM sectors) and an audio track
 // with a two-second INDEX 00 pregap. The device is driven like the CPU does: register writes/reads through the bus and a cycle counter.
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -550,9 +552,10 @@ void test_iso() {
 }  // namespace
 
 int main() {
-  char tmpl[] = "/tmp/ps1rt_cdrom_XXXXXX";
-  if (!mkdtemp(tmpl)) return 2;
-  g_dir = tmpl;
+  std::error_code ec;
+  const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) / ("ps1rt_cdrom_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  if (ec || !std::filesystem::create_directories(dir, ec)) return 2;
+  g_dir = dir.string();
   build_disc();
   test_decoder();
   test_registers_and_commands();
@@ -560,8 +563,7 @@ int main() {
   test_xa();
   test_cdda();
   test_iso();
-  std::string cleanup = "rm -rf " + g_dir;
-  if (std::system(cleanup.c_str()) != 0) {}
+  std::filesystem::remove_all(g_dir, ec);
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

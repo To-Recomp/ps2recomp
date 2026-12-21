@@ -64,7 +64,6 @@ KernelState::KernelState(Machine& machine) : m(machine) {
   register_stubs();
   register_libc();
   register_card();
-  extern void register_core(KernelState&);
   register_core(*this);
 }
 
