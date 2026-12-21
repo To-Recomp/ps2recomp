@@ -24,17 +24,17 @@ inline u32 slt(u32 a, u32 b) { return static_cast<s32>(a) < static_cast<s32>(b);
 inline u32 sltu(u32 a, u32 b) { return a < b; }
 inline u32 sra(u32 a, u32 sa) { return static_cast<u32>(static_cast<s32>(a) >> (sa & 31)); }
 inline u32 rotr(u32 a, u32 sa) { sa &= 31; return sa ? (a >> sa) | (a << (32 - sa)) : a; }
-inline u32 clz(u32 a) { return a ? static_cast<u32>(__builtin_clz(a)) : 32u; }
+inline u32 clz(u32 a) { return a ? clz_nonzero(a) : 32u; }
 inline u32 clo(u32 a) { return clz(~a); }
 inline u32 seb(u32 a) { return static_cast<u32>(static_cast<s32>(static_cast<s8>(a))); }
 inline u32 seh(u32 a) { return static_cast<u32>(static_cast<s32>(static_cast<s16>(a))); }
 inline u32 wsbh(u32 a) { return ((a & 0x00ff00ffu) << 8) | ((a >> 8) & 0x00ff00ffu); }
-inline u32 wsbw(u32 a) { return __builtin_bswap32(a); }
+inline u32 wsbw(u32 a) { return bswap32(a); }
 inline u32 bitrev(u32 a) {
   a = ((a >> 1) & 0x55555555u) | ((a & 0x55555555u) << 1);
   a = ((a >> 2) & 0x33333333u) | ((a & 0x33333333u) << 2);
   a = ((a >> 4) & 0x0f0f0f0fu) | ((a & 0x0f0f0f0fu) << 4);
-  return __builtin_bswap32(a);
+  return bswap32(a);
 }
 inline u32 smax(u32 a, u32 b) { return static_cast<s32>(a) > static_cast<s32>(b) ? a : b; }
 inline u32 smin(u32 a, u32 b) { return static_cast<s32>(a) < static_cast<s32>(b) ? a : b; }

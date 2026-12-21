@@ -213,7 +213,7 @@ void interpret(Cpu& c, u32 entry) {
     tick(c, 1);
     ++g_interpreted_instructions;
     const Insn i{rd32(c, pc)};
-    if (__builtin_expect(g_pc_trace != nullptr, 0)) {
+    if (PSPRT_UNLIKELY(g_pc_trace != nullptr)) {
       PcSnapshot s;
       s.pc = pc;
       std::memcpy(s.r, c.r, sizeof s.r);

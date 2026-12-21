@@ -115,8 +115,8 @@ void import_call(Cpu& c, u32 index) {
     c.r[2] = 0;
   }
   if (trace) std::fprintf(stderr, "[hle]   -> %08x\n", c.r[2]);
-  if (__builtin_expect(c.m.need_resched, 0)) c.m.preempt_check();
-  if (__builtin_expect(*c.clock >= *c.next_event, 0)) service(c);
+  if (PSPRT_UNLIKELY(c.m.need_resched)) c.m.preempt_check();
+  if (PSPRT_UNLIKELY(*c.clock >= *c.next_event)) service(c);
 }
 
 void print_hle_stats() {

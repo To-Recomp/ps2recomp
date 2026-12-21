@@ -61,7 +61,7 @@ template <class T> inline void store(u8* p, T v) { std::memcpy(p, &v, sizeof v);
 #define PSPRT_RD(NAME, T, SIZE)                                                                            \
   inline T NAME(Cpu& c, u32 a) {                                                                           \
     const u32 p = detail::phys(a);                                                                         \
-    if (__builtin_expect(p - kRamBase < kRamSize, 1)) return detail::load<T>(c.ram + (p - kRamBase));      \
+    if (PSPRT_LIKELY(p - kRamBase < kRamSize)) return detail::load<T>(c.ram + (p - kRamBase));      \
     if (p - kVramBase < 0x00800000u) return detail::load<T>(c.vram + (p & (kVramSize - 1)));               \
     return static_cast<T>(bus_read(c, a, SIZE));                                                           \
   }
@@ -77,7 +77,7 @@ struct PcSnapshot { u32 pc, r[32]; };
 extern std::vector<PcSnapshot>* g_block_trace;  // block entries (and registers) of generated code built with `psp-gen --trace-blocks`
 extern std::vector<PcSnapshot>* g_pc_trace;     // every instruction (and registers) the interpreter runs
 inline void trace_block(const Cpu& c, u32 pc) {
-  if (__builtin_expect(g_block_trace != nullptr, 0)) {
+  if (PSPRT_UNLIKELY(g_block_trace != nullptr)) {
     PcSnapshot s;
     s.pc = pc;
     std::memcpy(s.r, c.r, sizeof s.r);
@@ -88,8 +88,8 @@ inline void trace_block(const Cpu& c, u32 pc) {
 #define PSPRT_WR(NAME, T, SIZE)                                                                            \
   inline void NAME(Cpu& c, u32 a, T v) {                                                                   \
     const u32 p = detail::phys(a);                                                                         \
-    if (__builtin_expect(p - kRamBase < kRamSize, 1)) {                                                    \
-      if (__builtin_expect(g_store_trace != nullptr, 0)) g_store_trace->push_back({a, static_cast<u32>(v), SIZE}); \
+    if (PSPRT_LIKELY(p - kRamBase < kRamSize)) {                                                    \
+      if (PSPRT_UNLIKELY(g_store_trace != nullptr)) g_store_trace->push_back({a, static_cast<u32>(v), SIZE}); \
       detail::store<T>(c.ram + (p - kRamBase), v);                                                         \
       return;                                                                                              \
     }                                                                                                      \
@@ -107,7 +107,7 @@ PSPRT_WR(wr32, u32, 4)
 void service(Cpu& c);
 inline void tick(Cpu& c, u32 instructions) {
   *c.clock += instructions;
-  if (__builtin_expect(*c.clock >= *c.next_event, 0)) service(c);
+  if (PSPRT_UNLIKELY(*c.clock >= *c.next_event)) service(c);
 }
 
 }  // namespace psprt
