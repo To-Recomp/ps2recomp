@@ -737,6 +737,7 @@ void test_display(Fixture& f) {
   f.gp1(0x08000000 | 1 | 4 | 0x20);
   CHECK(f.g.display(img, w, h));
   CHECK_EQ(h, 480);
+  std::fputs("png step 12\n", stderr);
   f.gp1(0x03000001);
   CHECK(!f.g.display(img, w, h));
 }
@@ -823,11 +824,15 @@ void test_png(Fixture& f) {
   std::ifstream in2(tmp_path("ps1rt_gpu_test_vram.png"), std::ios::binary);
   std::vector<unsigned char> b2((std::istreambuf_iterator<char>(in2)), std::istreambuf_iterator<char>());
   std::fputs("png step 4\n", stderr);
+  std::fprintf(stderr, "vram png %zu bytes\n", b2.size());
   CHECK_EQ(be32(b2, 16), 1024);
+  std::fputs("png step 10\n", stderr);
   CHECK_EQ(be32(b2, 20), 512);
+  std::fputs("png step 11\n", stderr);
   std::filesystem::remove(tmp_path("ps1rt_gpu_test_vram.png"));
   // Disabled display: nothing to save
   f.gp1(0x03000001);
+  std::fputs("png step 13\n", stderr);
   CHECK(!f.g.save_png(tmp_path("ps1rt_gpu_test_none.png")));
 }
 
