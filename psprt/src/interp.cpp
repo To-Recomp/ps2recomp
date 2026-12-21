@@ -203,12 +203,15 @@ bool cond_of(Cpu& c, const Insn& i) {
 
 }  // namespace
 
+u64 g_interpreted_instructions = 0;
+
 void interpret(Cpu& c, u32 entry) {
   const u32 ra_entry = c.r[31];
   u32 pc = entry;
   for (;;) {
     if (c.m.quitting) throw GameQuit{};
     tick(c, 1);
+    ++g_interpreted_instructions;
     const Insn i{rd32(c, pc)};
     if (__builtin_expect(g_pc_trace != nullptr, 0)) {
       PcSnapshot s;

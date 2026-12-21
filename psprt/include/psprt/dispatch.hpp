@@ -38,5 +38,6 @@ void call(Cpu& c, u32 addr);
 // The interpreter: runs the code at `entry` that no generated function covers, as a callee of the current caller: executes until a jump through
 // `ra` to the value `ra` held at entry (the return), then returns. Calls to addresses with generated code go through call().
 void interpret(Cpu& c, u32 entry);
+extern u64 g_interpreted_instructions;  // how many instructions the interpreter has run (statistics)
 
 }  // namespace psprt

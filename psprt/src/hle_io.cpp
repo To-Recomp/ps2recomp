@@ -38,10 +38,14 @@ bool resolve(Machine& m, const std::string& path, bool& on_disc, std::string& ou
   return false;
 }
 
+// Descriptors count up and are not reused soon: threads keep them across the opening and closing of other files.
 u32 new_fd(Machine& m) {
-  u32 fd = 3;
-  while (m.files.count(fd)) ++fd;
-  return fd;
+  static u32 next = 3;
+  for (;;) {
+    const u32 fd = next++;
+    if (next > 0x7fffffffu) next = 3;
+    if (!m.files.count(fd)) return fd;
+  }
 }
 
 s32 do_open(Machine& m, const std::string& path, u32 flags) {
@@ -223,7 +227,7 @@ void collect(Cpu& c, bool poll) {
   Machine& m = M(c);
   File* f = file_of(m, ARG(0));
   if (!f) { RETV(kErrIoBadFd); return; }
-  if (!f->async_pending) { RETV(poll ? 1u : 0x80020327u); return; }  // nothing to collect
+  if (!f->async_pending) { RETV(0x80020327u); return; }  // SCE_KERNEL_ERROR_NOASYNC: nothing to collect (a poll answers 1 only while an operation runs)
   if (ARG(1)) {
     m.wr32g(ARG(1), static_cast<u32>(f->async_result));
     m.wr32g(ARG(1) + 4, static_cast<u32>(static_cast<u64>(f->async_result) >> 32));

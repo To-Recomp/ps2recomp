@@ -26,6 +26,7 @@ struct Bound {
 std::vector<Bound> g_bound;
 std::unordered_map<u32, u32> g_stub_index;  // stub address -> index into g_bound
 bool g_trace_hle = false;
+u64 g_trace_from = 0;
 std::vector<HleEntry>& hle_entries() {
   static std::vector<HleEntry> e;
   return e;
@@ -71,6 +72,7 @@ const HleEntry* hle_find_nid(const std::string& library, u32 nid) {
 void bind_imports(Machine& m, const ModuleDesc& module) {
   (void)m;
   g_trace_hle = std::getenv("PSPRT_TRACE_HLE") != nullptr;
+  if (const char* f = std::getenv("PSPRT_TRACE_FROM")) g_trace_from = std::strtoull(f, nullptr, 10);
   g_bound.assign(module.import_count, Bound{});
   g_stub_index.clear();
   unsigned missing = 0;
@@ -102,8 +104,9 @@ void import_call(Cpu& c, u32 index) {
   Bound& b = g_bound[index];
   ++b.calls;
   *c.clock += 60;  // a system call costs something: busy loops that poll the kernel must advance time
-  if (g_trace_hle)
-    std::fprintf(stderr, "[hle] %s:%s(%08x, %08x, %08x, %08x) thread %s\n", b.library.c_str(), b.name.c_str(), c.r[4], c.r[5], c.r[6], c.r[7],
+  const bool trace = g_trace_hle && c.m.frames_shown >= g_trace_from;
+  if (trace)
+    std::fprintf(stderr, "[hle] f%llu %s:%s(%08x, %08x, %08x, %08x) thread %s\n", static_cast<unsigned long long>(c.m.frames_shown), b.library.c_str(), b.name.c_str(), c.r[4], c.r[5], c.r[6], c.r[7],
                  c.th ? c.th->name.c_str() : "?");
   if (b.fn) {
     b.fn(c);
@@ -111,7 +114,7 @@ void import_call(Cpu& c, u32 index) {
     c.m.unimplemented("import " + b.library + ":" + (b.name.empty() ? "nid" : b.name));
     c.r[2] = 0;
   }
-  if (g_trace_hle) std::fprintf(stderr, "[hle]   -> %08x\n", c.r[2]);
+  if (trace) std::fprintf(stderr, "[hle]   -> %08x\n", c.r[2]);
   if (__builtin_expect(c.m.need_resched, 0)) c.m.preempt_check();
   if (__builtin_expect(*c.clock >= *c.next_event, 0)) service(c);
 }
