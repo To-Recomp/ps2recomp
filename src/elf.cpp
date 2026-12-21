@@ -111,3 +111,29 @@ bool Elf::code_range(std::uint32_t& lo, std::uint32_t& hi) const {
 }
 
 }  // namespace ps2recomp
+
+namespace ps2recomp {
+
+Elf Elf::from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, std::uint32_t entry, std::uint32_t text_size) {
+  if (bytes.empty() || bytes.size() > 0x10000000u) throw Error("overlay image has an unusable size");
+  Elf e;
+  e.entry_ = entry;
+  e.flags_ = 0x20924000;
+  const std::uint32_t size = static_cast<std::uint32_t>(bytes.size());
+  text_size = std::min(text_size, size) & ~3u;
+  auto add = [&](std::uint32_t from, std::uint32_t to, std::uint32_t flags) {
+    if (to <= from) return;
+    Segment s;
+    s.vaddr = vaddr + from;
+    s.mem_size = to - from;
+    s.file_size = s.mem_size;
+    s.flags = flags;
+    s.data.assign(bytes.begin() + from, bytes.begin() + to);
+    e.segments_.push_back(std::move(s));
+  };
+  add(0, text_size, 5);  // PF_R | PF_X
+  add(text_size, size, 6);  // PF_R | PF_W
+  return e;
+}
+
+}  // namespace ps2recomp

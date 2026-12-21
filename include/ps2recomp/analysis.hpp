@@ -44,6 +44,11 @@ struct Analysis {
 // A last pass looks for prologues (`addiu sp,sp,-N`) that nothing reaches (functions called through
 // vtables or tables built at run time) inside the span covered by the code found so far; such a candidate
 // is kept only when everything reachable from it decodes as valid instructions.
-Analysis analyze(const Elf& elf);
+struct AnalysisOptions {
+  // The executable range holds only code (an overlay's text): functions are looked for in all of it, not only in the part the entry
+  // point reaches, and the sweep covers it entirely. For a program the range after the reached code is data that merely decodes.
+  bool whole_code_range = false;
+};
+Analysis analyze(const Elf& elf, const AnalysisOptions& options = {});
 
 }  // namespace ps2recomp

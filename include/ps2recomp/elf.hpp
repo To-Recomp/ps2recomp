@@ -29,6 +29,9 @@ class Elf {
 public:
   static Elf parse(const std::vector<std::uint8_t>& bytes);
   static Elf load(const std::string& path);
+  // A code image without an ELF around it (an overlay): one readable, executable segment at `vaddr`.
+  // The first `text_size` bytes are code, the rest is data.
+  static Elf from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, std::uint32_t entry, std::uint32_t text_size);
 
   std::uint32_t entry() const { return entry_; }
   std::uint32_t flags() const { return flags_; }  // e_flags; the R5900 sets 0x20924000 (MIPS III, "5900")

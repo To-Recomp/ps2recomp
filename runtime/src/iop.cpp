@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/iop.hpp"
+#include "ps2rt/iop_runtime.hpp"
 
 #include <algorithm>
 #include <cstdarg>
@@ -43,6 +44,8 @@ Iop::Iop(Memory& ee, Disc* disc) : ee_(ee), disc_(disc), ram_(kRamSize), heap_ne
   install_default_services(*this);
 }
 
+Iop::~Iop() = default;
+
 void Iop::log(const char* fmt, ...) {
   if (!log_) return;
   va_list ap;
@@ -58,7 +61,12 @@ std::string Iop::describe() {
   char line[200];
   std::snprintf(line, sizeof line, "iop: %zu packets waiting for the EE (buffer 0x%08x, first byte %u), %zu events, SMFLAG 0x%x\n", out_.size(), ee_cmdbuf_,
                 ee_cmdbuf_ ? ee_.rd<u8>(ee_cmdbuf_) : 0u, events_.size(), regs_[4]);
-  return line;
+  std::string out = line;
+  if (rt_) {
+    out += rt_->describe();
+    if (spu_port_) out += "spu2: " + spu_port_->describe() + "\n";
+  }
+  return out;
 }
 
 u8* Iop::ram(u32 addr, u32 len) {
@@ -196,6 +204,7 @@ void Iop::sif_set_dma(Cpu& c) {
     const u32 at = dest & (kRamSize - 1);
     const u32 n = std::min(size, kRamSize - at);
     std::memcpy(ram_.data() + at, data.data(), n);
+    cmd_dest_ = at;
     if (attr & kDmaIntO) handle_command(data.data(), size);
   }
   ret(c, ++dma_id_);
@@ -228,6 +237,7 @@ void Iop::handle_command(const u8* pkt, u32 size) {
       rpc_call(pkt);
       break;
     default:
+      if (rt_ && rt_->sif_command(cid, cmd_dest_)) break;  // a handler a module of the program registered
       log("unhandled SIF command 0x%08x (opt %u, %u bytes)", cid, opt, size);
       break;
   }
@@ -241,6 +251,18 @@ void Iop::reset(const u8* pkt) {
   out_.clear();
   events_.clear();
   modules_.clear();
+  // Everything the program's IOP modules did is gone with the IOP's memory; the servers they registered stop answering.
+  rt_.reset();
+  pending_.clear();
+  for (Server& sv : servers_) {
+    if (sv.cpu) {
+      sv.cpu = false;
+      sv.sid = 0xFFFFFFFFu;
+      sv.fn = nullptr;
+    }
+  }
+  heap_next_ = kHeapLo;
+  last_run_ns_ = 0;
   regs_[4] = 0;
   schedule(30000000, [this] {
     regs_[2] = kCmdBuf;
@@ -253,7 +275,7 @@ void Iop::reset(const u8* pkt) {
 void Iop::rpc_bind(const u8* pkt) {
   const u32 sid = rd32(pkt, 32);
   Server* s = find_server(sid);
-  if (!s && (sid >> 16) != 0x8000) {  // Sony's servers are 0x8000xxxx; the rest belong to the program's own IOP modules, which cannot run: they answer with zeros
+  if (!s && !cpu_enabled_ && (sid >> 16) != 0x8000) {  // Sony's servers are 0x8000xxxx; the rest belong to the program's own IOP modules, which cannot run: they answer with zeros
     std::fprintf(stderr, "[iop] the program binds 0x%08x, a server of its own IOP modules: calls to it are logged and answered with zeros\n", sid);
     add_service_locked(sid, [handles = u32(0)](Iop& iop, RpcCall& c) mutable {
       u32 w[4] = {};
@@ -291,6 +313,20 @@ void Iop::rpc_call(const u8* pkt) {
   call.fno = rd32(pkt, 32);
   const u32 ssize = rd32(pkt, 36), recvbuf = rd32(pkt, 40), rsize = rd32(pkt, 44), rmode = rd32(pkt, 48);
   Server* s = server_from_sd(rd32(pkt, 52));
+  PendingRpc pr{rec_id, pkt_addr, rpc_id, cd, recvbuf, rsize, rmode, s ? sd_of(*s) : 0};
+  call.token = next_token_++;
+  if (s && s->cpu && rt_) {  // the module's own thread runs the server function; the answer comes through finish_rpc
+    pending_[call.token] = pr;
+    log("rpc call (module): server 0x%08x fno %u ssize %u rsize %u rmode %u", s->sid, call.fno, ssize, rsize, rmode);
+    IopRuntime::RpcRequest req;
+    req.sid = s->sid;
+    req.fno = call.fno;
+    req.ssize = ssize;
+    req.rsize = rsize;
+    req.token = call.token;
+    if (!rt_->rpc_enqueue(req)) finish_rpc(call.token, std::vector<u8>(rsize, 0));
+    return;
+  }
   if (s) {
     call.sid = s->sid;
     if (const u8* in = ram(s->buf, std::min(ssize, kServerStride))) call.send.assign(in, in + std::min(ssize, kServerStride));
@@ -302,15 +338,24 @@ void Iop::rpc_call(const u8* pkt) {
     log("call %u on an unbound server (client 0x%08x, sd 0x%08x, %u bytes sent, %u expected)", call.fno, cd, rd32(pkt, 52), ssize, rsize);
   }
   log("rpc call: server 0x%08x fno %u ssize %u rsize %u rmode %u recvbuf 0x%08x cd 0x%08x", call.sid, call.fno, ssize, rsize, rmode, recvbuf, cd);
+  if (call.deferred) {
+    pending_[call.token] = pr;
+    deferred_delay_[call.token] = call.delay_ns;
+    return;
+  }
+  complete_rpc(pr, std::move(call.recv), call.delay_ns);
+}
+
+void Iop::complete_rpc(const PendingRpc& pr, std::vector<u8> reply, u64 delay_ns) {
   std::vector<u8> end(48);
-  put32(end, 0, rec_id);
-  put32(end, 4, pkt_addr);
-  put32(end, 8, rpc_id);
-  put32(end, 12, cd);
+  put32(end, 0, pr.rec_id);
+  put32(end, 4, pr.pkt_addr);
+  put32(end, 8, pr.rpc_id);
+  put32(end, 12, pr.cd);
   put32(end, 16, kCidRpcCall);
-  put32(end, 20, s ? sd_of(*s) : 0);
-  std::vector<u8> reply = std::move(call.recv);
-  schedule(call.delay_ns, [this, reply, recvbuf, pkt_addr, rmode, end] {
+  put32(end, 20, pr.sd);
+  const u32 recvbuf = pr.recvbuf, pkt_addr = pr.pkt_addr, rmode = pr.rmode;
+  schedule(delay_ns, [this, reply = std::move(reply), recvbuf, pkt_addr, rmode, end] {
     if (!reply.empty() && recvbuf) std::memcpy(ee_.ptr(recvbuf, static_cast<std::size_t>(reply.size())), reply.data(), reply.size());
     if (rmode) {
       post_command(kCidRpcEnd, end);
@@ -322,7 +367,94 @@ void Iop::rpc_call(const u8* pkt) {
   });
 }
 
+void Iop::finish_rpc(u64 token, std::vector<u8> reply, u64 delay_ns) {
+  auto it = pending_.find(token);
+  if (it == pending_.end()) return;
+  const PendingRpc pr = it->second;
+  pending_.erase(it);
+  auto d = deferred_delay_.find(token);
+  if (d != deferred_delay_.end()) {
+    delay_ns = d->second;
+    deferred_delay_.erase(d);
+  }
+  reply.resize(pr.rsize, 0);
+  complete_rpc(pr, std::move(reply), delay_ns);
+}
+
+// ---- the IOP processor ----------------------------------------------------------------------------------------------------
+
+void Iop::ensure_runtime() {
+  if (rt_) return;
+  rt_ = std::make_unique<IopRuntime>(*this);
+  rt_->on_rpc_registered = [this](u32 sid, u32 buf, u32 cbuf) { register_cpu_server(sid, buf, cbuf); };
+  rt_->on_rpc_done = [this](u64 token, std::vector<u8> reply) { finish_rpc(token, std::move(reply)); };
+  if (spu_port_) rt_->set_spu2(spu_port_);
+  rt_->set_trace_calls(cpu_trace_);
+  last_run_ns_ = now_ns();
+}
+
+void Iop::register_cpu_server(u32 sid, u32 buf, u32 cbuf) {
+  Server* s = find_server(sid);
+  if (!s) {
+    servers_.push_back({sid, nullptr, buf, cbuf, true});
+    s = &servers_.back();
+  }
+  s->fn = nullptr;
+  s->buf = buf;
+  s->cbuf = cbuf;
+  s->cpu = true;
+  log("module registered SIF RPC server 0x%08x (buffer 0x%08x)", sid, buf);
+}
+
+void Iop::set_cpu_trace(bool on) {
+  cpu_trace_ = on;
+  if (rt_) rt_->set_trace_calls(on);
+}
+
+void Iop::set_spu2(Spu2* spu) {
+  spu_owned_ = make_spu2_adapter(spu);
+  set_spu2_port(spu_owned_.get());
+}
+
+void Iop::set_spu2_port(Spu2Port* port) {
+  spu_port_ = port;
+  if (rt_) rt_->set_spu2(port);
+}
+
+bool Iop::start_cpu_module(const std::string& label, const u8* elf, std::size_t size, const std::vector<u8>& args, u64 token) {
+  if (!cpu_enabled_) return false;
+  IrxInfo info;
+  std::string err;
+  if (!irx_parse(elf, size, info, err)) return false;
+  if (IopRuntime::is_stock_module(info.name)) {
+    log("module %s is provided natively; not run", info.name.c_str());
+    return false;
+  }
+  ensure_runtime();
+  const bool ok = rt_->load_module(elf, size, label, args, [this, token](s32 id, s32 result) {
+    std::vector<u8> reply(8);
+    put32(reply, 0, static_cast<u32>(id));
+    put32(reply, 4, static_cast<u32>(result));
+    finish_rpc(token, std::move(reply));
+  }, err);
+  if (!ok) std::fprintf(stderr, "[iop] cannot load module %s: %s\n", info.name.c_str(), err.c_str());
+  return ok;
+}
+
 u64 Iop::tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
+  u64 cpu_wake = ~0ull;
+  if (cpu_enabled_ && (rt_ || spu_port_)) {
+    // Emulated IOP time follows the timeline (capped, so a long stall of the EE does not turn into minutes of emulation).
+    const u64 elapsed = now > last_run_ns_ ? std::min<u64>(now - last_run_ns_, 50000000) : 0;
+    last_run_ns_ = now;
+    if (elapsed) {
+      if (rt_) rt_->run(elapsed);
+      if (spu_port_) spu_port_->run(elapsed);
+    }
+    if (rt_ && rt_->busy()) cpu_wake = now + 1000000;
+    else if (rt_) cpu_wake = std::min<u64>(rt_->next_wake_ns() == ~0ull ? ~0ull : now + rt_->next_wake_ns(), now + 4000000);
+    else cpu_wake = now + 4000000;
+  }
   for (;;) {
     auto it = std::min_element(events_.begin(), events_.end(), [](const Event& a, const Event& b) {
       return a.due != b.due ? a.due < b.due : a.seq < b.seq;
@@ -332,7 +464,7 @@ u64 Iop::tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
     events_.erase(it);
     fn();
   }
-  u64 next = ~0ull;
+  u64 next = cpu_wake;
   for (const auto& e : events_) next = std::min(next, e.due);
   if (!out_.empty() && ee_cmdbuf_) {
     const u8 busy = ee_.rd<u8>(ee_cmdbuf_);

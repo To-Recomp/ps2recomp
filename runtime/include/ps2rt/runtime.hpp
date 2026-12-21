@@ -24,6 +24,8 @@ extern bool trace_enabled;
 void trace_watch(u32 function);
 void trace_enter(Cpu& c, u32 function);
 std::vector<TraceEntry> trace_dump();  // oldest first
+// With tracing on, every function is also recorded the first time it is entered: the order in which a program meets its code.
+std::vector<TraceEntry> trace_first_calls();
 
 using Func = void (*)(Cpu&);
 
@@ -36,6 +38,22 @@ struct FuncEntry {
 void register_functions(const FuncEntry* table, std::size_t count);
 // The function that starts exactly at `addr`, or nullptr.
 Func find_function(u32 addr);
+
+// Code that is loaded after start-up (overlays): its functions are registered with the contents of the file they were generated from
+// (size and 64-bit FNV-1a hash). A call to an address inside an overlay's range runs the overlay's function once the memory there holds
+// exactly that file; loading something else over it (a disc read, a transfer from the IOP) makes it unknown until the memory matches
+// again. Several overlays may share one address range, only the one that matches is active.
+struct OverlayInfo {
+  const char* name;
+  u32 base;
+  u32 size;
+  u64 hash;
+};
+void register_overlay(const OverlayInfo& info, const FuncEntry* table, std::size_t count);
+// Memory in [lo, hi) was overwritten by something other than the program's own stores.
+void invalidate_overlays(u32 lo, u32 hi);
+// FNV-1a over `size` bytes: what the generator stores in OverlayInfo::hash.
+u64 overlay_hash(const u8* data, std::size_t size);
 
 // Calls of recompiled code that the generator could not bind to a function: jalr, jr through a register, a branch out of
 // the function. All three run the function at `addr` and fault when there is none.

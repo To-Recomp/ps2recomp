@@ -5,8 +5,9 @@
 // DMA and this class answers with the packets the real IOP would send, a short time later, through the EE's own command
 // buffer and the SIF0 interrupt.
 //
-// Programs may also upload their own IOP modules (IRX files, MIPS code for the IOP). These cannot run; the RPC servers they
-// would register are only available when this class provides them, otherwise binding to them never succeeds (reported once).
+// Programs may also upload their own IOP modules (IRX files, MIPS code for the IOP). With the IOP processor enabled
+// (set_cpu_enabled, see iop_runtime.hpp) those run on an emulated R3000A and the RPC servers they register are served by their
+// code; without it they cannot run, and binding to servers only they would provide never succeeds (reported once).
 #pragma once
 
 #include <atomic>
@@ -24,6 +25,10 @@
 
 namespace ps2rt {
 
+class IopRuntime;
+class Spu2;      // spu2.hpp
+class Spu2Port;  // iop_cpu.hpp
+
 // One RPC from the EE to a server. `send` holds the bytes the EE sent; `recv` is zero-filled to the size the EE asked for and
 // is copied back when the call completes `delay_ns` later (a service that moves data on its own writes the EE's memory).
 struct RpcCall {
@@ -32,6 +37,9 @@ struct RpcCall {
   std::vector<u8> send;
   std::vector<u8> recv;
   u64 delay_ns = 20000;
+  // A service that cannot answer at once sets `deferred` and later calls Iop::finish_rpc(token, reply); `token` identifies the call.
+  u64 token = 0;
+  bool deferred = false;
 };
 
 // What the player holds on the first controller; the window front-end writes it, the pad server publishes it. Buttons are active
@@ -49,6 +57,7 @@ public:
   static constexpr u32 kRamSize = 2u << 20;
 
   Iop(Memory& ee, Disc* disc);
+  ~Iop();
   // Takes over the SIF system calls and the kernel's timeline. Call before Kernel::run.
   void attach(Kernel& kernel);
 
@@ -75,6 +84,22 @@ public:
   u32 sbus_read(u32 offset);
   void sbus_write(u32 offset, u32 value);
 
+  // ---- the IOP processor (iop_runtime.hpp) ----
+  // Enables running the program's own IRX modules. Off by default: modules are then only recorded by name.
+  void set_cpu_enabled(bool on) { cpu_enabled_ = on; }
+  bool cpu_enabled() const { return cpu_enabled_; }
+  void set_cpu_trace(bool on);  // log every kernel call the modules make (stderr)
+  // The SPU2 chip the IOP's hardware window and DMA channels talk to (null: registers read 0, DMA completes without effect).
+  void set_spu2(Spu2* spu);
+  void set_spu2_port(Spu2Port* port);
+  IopRuntime* runtime() { return rt_.get(); }
+  // Loads the IRX image `elf` (size bytes) and starts it on the IOP processor. Returns false when the module is one whose services
+  // this class provides natively (or the image is no IRX): the caller then handles it as before. Otherwise the reply of RPC
+  // `token` (module id and start result) is sent when the module's start function returns.
+  bool start_cpu_module(const std::string& label, const u8* elf, std::size_t size, const std::vector<u8>& args, u64 token);
+  // Completes an RPC that a service deferred (call with the IOP lock held: from services and from the device tick).
+  void finish_rpc(u64 token, std::vector<u8> reply, u64 delay_ns = 20000);
+
   // Module names the program loaded (LoadModule), in order; for diagnostics.
   const std::vector<std::string>& modules() const { return modules_; }
   u32 add_module(const std::string& name) {
@@ -92,6 +117,10 @@ private:
     u32 sid;
     Service fn;
     u32 buf, cbuf;
+    bool cpu = false;  // served by a module running on the IOP processor
+  };
+  struct PendingRpc {
+    u32 rec_id, pkt_addr, rpc_id, cd, recvbuf, rsize, rmode, sd;
   };
 
   void sif_set_dma(Cpu& c);
@@ -101,6 +130,9 @@ private:
   void rpc_bind(const u8* pkt);
   void rpc_call(const u8* pkt);
   void reset(const u8* pkt);
+  void ensure_runtime();
+  void register_cpu_server(u32 sid, u32 buf, u32 cbuf);
+  void complete_rpc(const PendingRpc& pr, std::vector<u8> reply, u64 delay_ns);
   u64 tick(u64 now, std::vector<std::pair<int, u32>>& raised);
   void add_service_locked(u32 sid, Service service);
   Server* find_server(u32 sid);
@@ -123,7 +155,17 @@ private:
   std::vector<Server> servers_;
   std::vector<u32> missing_;
   std::vector<std::string> modules_;
+  std::unique_ptr<IopRuntime> rt_;
+  bool cpu_enabled_ = false;
+  Spu2Port* spu_port_ = nullptr;
+  std::unique_ptr<Spu2Port> spu_owned_;
+  std::map<u64, PendingRpc> pending_;
+  std::map<u64, u64> deferred_delay_;
+  u64 next_token_ = 1;
+  u64 last_run_ns_ = 0;
+  u32 cmd_dest_ = 0;  // IOP address the SIF command being handled was DMA'd to
   bool log_ = false;
+  bool cpu_trace_ = false;
   bool raise_pending_ = false;
   PadInput pad_input_;
 };

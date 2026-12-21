@@ -55,16 +55,19 @@ struct Ctx {
 
   // A frameless function that only a pointer reaches: it starts right after a `jr ra` and its delay slot or after alignment
   // padding, and its first instruction is valid. Whether the rest decodes is checked when it is walked (see walk()).
+  // A function ends with a `jr ra` or an unconditional `j` (a tail call) and its delay slot.
+  static bool ends_function(std::uint32_t w) { return w == 0x03e00008u || (w >> 26) == 2; }
+
   bool is_boundary(std::uint32_t a) const {
     std::uint32_t prev, ret;
-    return a >= lo + 8 && elf.word(a - 4, prev) && elf.word(a - 8, ret) && (prev == 0 || ret == 0x03e00008u);
+    return a >= lo + 8 && elf.word(a - 4, prev) && elf.word(a - 8, ret) && (prev == 0 || ends_function(ret));
   }
 
   bool looks_like_leaf(std::uint32_t a) {
     if (!in_code(a) || a < lo + 8) return false;
     std::uint32_t first, prev, ret;
     if (!elf.word(a, first) || first == 0 || !elf.word(a - 4, prev) || !elf.word(a - 8, ret)) return false;
-    if (prev != 0 && ret != 0x03e00008u) return false;  // after alignment padding, or right after a return and its delay slot
+    if (prev != 0 && !ends_function(ret)) return false;  // after alignment padding, or right after a return and its delay slot
     // Straight ahead, nothing but valid instructions that no function owns until a `jr ra`: data seldom does that.
     for (std::uint32_t p = a; p < a + 4 * 256 && in_code(p); p += 4) {
       Insn i;
@@ -246,7 +249,7 @@ struct Ctx {
 
 }  // namespace
 
-Analysis analyze(const Elf& elf) {
+Analysis analyze(const Elf& elf, const AnalysisOptions& options) {
   Analysis out;
   Ctx c{elf, out, 0, 0, {}, {}, {}, {}, {}};
   if (!elf.code_range(c.lo, c.hi)) return out;
@@ -269,7 +272,7 @@ Analysis analyze(const Elf& elf) {
   std::uint32_t reliable_hi = 0;
   for (const auto& [e, f] : out.functions) reliable_hi = std::max(reliable_hi, f.end);
   const std::uint32_t scan_hi = c.hi;  // data tables can lie anywhere in the file-backed bytes
-  c.hi = std::min(c.hi, reliable_hi);
+  if (!options.whole_code_range) c.hi = std::min(c.hi, reliable_hi);
 
   // Guessed seeds, to a fixpoint: constants and data words that point at a function-looking address.
   for (int round = 0; round < 8; ++round) {
@@ -306,9 +309,13 @@ Analysis analyze(const Elf& elf) {
 
   // Sweep: unreached prologues inside the span of what was found.
   if (!out.functions.empty()) {
-    const std::uint32_t span_lo = out.functions.begin()->first;
+    std::uint32_t span_lo = out.functions.begin()->first;
     std::uint32_t span_hi = 0;
     for (const auto& [e, f] : out.functions) span_hi = std::max(span_hi, f.end);
+    if (options.whole_code_range) {
+      span_lo = c.lo;
+      span_hi = c.hi;
+    }
     for (int round = 0; round < 4; ++round) {
       unsigned added = 0;
       for (std::uint32_t a = span_lo; a < span_hi; a += 4) {

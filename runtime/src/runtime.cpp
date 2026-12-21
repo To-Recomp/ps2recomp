@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <vector>
 
 namespace ps2rt {
@@ -21,7 +22,26 @@ std::vector<u32> g_watch;
 }
 void trace_watch(u32 function) { g_watch.push_back(function); }
 
+namespace {
+std::vector<TraceEntry> g_first;
+std::vector<bool> g_seen(1u << 24);  // one bit per word of the 32 MiB address space
+std::mutex g_first_mu;
+}  // namespace
+
+std::vector<TraceEntry> trace_first_calls() {
+  std::lock_guard<std::mutex> g(g_first_mu);
+  return g_first;
+}
+
 void trace_enter(Cpu& c, u32 function) {
+  {
+    std::lock_guard<std::mutex> g(g_first_mu);
+    const u32 bit = (function >> 2) & ((1u << 24) - 1);
+    if (!g_seen[bit]) {
+      g_seen[bit] = true;
+      g_first.push_back({function, c.r[31].w[0], c.r[4].d[0], c.r[5].d[0], c.r[6].d[0]});
+    }
+  }
   for (u32 w : g_watch) {
     if (w == function) std::fprintf(stderr, "[watch] 0x%08x from 0x%08x (a0 %llx a1 %llx a2 %llx a3 %llx)\n", function, c.r[31].w[0], static_cast<unsigned long long>(c.r[4].d[0]), static_cast<unsigned long long>(c.r[5].d[0]), static_cast<unsigned long long>(c.r[6].d[0]), static_cast<unsigned long long>(c.r[7].d[0]));
   }
@@ -53,14 +73,70 @@ void register_functions(const FuncEntry* entries, std::size_t count) {
   std::sort(table().begin(), table().end(), [](const FuncEntry& a, const FuncEntry& b) { return a.addr < b.addr; });
 }
 
-Func find_function(u32 addr) {
-  const auto& t = table();
+namespace {
+struct Overlay {
+  OverlayInfo info;
+  std::vector<FuncEntry> functions;  // sorted by address
+  bool active = false;
+};
+std::vector<Overlay>& overlays() {
+  static std::vector<Overlay> o;
+  return o;
+}
+Func lookup(const std::vector<FuncEntry>& t, u32 addr) {
   auto it = std::lower_bound(t.begin(), t.end(), addr, [](const FuncEntry& e, u32 a) { return e.addr < a; });
   return it != t.end() && it->addr == addr ? it->fn : nullptr;
 }
+bool inside(const OverlayInfo& i, u32 addr) { return addr >= i.base && addr - i.base < i.size; }
+}  // namespace
+
+u64 overlay_hash(const u8* data, std::size_t size) {
+  u64 h = 0xcbf29ce484222325ull;
+  for (std::size_t i = 0; i < size; ++i) h = (h ^ data[i]) * 0x100000001b3ull;
+  return h;
+}
+
+void register_overlay(const OverlayInfo& info, const FuncEntry* entries, std::size_t count) {
+  Overlay o;
+  o.info = info;
+  o.functions.assign(entries, entries + count);
+  std::sort(o.functions.begin(), o.functions.end(), [](const FuncEntry& a, const FuncEntry& b) { return a.addr < b.addr; });
+  overlays().push_back(std::move(o));
+}
+
+void invalidate_overlays(u32 lo, u32 hi) {
+  for (auto& o : overlays()) {
+    if (o.active && lo < o.info.base + o.info.size && o.info.base < hi) o.active = false;
+  }
+}
+
+Func find_function(u32 addr) {
+  if (Func f = lookup(table(), addr)) return f;
+  for (const auto& o : overlays()) {
+    if (o.active && inside(o.info, addr)) return lookup(o.functions, addr);
+  }
+  return nullptr;
+}
+
+namespace {
+// The address lies in an overlay that is not active: it becomes active when the memory holds the file its functions came from.
+bool activate_overlay(Cpu& c, u32 addr) {
+  for (auto& o : overlays()) {
+    if (o.active || !inside(o.info, addr)) continue;
+    if (overlay_hash(c.mem->ptr(o.info.base, o.info.size), o.info.size) != o.info.hash) continue;
+    for (auto& other : overlays()) {
+      if (&other != &o && other.info.base < o.info.base + o.info.size && o.info.base < other.info.base + other.info.size) other.active = false;
+    }
+    o.active = true;
+    return true;
+  }
+  return false;
+}
+}  // namespace
 
 void call(Cpu& c, u32 addr) {
   Func f = find_function(addr);
+  if (!f && activate_overlay(c, addr)) f = find_function(addr);
   if (!f) {
     c.pc_hint = addr;
     throw Fault("call to 0x" + hex8(addr) + ", which is not the start of a recompiled function");

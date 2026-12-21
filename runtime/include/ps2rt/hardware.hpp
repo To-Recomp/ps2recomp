@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The memory-mapped hardware registers of the EE that programs touch directly: timers, interrupt controller, DMA controller
 // channels (their data goes to the GIF and VIF1 through chain-mode transfers), the SIF bus registers, the GIF/VIF1 FIFOs and
-// registers, VU1 memories and the GS's privileged registers. DMA transfers complete at once, in the call that starts them.
+// registers, VU1 memories, the GS's privileged registers and the IPU's registers and FIFOs. DMA transfers move their data at once, in the
+// call that starts them (channels 3 and 4 wait for the IPU to produce or take it); the channel reports completion a little later.
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <string>
@@ -11,6 +13,7 @@
 #include <vector>
 
 #include "ps2rt/cpu.hpp"
+#include "ps2rt/ipu.hpp"
 
 namespace ps2rt {
 
@@ -49,11 +52,27 @@ private:
     unsigned channel;
     u32 base;
     std::uint64_t gif_mark;  // the transfer is not over before the GIF has taken its data
+    // Channels 3 and 4 are not over before the IPU has delivered / taken everything queued up to this transfer (cumulative
+    // quadword counts, compared with ipu_out_delivered_ / ipu_in_taken_).
+    std::uint64_t ipu_out_mark = 0, ipu_in_mark = 0;
   };
   std::vector<DmaDone> dma_done_;
   // Hands `qwords` quadwords at `addr` to the device behind a channel (GIF, VIF1) or drops them (channels nobody listens to).
   void dma_feed(unsigned channel, u32 addr, u32 qwords);
   u32 chain(unsigned channel, u32 base);  // source-chain transfer; returns the number of quadwords moved
+  // The IPU's side of channels 3 and 4. A transfer is queued as segments of guest memory and pumped between the IPU and memory
+  // whenever something could make progress (a command, a FIFO access, a new transfer): channel 4 segments enter the input FIFO
+  // as it has room, channel 3 segments receive the output as it is produced. Called with ipu_mu_ held.
+  void ipu_pump();
+  struct IpuSegment {
+    u32 addr;  // resolved physical or scratchpad address
+    u32 qwords;
+  };
+  std::mutex ipu_mu_;  // guards ipu_ and the queues below; taken before (never inside) the kernel's lock
+  Ipu ipu_;
+  std::vector<IpuSegment> ipu_to_, ipu_from_;
+  std::vector<u8> ipu_spill_;  // quadwords written to the input FIFO window while the FIFO was full, in order
+  std::atomic<std::uint64_t> ipu_in_queued_{0}, ipu_in_taken_{0}, ipu_out_requested_{0}, ipu_out_delivered_{0};
   void gs_events();
   Memory& mem_;
   Kernel& kernel_;

@@ -7,6 +7,8 @@
 #include <string>
 
 #include "ps2rt/iop.hpp"
+#include "ps2rt/iop_runtime.hpp"
+#include "ps2rt/runtime.hpp"
 
 namespace ps2rt {
 
@@ -56,6 +58,43 @@ std::string irx_name(const u8* img, u32 avail) {
 
 // ---- loadfile (0x80000006) ----------------------------------------------------------------------------------------------
 
+// The bytes an ELF image in IOP memory occupies (headers, segments, sections), 0 when the headers do not make sense.
+u32 elf_extent(Iop& iop, u32 ptr) {
+  const u8* h = iop.ram(ptr, 0x34);
+  if (!h || std::memcmp(h, "\x7f" "ELF", 4) != 0) return 0;
+  auto r32 = [&](const u8* p, u32 o) {
+    u32 v;
+    std::memcpy(&v, p + o, 4);
+    return v;
+  };
+  auto r16 = [&](const u8* p, u32 o) {
+    u16 v;
+    std::memcpy(&v, p + o, 2);
+    return static_cast<u32>(v);
+  };
+  const u32 phoff = r32(h, 0x1C), shoff = r32(h, 0x20), phentsize = r16(h, 0x2A), phnum = r16(h, 0x2C), shentsize = r16(h, 0x2E), shnum = r16(h, 0x30);
+  u32 end = shoff + shnum * shentsize;
+  if (const u8* ph = iop.ram(ptr + phoff, phnum * phentsize)) {
+    for (u32 i = 0; i < phnum; ++i) end = std::max(end, r32(ph, i * phentsize + 4) + r32(ph, i * phentsize + 16));
+  }
+  if (const u8* sh = iop.ram(ptr + shoff, shnum * shentsize)) {
+    for (u32 i = 0; i < shnum; ++i) {
+      if (r32(sh, i * shentsize + 4) != 8) end = std::max(end, r32(sh, i * shentsize + 16) + r32(sh, i * shentsize + 20));
+    }
+  }
+  return end > 0x200000 ? 0 : end;
+}
+
+// Hands a module to the IOP processor when it is enabled; false: the caller records the module as before.
+bool run_module(Iop& iop, RpcCall& c, const std::string& label, const u8* image, std::size_t size, u32 arg_len_off) {
+  std::vector<u8> args;
+  const u32 len = std::min<u32>(arg32(c, arg_len_off), 252);
+  for (u32 i = 0; i < len && 260 + i < c.send.size(); ++i) args.push_back(c.send[260 + i]);
+  if (!iop.start_cpu_module(label, image, size, args, c.token)) return false;
+  c.deferred = true;
+  return true;
+}
+
 void loadfile(Iop& iop, RpcCall& c) {
   if (iop.log_enabled()) {
     std::string dump;
@@ -70,6 +109,14 @@ void loadfile(Iop& iop, RpcCall& c) {
     case 0:  // load a module by path
     case 4: {
       const std::string path = cstr(c, 8, 252);
+      if (iop.cpu_enabled() && iop.disc()) {
+        Disc::Entry e;
+        if (iop.disc()->find(path, e) && !e.directory && e.size && e.size < 0x200000) {
+          std::vector<u8> file(static_cast<std::size_t>((e.size + 2047) / 2048) * 2048);
+          iop.disc()->read(e.lsn, (e.size + 2047) / 2048, file.data());
+          if (run_module(iop, c, path, file.data(), e.size, 0)) break;
+        }
+      }
       const u32 id = iop.add_module(path);
       iop.log("load module %u: %s", id, path.c_str());
       out32(c, 0, id);
@@ -78,6 +125,14 @@ void loadfile(Iop& iop, RpcCall& c) {
     }
     case 6: {  // load a module from a buffer already sent to the IOP
       const u32 ptr = arg32(c, 0);
+      if (iop.cpu_enabled()) {
+        const u32 extent = elf_extent(iop, ptr);
+        if (extent) {
+          if (const u8* image = iop.ram(ptr, extent)) {
+            if (run_module(iop, c, "", image, extent, 4)) break;
+          }
+        }
+      }
       u32 avail = 0x20000;  // the section table sits after the code: look as far as the memory allows
       const u8* img = nullptr;
       while (avail >= 0x1000 && !(img = iop.ram(ptr, avail))) avail >>= 1;
@@ -247,6 +302,7 @@ private:
     std::vector<u8> buf(static_cast<std::size_t>(sectors) * 2048);
     iop.disc()->read(first, sectors, buf.data());
     std::memcpy(iop.ee().ptr(ptr, n), buf.data() + skip, n);
+    invalidate_overlays(ptr, ptr + static_cast<u32>(n));
   }
   std::map<int, OpenFile> files_;
   int next_ = 3;
@@ -290,6 +346,7 @@ void cd_ncmd(Iop& iop, RpcCall& c) {
         std::vector<u8> data(static_cast<std::size_t>(n) * 2048);
         iop.disc()->read(lbn, n, data.data());
         std::memcpy(iop.ee().ptr(buf, static_cast<std::size_t>(data.size())), data.data(), data.size());
+        invalidate_overlays(buf, buf + static_cast<u32>(data.size()));
       }
       if (intr) {  // no unaligned head or tail to patch up: everything went straight to the buffer
         iop.ee().wr<u32>(intr, 0);

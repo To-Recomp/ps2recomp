@@ -14,6 +14,7 @@ namespace ps2rt {
 
 namespace {
 
+constexpr u32 kIpuRegs = 0x10002000, kIpuRegsEnd = 0x10002100, kIpuFifoOut = 0x10007000, kIpuFifoIn = 0x10007010;
 constexpr u32 kTimers = 0x10000000, kGifRegs = 0x10003000, kVif1Regs = 0x10003C00, kVif0Fifo = 0x10004000, kVif1Fifo = 0x10005000,
               kGifFifo = 0x10006000, kIntcStat = 0x1000F000, kIntcMask = 0x1000F010, kSbus = 0x1000F200, kDStat = 0x1000E010,
               kDEnabler = 0x1000F520, kDEnablew = 0x1000F590, kVu1Micro = 0x11008000, kVu1Data = 0x1100C000, kGsPriv = 0x12000000;
@@ -36,16 +37,25 @@ u32 resolve(u32 a) { return (a & 0x80000000u) ? (0x70000000u | (a & 0x3FF0u)) : 
 }  // namespace
 
 std::string EeHardware::stats() {
+  std::string ipu_line;  // taken before mu_: ipu_mu_ is never acquired while mu_ is held
+  {
+    std::lock_guard<std::mutex> ig(ipu_mu_);
+    const Ipu::Stats& is = ipu_.stats();
+    u64 ipu_cmds = 0;
+    for (u64 c : is.commands) ipu_cmds += c;
+    if (ipu_cmds || is.dropped_commands) ipu_line = ipu_.describe() + "\n";
+  }
   std::lock_guard<std::mutex> g(mu_);
   std::string out;
   for (int i = 0; i < 10; ++i) {
     if (dma_starts_[i]) out += "DMA channel " + std::to_string(i) + ": " + std::to_string(dma_starts_[i]) + " transfers, " + std::to_string(dma_qwords_[i]) + " quadwords\n";
   }
-  return out;
+  return out + ipu_line;
 }
 
 EeHardware::EeHardware(Memory& mem, Kernel& kernel, Iop& iop, Gs& gs, Gif& gif, Vif1& vif1)
     : mem_(mem), kernel_(kernel), iop_(iop), gs_(gs), gif_(gif), vif1_(vif1) {
+  ipu_.set_irq([this] { kernel_.raise_intc(8); });
   kernel_.add_device([this](u64 now, std::vector<std::pair<int, u32>>& raised) {
     std::lock_guard<std::mutex> g(mu_);
     return timers_tick(now, raised);
@@ -112,7 +122,8 @@ void EeHardware::timers_advance(u64 now, std::vector<std::pair<int, u32>>* raise
 u64 EeHardware::timers_tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
   u64 next = ~0ull;
   for (std::size_t i = 0; i < dma_done_.size();) {
-    if (dma_done_[i].due_ns <= now && gif_.reached(dma_done_[i].gif_mark)) {
+    if (dma_done_[i].due_ns <= now && gif_.reached(dma_done_[i].gif_mark) && ipu_in_taken_.load() >= dma_done_[i].ipu_in_mark &&
+        ipu_out_delivered_.load() >= dma_done_[i].ipu_out_mark) {
       regs_[dma_done_[i].base] &= ~0x100u;
       dma_stat_ |= 1u << dma_done_[i].channel;
       raised.push_back({1, dma_done_[i].channel});
@@ -132,6 +143,10 @@ void EeHardware::gs_events() {
 }
 
 u64 EeHardware::read(u32 addr, unsigned bytes) {
+  if (addr >= kIpuRegs && addr < kIpuRegsEnd) {
+    std::lock_guard<std::mutex> g(ipu_mu_);
+    return ipu_.read(addr, bytes);
+  }
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
     std::lock_guard<std::mutex> g(mu_);
@@ -175,6 +190,12 @@ u64 EeHardware::read(u32 addr, unsigned bytes) {
 
 void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
   const u32 v = static_cast<u32>(value);
+  if (addr >= kIpuRegs && addr < kIpuRegsEnd) {
+    std::lock_guard<std::mutex> g(ipu_mu_);
+    ipu_.write(addr, bytes, value);
+    ipu_pump();  // a command that ended (or a reset) lets queued channel 3/4 data move
+    return;
+  }
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
     const u64 now = kernel_.now_ns();
@@ -254,9 +275,30 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
   if (ch >= 0 && (addr & 0xFF) == 0 && (v & 0x100)) dma_start(static_cast<unsigned>(ch), addr & ~0xFFu);
 }
 
-Reg128 EeHardware::read128(u32 addr) { return Hardware::read128(addr); }
+Reg128 EeHardware::read128(u32 addr) {
+  if (addr >= kIpuFifoOut && addr < kIpuFifoOut + 0x10) {
+    std::lock_guard<std::mutex> g(ipu_mu_);
+    ipu_pump();
+    const Reg128 r = ipu_.read128(addr);
+    ipu_pump();
+    return r;
+  }
+  if (addr >= kIpuRegs && addr < kIpuRegsEnd) {
+    Reg128 r;
+    r.d[0] = read(addr, 8);
+    r.d[1] = 0;
+    return r;
+  }
+  return Hardware::read128(addr);
+}
 
 void EeHardware::write128(u32 addr, const Reg128& v) {
+  if (addr >= kIpuFifoIn && addr < kIpuFifoIn + 0x10) {
+    std::lock_guard<std::mutex> g(ipu_mu_);
+    if (!ipu_spill_.empty() || !ipu_.write128(addr, v)) ipu_spill_.insert(ipu_spill_.end(), v.b, v.b + 16);  // the bus would wait for room: keep the order
+    ipu_pump();
+    return;
+  }
   if (addr >= kGifFifo && addr < kGifFifo + 0x1000) {
     gif_.submit(3, v.b, 1);
     gs_events();
@@ -269,6 +311,56 @@ void EeHardware::write128(u32 addr, const Reg128& v) {
   }
   if (addr >= kVif0Fifo && addr < kVif0Fifo + 0x1000) return;  // VU0 programs run in macro mode only
   Hardware::write128(addr, v);
+}
+
+void EeHardware::ipu_pump() {
+  bool progress = true;
+  bool receiving = false;  // which queue a bus error belongs to
+  while (progress) {
+    progress = false;
+    receiving = false;
+    try {
+      if (!ipu_spill_.empty()) {
+        const u32 q = static_cast<u32>(ipu_spill_.size() / 16);
+        const u32 took = ipu_.dma_to_ipu(ipu_spill_.data(), q);
+        if (took) {
+          ipu_spill_.erase(ipu_spill_.begin(), ipu_spill_.begin() + static_cast<std::ptrdiff_t>(took) * 16);
+          progress = true;
+        }
+      }
+      while (ipu_spill_.empty() && !ipu_to_.empty()) {
+        IpuSegment& s = ipu_to_.front();
+        const u32 took = ipu_.dma_to_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(s.qwords) * 16), s.qwords);
+        if (!took) break;
+        ipu_in_taken_.fetch_add(took);
+        s.addr += took * 16;
+        s.qwords -= took;
+        progress = true;
+        if (s.qwords == 0) ipu_to_.erase(ipu_to_.begin());
+      }
+      receiving = true;
+      while (!ipu_from_.empty()) {
+        IpuSegment& s = ipu_from_.front();
+        const u32 got = ipu_.dma_from_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(s.qwords) * 16), s.qwords);
+        if (!got) break;
+        ipu_out_delivered_.fetch_add(got);
+        s.addr += got * 16;
+        s.qwords -= got;
+        progress = true;
+        if (s.qwords == 0) ipu_from_.erase(ipu_from_.begin());
+      }
+    } catch (const Fault& e) {  // a segment points outside memory: the transfer is cut short with a bus error
+      std::fprintf(stderr, "[hw] IPU DMA stopped by a bus error: %s\n", e.what());
+      if (!receiving) {
+        ipu_in_taken_.fetch_add(ipu_to_.front().qwords);
+        ipu_to_.erase(ipu_to_.begin());
+      } else {
+        ipu_out_delivered_.fetch_add(ipu_from_.front().qwords);
+        ipu_from_.erase(ipu_from_.begin());
+      }
+      progress = true;
+    }
+  }
 }
 
 void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords) {
@@ -299,7 +391,15 @@ void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords) {
       else std::memcpy(mem_.ptr(p, n), mem_.ptr(spr, n), n);
       break;
     }
-    default:  // VIF0, IPU: nothing listens
+    case 3:    // fromIPU: `addr` is where the decoded data goes
+    case 4: {  // toIPU: `addr` is the source
+      std::lock_guard<std::mutex> g(ipu_mu_);
+      (channel == 3 ? ipu_from_ : ipu_to_).push_back({p, qwords});
+      (channel == 3 ? ipu_out_requested_ : ipu_in_queued_).fetch_add(qwords);
+      ipu_pump();
+      break;
+    }
+    default:  // VIF0: nothing listens
       break;
   }
 }
@@ -410,7 +510,8 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
   }
   const u64 now = kernel_.now_ns();
   std::lock_guard<std::mutex> g(mu_);
-  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base, gif_.mark()});
+  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base, gif_.mark(),
+                       channel == 3 ? ipu_out_requested_.load() : 0, channel == 4 ? ipu_in_queued_.load() : 0});
 }
 
 }  // namespace ps2rt

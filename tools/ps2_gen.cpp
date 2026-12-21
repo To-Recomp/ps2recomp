@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ps2-gen: turns a PlayStation 2 executable into C++ that runs on the ps2rt library.
-//   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats]
+//   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]...
+// An overlay is a code image the program loads at run time (see ps2rt::register_overlay). A file that starts with the "MWo3" header
+// (Metrowerks-style overlays: load address at offset 8, code from offset 0x80) needs no address.
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <vector>
 
 #include "ps2recomp/analysis.hpp"
 #include "ps2recomp/codegen.hpp"
@@ -14,28 +19,88 @@
 
 using namespace ps2recomp;
 
+namespace {
+// The hash stored with an overlay: the same function ps2rt::overlay_hash computes over the memory the overlay was loaded into.
+std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
+  std::uint64_t h = 0xcbf29ce484222325ull;
+  for (std::size_t i = 0; i < size; ++i) h = (h ^ data[i]) * 0x100000001b3ull;
+  return h;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fputs("usage: ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats]\n", stderr);
+      std::fputs("usage: ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]...\n", stderr);
       return 2;
     }
     GenOptions opt;
     bool stats = false;
+    std::vector<std::string> overlay_args;
     for (int i = 3; i < argc; ++i) {
       const std::string a = argv[i];
       if (a == "--namespace" && i + 1 < argc) opt.ns = argv[++i];
       else if (a == "--per-file" && i + 1 < argc) opt.instructions_per_file = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       else if (a == "--stats") stats = true;
+      else if (a == "--overlay" && i + 1 < argc) overlay_args.push_back(argv[++i]);
       else {
         std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
         return 2;
       }
     }
     const Elf elf = Elf::load(argv[1]);
-    const Analysis an = analyze(elf);
+    std::vector<GenFile> files;
     GenStats st;
-    const std::vector<GenFile> files = generate(elf, an, opt, &st);
+    for (const std::string& arg : overlay_args) {
+      const std::size_t eq = arg.find('=');
+      if (eq == std::string::npos || eq == 0) throw Error("--overlay expects NAME=FILE[@ADDRESS]: " + arg);
+      const std::string name = arg.substr(0, eq);
+      std::string path = arg.substr(eq + 1);
+      std::uint32_t base = 0;
+      bool have_base = false;
+      const std::size_t at = path.rfind('@');
+      if (at != std::string::npos) {
+        base = static_cast<std::uint32_t>(std::strtoul(path.c_str() + at + 1, nullptr, 0));
+        path.resize(at);
+        have_base = true;
+      }
+      std::ifstream in(path, std::ios::binary);
+      if (!in) throw Error("cannot read overlay " + path);
+      const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      std::uint32_t entry = 0, text = static_cast<std::uint32_t>(bytes.size());
+      if (bytes.size() > 0x80 && std::memcmp(bytes.data(), "MWo3", 4) == 0) {
+        if (!have_base) std::memcpy(&base, bytes.data() + 8, 4);
+        std::memcpy(&text, bytes.data() + 12, 4);  // size of the code, header included; the data follows it
+        entry = base + 0x80;
+      } else {
+        if (!have_base) throw Error("overlay " + name + " has no known load address: use NAME=FILE@ADDRESS");
+        entry = base;
+      }
+      const Elf image = Elf::from_raw(base, bytes, entry, text);
+      AnalysisOptions ao;
+      ao.whole_code_range = true;
+      const Analysis oa = analyze(image, ao);
+      GenOptions oo;
+      oo.ns = "ov_" + name;
+      oo.instructions_per_file = opt.instructions_per_file;
+      oo.overlay_base = base;
+      oo.overlay_size = static_cast<std::uint32_t>(bytes.size());
+      oo.overlay_hash = fnv1a(bytes.data(), bytes.size());
+      GenStats os;
+      std::vector<GenFile> of = generate(image, oa, oo, &os);
+      for (GenFile& f : of) {
+        const std::string& fn = f.name;
+        if (fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".cpp") == 0) opt.overlay_sources.push_back(fn);
+        files.push_back(std::move(f));
+      }
+      opt.overlay_namespaces.push_back(oo.ns);
+      std::printf("overlay %s at 0x%08x, %zu bytes: %u functions, %u instructions\n", name.c_str(), base, bytes.size(), os.functions, os.instructions);
+    }
+    const Analysis an = analyze(elf);
+    {
+      std::vector<GenFile> main_files = generate(elf, an, opt, &st);
+      for (GenFile& f : main_files) files.push_back(std::move(f));
+    }
     const std::filesystem::path out = argv[2];
     std::filesystem::create_directories(out);
     for (const GenFile& f : files) {

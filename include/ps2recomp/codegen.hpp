@@ -14,6 +14,12 @@ namespace ps2recomp {
 struct GenOptions {
   std::string ns = "game";                  // namespace of the generated functions
   std::uint32_t instructions_per_file = 12000;  // a translation unit is closed once it holds this many instructions
+  // Overlay mode (overlay_size != 0): the functions go into a table registered with ps2rt::register_overlay, together with the size
+  // and hash of the image they were generated from; no main program, no CMakeLists.txt.
+  std::uint32_t overlay_base = 0, overlay_size = 0;
+  std::uint64_t overlay_hash = 0;
+  // Main program only: sources of the overlays' libraries to add to CMakeLists.txt and their namespaces, registered by register_<ns>().
+  std::vector<std::string> overlay_sources, overlay_namespaces;
 };
 
 struct GenFile {
