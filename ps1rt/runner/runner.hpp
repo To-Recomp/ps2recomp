@@ -20,6 +20,9 @@ namespace ps1rt {
 //   --realtime                pace to 60 frames per second (always on with a window)
 //   --trace                   print the interrupt controller and CPU state once per frame to stderr
 //   --peek ADDR[:WORDS]       print WORDS words of memory at ADDR once per frame (repeatable)
+//   --interpret               do not register the generated code: everything runs in the interpreter
+//   --hash-log PATH           one line per frame (picture hash, audio hash of 735 frames, cycles, ra) for comparing two runs
+//   --title TEXT              window title
 //   --cpi N                   cycles charged per instruction (default 3)
 //   --no-window               headless even when built with SDL2 (a window is the default when it is)
 // Returns the process exit status.
