@@ -123,7 +123,7 @@ u32 Ipu::mb_type(unsigned pct, bool& ok) {
 // One 8x8 block. Intra blocks start with the DC coefficient (size VLC and differential, predicted per component), both kinds then
 // run through the run/level codes up to end-of-block. Dequantisation follows 7.4 (intra: QF*W*q/16, non-intra: (2*QF+sign)*W*q/32,
 // both /8 and /16 with oddification in MPEG-1, saturation to -2048..2047, MPEG-2 mismatch control); the result is the IDCT output,
-// plus 128 saturated to 0..255 for intra blocks. Returns false when the stream ran dry (the caller rolls back).
+// saturated to 0..255 for intra blocks (the DC predictors start at 128, so a flat intra block already is a pixel value). Returns false when the stream ran dry (the caller rolls back).
 bool Ipu::decode_block(bool intra, unsigned cc, unsigned qscale, s32* samples) {
   using namespace ipu_detail;
   const bool mpeg1 = (ctrl_ & kCtrlMp1) != 0;
@@ -231,7 +231,7 @@ bool Ipu::decode_block(bool intra, unsigned cc, unsigned qscale, s32* samples) {
   ipu_detail::idct8x8(f, samples);
   if (intra) {
     for (int k = 0; k < 64; ++k) {
-      const s32 v = samples[k] + 128;
+      const s32 v = samples[k];
       samples[k] = v < 0 ? 0 : (v > 255 ? 255 : v);
     }
   }
@@ -398,7 +398,7 @@ bool Ipu::cmd_idec(u32 cmd) {
 // BDEC: the blocks of one macroblock, without colour conversion. Intra (MBI) macroblocks have all six blocks; otherwise
 // coded_block_pattern (B-9) is read first and only the flagged blocks (bit 5 = first luma block .. bit 0 = Cr) follow. The six
 // 8x8 blocks come out as signed halfwords in coding order, Y0 Y1 Y2 Y3 Cb Cr (768 bytes), blocks that are not coded as zeros;
-// intra blocks are the IDCT result plus 128 saturated to 0..255, non-intra blocks the signed residual. IPU_CTRL.CBP shows the
+// intra blocks are the IDCT result saturated to 0..255, non-intra blocks the signed residual. IPU_CTRL.CBP shows the
 // pattern. DCR resets the DC predictors; DT is accepted but the blocks are always delivered unarranged.
 bool Ipu::cmd_bdec(u32 cmd) {
   using namespace ipu_detail;
