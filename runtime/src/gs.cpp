@@ -74,17 +74,21 @@ void Impl::write_reg(u8 reg, u64 v) {
       u32 id = static_cast<u32>(v), mask = static_cast<u32>(v >> 32);
       u32 cur = static_cast<u32>(siglblid);
       cur = (cur & ~mask) | (id & mask);
+      std::lock_guard<std::mutex> pg(pmu);
       siglblid = (siglblid & 0xFFFFFFFF00000000ull) | cur;
       csr |= 1;
       if (!(imr & 0x100)) irq = true;
       break;
     }
-    case 0x61:  // FINISH
+    case 0x61: {  // FINISH
+      std::lock_guard<std::mutex> pg(pmu);
       csr |= 2;
       if (!(imr & 0x200)) irq = true;
       break;
+    }
     case 0x62: {  // LABEL
       u32 id = static_cast<u32>(v), mask = static_cast<u32>(v >> 32);
+      std::lock_guard<std::mutex> pg(pmu);
       u32 cur = static_cast<u32>(siglblid >> 32);
       cur = (cur & ~mask) | (id & mask);
       siglblid = (siglblid & 0xFFFFFFFFull) | (static_cast<u64>(cur) << 32);
@@ -95,20 +99,23 @@ void Impl::write_reg(u8 reg, u64 v) {
 }
 
 void Gs::write_reg(u8 reg, u64 value) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
   ++stat_regs_[reg & 0x7F];
   stat_last_[reg & 0x7F] = value;
   impl_->write_reg(reg, value);
 }
 void Gs::write_image(const u8* data, std::size_t bytes) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
   stat_image_bytes_ += bytes;
   impl_->host_write(data, bytes);
 }
 std::string Gs::stats() const {
+  std::lock_guard<std::recursive_mutex> g(mu_);
   std::string out = "GS: image bytes " + std::to_string(stat_image_bytes_) + ", register writes:";
   for (int i = 0; i < 128; ++i) {
     if (stat_regs_[i]) out += " 0x" + std::to_string(i) + "(dec)=" + std::to_string(stat_regs_[i]);
   }
-  out += "\nGS: last values:";
+  out += "\nGS: " + std::to_string(impl_->stat_prims) + " primitives, " + std::to_string(impl_->stat_pixels) + " pixels\nGS: last values:";
   char b[64];
   for (const unsigned r : {0x00u, 0x18u, 0x19u, 0x40u, 0x41u, 0x42u, 0x43u, 0x45u, 0x47u, 0x48u, 0x4Cu, 0x4Du, 0x4Eu, 0x4Fu}) {
     std::snprintf(b, sizeof b, " [%02x]=%llx", r, static_cast<unsigned long long>(stat_last_[r]));
@@ -116,9 +123,18 @@ std::string Gs::stats() const {
   }
   return out + "\n";
 }
-void Gs::read_image(u8* out, std::size_t bytes) { impl_->host_read(out, bytes); }
-Gs::u32 Gs::q() const { return impl_->q_bits; }
-void Gs::set_q(u32 bits) { impl_->q_bits = bits; }
+void Gs::read_image(u8* out, std::size_t bytes) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->host_read(out, bytes);
+}
+Gs::u32 Gs::q() const {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  return impl_->q_bits;
+}
+void Gs::set_q(u32 bits) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->q_bits = bits;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Image transfers
@@ -250,6 +266,7 @@ void Impl::local_copy() {
 
 Gs::u64 Gs::priv_read(u32 offset) {
   Impl& s = *impl_;
+  std::lock_guard<std::mutex> g(s.pmu);
   switch (offset) {
     case 0x1000: return s.csr | 0x2000u | (0x1Bu << 16) | (0x55u << 24);  // FIFO empty, revision, GS id
     case 0x1010: return s.imr;
@@ -262,6 +279,10 @@ Gs::u64 Gs::priv_read(u32 offset) {
 
 void Gs::priv_write(u32 offset, u64 value) {
   Impl& s = *impl_;
+  // a RESET also stops a transfer in progress: the drawing state is the worker's
+  std::unique_lock<std::recursive_mutex> dg(mu_, std::defer_lock);
+  if (offset == 0x1000 && (value & 0x100)) dg.lock();
+  std::lock_guard<std::mutex> g(s.pmu);
   switch (offset) {
     case 0x1000:
       s.csr &= ~static_cast<u32>(value & 0x1F);
@@ -282,9 +303,13 @@ void Gs::priv_write(u32 offset, u64 value) {
   if (offset < 0x100) s.priv[offset >> 4] = value;
 }
 
-Gs::u32 Gs::csr_bits() const { return impl_->csr; }
+Gs::u32 Gs::csr_bits() const {
+  std::lock_guard<std::mutex> g(impl_->pmu);
+  return impl_->csr;
+}
 
 bool Gs::take_interrupt() {
+  std::lock_guard<std::mutex> g(impl_->pmu);
   bool r = impl_->irq;
   impl_->irq = false;
   return r;
@@ -318,6 +343,11 @@ inline u32 expand_pixel(const std::uint8_t* vram, int psm, u32 bp, u32 bw, u32 x
 }  // namespace
 
 bool Impl::frame_compose(Frame& out) {
+  u64 priv[0x10];
+  {
+    std::lock_guard<std::mutex> pg(pmu);
+    std::memcpy(priv, this->priv, sizeof priv);
+  }
   const u64 pmode = priv[0];
   Circuit c[2];
   int left = 1 << 30, top = 1 << 30;
@@ -390,6 +420,9 @@ bool Impl::frame_compose(Frame& out) {
   return true;
 }
 
-bool Gs::read_frame(Frame& out) { return impl_->frame_compose(out); }
+bool Gs::read_frame(Frame& out) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  return impl_->frame_compose(out);
+}
 
 }  // namespace ps2rt

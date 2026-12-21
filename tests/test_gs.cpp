@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unit tests of the GS and GIF with synthetic data only. Expected values are worked out by hand from the GS manual.
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1367,7 +1368,34 @@ void test_csr_and_signals() {
 
 }  // namespace
 
+// With a worker thread the GS gets the same stream later: a mark is reached once everything submitted before it was processed, and the
+// result equals the synchronous one.
+static void test_async_gif() {
+  Gs gs;
+  Gif gif(gs, true);
+  const std::uint64_t before = gif.mark();
+  // A+D packet: SIGNAL then FINISH
+  u64 q[6] = {1ull | (1ull << 15) | (1ull << 60), 0xEull, 0x0000000100000001ull, 0x60ull, 0, 0x61ull};
+  q[0] = 2ull | (1ull << 15) | (1ull << 60);
+  gif.submit(3, reinterpret_cast<const u8*>(q), 3);
+  const std::uint64_t m = gif.mark();
+  CHECK(m == before + 1);
+  gif.flush();
+  CHECK(gif.reached(m));
+  CHECK_EQ(gs.csr_bits() & 3u, 3u);  // SIGNAL and FINISH both seen
+  // the interrupt callback runs on the worker once SIGNAL/FINISH raised the GS interrupt
+  Gs gs2;
+  Gif gif2(gs2, true);
+  std::atomic<int> irqs{0};
+  gif2.set_interrupt_callback([&] { ++irqs; });
+  gs2.priv_write(0x1010, 0);  // unmask
+  gif2.submit(3, reinterpret_cast<const u8*>(q), 3);
+  gif2.flush();
+  CHECK(irqs.load() >= 1);
+}
+
 int main() {
+  test_async_gif();
   test_addressing();
   test_transfers();
   test_flat_triangle();

@@ -444,6 +444,7 @@ int main(int argc, char** argv) {
   cfg.vblank_hz = 59.94;
   double timeout = 0, shot_at = 0;
   std::size_t trace_depth = 40;
+  int profile_thread = 0;  // --profile-thread N: where thread N spends its time
   std::uint32_t watch_mem = 0;  // --watch-mem: report every change of this word, with the code running at the time
   std::vector<std::pair<std::uint32_t, std::uint32_t>> peeks;  // memory ranges to print when the program stops
   std::string iso, shot_path;
@@ -460,6 +461,7 @@ int main(int argc, char** argv) {
       ps2rt::trace_watch(static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0)));
       ps2rt::trace_enabled = true;
     }
+    else if (a == "--profile-thread" && i + 1 < argc) profile_thread = std::atoi(argv[++i]);
     else if (a == "--watch-mem" && i + 1 < argc) watch_mem = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
     else if (a == "--peek" && i + 2 < argc) {
       const auto addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
@@ -508,18 +510,20 @@ int main(int argc, char** argv) {
     iop.set_log(iop_log);
     iop.attach(kernel);
     ps2rt::Gs gs;
-    ps2rt::Gif gif(gs);
+    ps2rt::Gif gif(gs, true);  // the GS draws on a thread of its own, behind a bounded queue
     ps2rt::Vif1 vif1(*mem, gif);
     ps2rt::EeHardware hardware(*mem, kernel, iop, gs, gif, vif1);
     hardware.log = hw_log;
+    gif.set_interrupt_callback([&kernel] { kernel.raise_intc(0); });
     mem->hardware = &hardware;
 
     Helpers helpers;
-    std::map<std::uint32_t, unsigned> samples;
+    std::map<std::uint32_t, unsigned> samples, thread_samples;
     if (profile) {
       helpers.threads.emplace_back([&] {
         while (!helpers.finished) {
           ++samples[kernel.sample_pc()];
+          if (profile_thread > 0) ++thread_samples[kernel.thread_pc(profile_thread)];
           std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
       });
@@ -553,6 +557,12 @@ int main(int argc, char** argv) {
           std::sort(top.rbegin(), top.rend());
           for (std::size_t i = 0; i < top.size() && i < 20; ++i) std::fprintf(stderr, "  %5u samples at 0x%08x\n", top[i].first, top[i].second);
         }
+        if (profile_thread > 0) {
+          std::vector<std::pair<unsigned, std::uint32_t>> top;
+          for (const auto& kv : thread_samples) top.push_back({kv.second, kv.first});
+          std::sort(top.rbegin(), top.rend());
+          for (std::size_t i = 0; i < top.size() && i < 12; ++i) std::fprintf(stderr, "  thread %d: %5u samples in 0x%08x\n", profile_thread, top[i].first, top[i].second);
+        }
         std::fflush(stderr);
         std::_Exit(3);
       });
@@ -561,6 +571,7 @@ int main(int argc, char** argv) {
       helpers.threads.emplace_back([&] {
         helpers.sleep_unless_finished(shot_at);
         if (helpers.finished) return;
+        gif.flush();
         std::fprintf(stderr, "GS: PMODE %016llx DISPFB1 %016llx DISPLAY1 %016llx DISPFB2 %016llx DISPLAY2 %016llx BGCOLOR %016llx\n",
                      static_cast<unsigned long long>(gs.priv_read(0x00)), static_cast<unsigned long long>(gs.priv_read(0x70)),
                      static_cast<unsigned long long>(gs.priv_read(0x80)), static_cast<unsigned long long>(gs.priv_read(0x90)),

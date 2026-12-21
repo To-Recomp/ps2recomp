@@ -73,13 +73,13 @@ u32 EeHardware::timer_count(unsigned t, u64 now_ns) const {
 u64 EeHardware::timers_tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
   u64 next = ~0ull;
   for (std::size_t i = 0; i < dma_done_.size();) {
-    if (dma_done_[i].due_ns <= now) {
+    if (dma_done_[i].due_ns <= now && gif_.reached(dma_done_[i].gif_mark)) {
       regs_[dma_done_[i].base] &= ~0x100u;
       dma_stat_ |= 1u << dma_done_[i].channel;
       raised.push_back({1, dma_done_[i].channel});
       dma_done_.erase(dma_done_.begin() + static_cast<std::ptrdiff_t>(i));
     } else {
-      next = std::min(next, dma_done_[i].due_ns);
+      next = std::min(next, std::max(dma_done_[i].due_ns, now + 200000));  // the GS is still busy: look again shortly
       ++i;
     }
   }
@@ -396,7 +396,7 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
   }
   const u64 now = kernel_.now_ns();
   std::lock_guard<std::mutex> g(mu_);
-  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base});
+  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base, gif_.mark()});
 }
 
 }  // namespace ps2rt

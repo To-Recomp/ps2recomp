@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/gif.hpp"
 
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace ps2rt {
 
@@ -93,12 +98,96 @@ struct Gif::Impl {
   }
 };
 
-Gif::Gif(Gs& gs) : impl_(new Impl(gs)) {}
-Gif::~Gif() { delete impl_; }
+namespace {
+struct Chunk {
+  int path;
+  std::vector<u8> data;
+};
+}  // namespace
+
+struct Gif::Worker {
+  std::mutex mu;
+  std::condition_variable cv_work, cv_space, cv_idle;
+  std::deque<Chunk> queue;
+  std::size_t queued_bytes = 0;
+  bool busy = false, stop = false;
+  std::function<void()> on_interrupt;
+  std::thread thread;
+};
+
+Gif::Gif(Gs& gs, bool async) : impl_(new Impl(gs)), gs_(&gs) {
+  if (!async) return;
+  worker_ = new Worker;
+  Worker* w = worker_;
+  w->thread = std::thread([this, w] {
+    std::unique_lock<std::mutex> lk(w->mu);
+    for (;;) {
+      w->cv_work.wait(lk, [&] { return w->stop || !w->queue.empty(); });
+      if (w->queue.empty()) return;  // stopping
+      Chunk c = std::move(w->queue.front());
+      w->queue.pop_front();
+      w->queued_bytes -= c.data.size();
+      w->busy = true;
+      w->cv_space.notify_all();
+      lk.unlock();
+      for (std::size_t i = 0; i + 16 <= c.data.size(); i += 16) impl_->qword(c.path - 1, c.data.data() + i);
+      const bool irq = gs_->take_interrupt();
+      completed_.fetch_add(1);
+      lk.lock();
+      w->busy = false;
+      if (irq && w->on_interrupt) {
+        auto fn = w->on_interrupt;
+        lk.unlock();
+        fn();
+        lk.lock();
+      }
+      if (w->queue.empty()) w->cv_idle.notify_all();
+    }
+  });
+}
+
+Gif::~Gif() {
+  if (worker_) {
+    {
+      std::lock_guard<std::mutex> g(worker_->mu);
+      worker_->stop = true;
+    }
+    worker_->cv_work.notify_all();
+    worker_->thread.join();
+    delete worker_;
+  }
+  delete impl_;
+}
 
 void Gif::submit(int path, const std::uint8_t* data, std::size_t qwords) {
   if (path < 1 || path > 3) return;
-  for (std::size_t i = 0; i < qwords; ++i) impl_->qword(path - 1, data + i * 16);
+  if (!worker_) {
+    for (std::size_t i = 0; i < qwords; ++i) impl_->qword(path - 1, data + i * 16);
+    return;
+  }
+  constexpr std::size_t kMaxQueued = 64u << 20;  // memory bound only: the DMA completion is what paces the program  // bytes the GS may fall behind by
+  std::unique_lock<std::mutex> lk(worker_->mu);
+  worker_->cv_space.wait(lk, [&] { return worker_->queued_bytes < kMaxQueued; });
+  worker_->queue.push_back({path, std::vector<u8>(data, data + qwords * 16)});
+  worker_->queued_bytes += qwords * 16;
+  submitted_.fetch_add(1);
+  lk.unlock();
+  worker_->cv_work.notify_one();
+}
+
+std::uint64_t Gif::mark() const { return submitted_.load(); }
+bool Gif::reached(std::uint64_t m) const { return !worker_ || completed_.load() >= m; }
+
+void Gif::flush() {
+  if (!worker_) return;
+  std::unique_lock<std::mutex> lk(worker_->mu);
+  worker_->cv_idle.wait(lk, [&] { return worker_->queue.empty() && !worker_->busy; });
+}
+
+void Gif::set_interrupt_callback(std::function<void()> fn) {
+  if (!worker_) return;
+  std::lock_guard<std::mutex> g(worker_->mu);
+  worker_->on_interrupt = std::move(fn);
 }
 
 }  // namespace ps2rt

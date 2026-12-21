@@ -2,6 +2,7 @@
 // Private state of the Graphics Synthesizer (see gs.hpp / gs_draw.cpp / gs.cpp).
 #pragma once
 
+#include <mutex>
 #include <cstdint>
 #include <cstring>
 
@@ -30,6 +31,7 @@ struct Gs::Impl {
   u64 prim = 0, prmodecont = 1, prmode = 0;
   u32 rgba = 0;       // RGBAQ.R/G/B/A packed (R in the low byte)
   u32 q_bits = 0x3F800000u;  // RGBAQ.Q (float bits)
+  u64 stat_pixels = 0, stat_prims = 0;  // diagnostics
   u32 s_bits = 0, t_bits = 0;
   u64 uv = 0, fog = 0, texclut = 0, scanmsk = 0, texa = 0, fogcol = 0, dimx = 0, dthe = 0, colclamp = 1, pabe = 0;
   u64 bitbltbuf = 0, trxpos = 0, trxreg = 0, trxdir = 0;
@@ -66,6 +68,7 @@ struct Gs::Impl {
 
   // ---- privileged registers / interrupts ----
   u64 priv[0x10] = {};   // by offset >> 4 for the display registers (offsets below 0x100)
+  std::mutex pmu;        // csr, imr, irq, siglblid and the display registers: the EE reads them while the GS is drawing
   u32 csr = 0;           // flags 0..4
   u32 imr = 0x7F00;
   u64 siglblid = 0;

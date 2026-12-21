@@ -47,6 +47,7 @@ private:
     u64 due_ns;
     unsigned channel;
     u32 base;
+    std::uint64_t gif_mark;  // the transfer is not over before the GIF has taken its data
   };
   std::vector<DmaDone> dma_done_;
   // Hands `qwords` quadwords at `addr` to the device behind a channel (GIF, VIF1) or drops them (channels nobody listens to).

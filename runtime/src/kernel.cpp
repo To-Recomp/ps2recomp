@@ -72,6 +72,12 @@ void Kernel::raise_dmac(unsigned channel) {
   cv_.notify_all();
 }
 
+u32 Kernel::thread_pc(s32 id) {
+  std::lock_guard<std::mutex> g(mu_);
+  Thread* t = find(id);
+  return t ? t->cpu.pc_hint : 0;
+}
+
 bool Kernel::thread_info(s32 id, ThreadState& state, s32& priority, s32& wakeups) {
   std::lock_guard<std::mutex> g(mu_);
   Thread* t = find(id);
@@ -89,8 +95,8 @@ std::string Kernel::describe_threads() {
     const Thread& th = *t.second;
     if (th.deleted) continue;
     char line[160];
-    std::snprintf(line, sizeof line, "thread %d: state %u priority %d wait %u(%d) last function entered 0x%08x, ra 0x%08x, wakeups %d%s\n", th.id,
-                  static_cast<unsigned>(th.state), th.priority, static_cast<unsigned>(th.wait), th.wait_id, th.cpu.pc_hint, th.cpu.r[31].w[0], th.wakeups,
+    std::snprintf(line, sizeof line, "thread %d: state %u priority %d wait %u(%d) last function entered 0x%08x, ra 0x%08x, wakeups %d, status 0x%x%s\n", th.id,
+                  static_cast<unsigned>(th.state), th.priority, static_cast<unsigned>(th.wait), th.wait_id, th.cpu.pc_hint, th.cpu.r[31].w[0], th.wakeups, th.cpu.cop0[12],
                   th.id == current_ ? " [running]" : "");
     out += line;
     // Return addresses found near the top of the stack: where the thread came from.
@@ -105,6 +111,14 @@ std::string Kernel::describe_threads() {
       }
     }
     out += chain + "\n";
+  }
+  {
+    std::string c = "dmac raised:";
+    for (int i = 0; i < 16; ++i) if (dmac_raised_[i]) c += " " + std::to_string(i) + "=" + std::to_string(dmac_raised_[i]);
+    out += c + "\n";
+    c = "intc raised:";
+    for (int i = 0; i < 16; ++i) if (intc_raised_[i]) c += " " + std::to_string(i) + "=" + std::to_string(intc_raised_[i]);
+    out += c + "\n";
   }
   char line[200];
   std::snprintf(line, sizeof line, "intc mask 0x%x stat 0x%x, dmac mask 0x%x deferred 0x%x\n", intc_mask_, intc_stat_.load(), dmac_mask_, dmac_deferred_);
@@ -319,11 +333,13 @@ void Kernel::pump() {
   for (const auto& r : raised_) {
     if (r.first == 0) {
       intc_stat_ |= 1u << r.second;
+      ++intc_raised_[r.second & 15];
       if (r.second == 2) gs_csr_ ^= (1u << 13);  // the field flag alternates at every vertical blank
       if (r.second == 2) gs_csr_ |= 8;           // VSINT
     }
   }
   for (const auto& r : raised_) {
+    if (r.first == 1) ++dmac_raised_[r.second & 15];
     const u32 mask = r.first == 0 ? intc_mask_ : dmac_mask_;
     if (!((mask >> r.second) & 1u)) {
       if (r.first == 1) dmac_deferred_ |= 1u << r.second;  // a DMA completion waits for its channel to be enabled
@@ -345,6 +361,7 @@ u64 Kernel::next_deadline() {
 }
 
 void Kernel::run_handler(Cpu& base, const Pending& p) {
+  if (cfg_.trace_syscalls) std::fprintf(stderr, "  [handler 0x%08x cause %u arg 0x%08x]\n", p.func, p.a0, p.a1);
   Cpu h = base;
   h.r[29].d[0] = cfg_.interrupt_stack_top;
   h.r[4].d[0] = static_cast<u64>(static_cast<s64>(static_cast<s32>(p.a0)));

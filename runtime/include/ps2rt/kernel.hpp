@@ -97,6 +97,7 @@ public:
   u64 now_ns() { return clock_->now_ns(); }
   // The interrupt controller registers the program reads and writes directly (INTC_STAT, INTC_MASK) and the GS's CSR flags for the
   // vertical blank.
+  u32 thread_pc(s32 id);  // the last function a thread entered (profiling)
   u32 intc_stat() const { return intc_stat_; }
   void intc_ack(u32 bits) { intc_stat_ &= ~bits; }
   u32 intc_mask() {
@@ -204,6 +205,7 @@ private:
   std::vector<Pending> pending_;                 // interrupt handler calls queued by pump(), run by deliver()
   std::vector<std::pair<int, u32>> raised_;      // (kind, cause) raised by devices and not yet queued
   u32 intc_mask_ = 0, dmac_mask_ = 0, dmac_deferred_ = 0;
+  std::uint64_t intc_raised_[16] = {}, dmac_raised_[16] = {};  // how many times each INTC cause was raised (diagnostics)
   std::atomic<u32> intc_stat_{0}, gs_csr_{0};
   Cpu idle_cpu_;                                 // register file for handlers fired while every thread is waiting
   s32 current_ = 0;       // thread holding the baton; 0 nobody, -1 the idle loop

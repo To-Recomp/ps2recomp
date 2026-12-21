@@ -213,6 +213,7 @@ u32 Impl::tex_sample(const Draw& d, double u, double v, bool linear) const {
 // Pixel pipeline
 
 void Impl::pixel(const Draw& d, const Frag& f) {
+  ++stat_pixels;
   const u32 x = static_cast<u32>(f.x), y = static_cast<u32>(f.y);
   const u32 fidx = gsmem::index_of(*d.ffmt, d.fbp, d.fbw, x, y);
   u8* fp = vram + static_cast<std::size_t>(fidx) * static_cast<std::size_t>(d.fbits / 8);
@@ -455,6 +456,34 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb) {
   Frag base;
   to_frag(d, a, base);
   base.q = vb.q;
+  // The common blit: a textured sprite with nearest sampling into a 32-bit frame, without tests, blending or fog. Same arithmetic as
+  // pixel() for these states, without its generality.
+  const bool fast = d.tme && d.fst && !d.mag_lin && !d.filt_differs && !d.abe && !d.ate && !d.date && !d.fge && d.ztst == 1 && d.zmsk && d.fbits == 32 &&
+                    (d.tfx == 0 || d.tfx == 1) && (d.tpsm == gsmem::kCT32 || d.tpsm == gsmem::kCT24);
+  if (fast) {
+    const int cr = to8(base.r), cg = to8(base.g), cb = to8(base.b), ca = to8(base.a);
+    const u32 wmask = d.fbmsk | (d.fpsm == gsmem::kCT24 ? 0xFF000000u : 0u);
+    for (i64 y = iy0; y <= iy1; ++y) {
+      const double tv = ((static_cast<double>(y) + 0.5) - Y0) * rh;
+      const int tvi = ifloor(v0 + (v1 - v0) * tv);
+      for (i64 x = ix0; x <= ix1; ++x) {
+        const double tu = ((static_cast<double>(x) + 0.5) - X0) * rw;
+        const u32 t = tex_fetch(d, ifloor(u0 + (u1 - u0) * tu), tvi);
+        int r = static_cast<int>(t & 0xFF), g = static_cast<int>((t >> 8) & 0xFF), b = static_cast<int>((t >> 16) & 0xFF), a2 = static_cast<int>(t >> 24);
+        if (d.tfx == 0) {
+          r = std::min(255, (r * cr) >> 7); g = std::min(255, (g * cg) >> 7); b = std::min(255, (b * cb) >> 7);
+          if (d.tcc) a2 = std::min(255, (a2 * ca) >> 7); else a2 = ca;
+        } else if (!d.tcc) {
+          a2 = ca;
+        }
+        const u32 val = static_cast<u32>(r) | (static_cast<u32>(g) << 8) | (static_cast<u32>(b) << 16) | ((static_cast<u32>(a2) | (d.fba << 7)) << 24);
+        u8* fp = vram + static_cast<std::size_t>(gsmem::index_of(*d.ffmt, d.fbp, d.fbw, static_cast<u32>(x), static_cast<u32>(y))) * 4;
+        wr32(fp, (rd32(fp) & wmask) | (val & ~wmask));
+      }
+    }
+    stat_pixels += static_cast<u64>(ix1 - ix0 + 1) * static_cast<u64>(iy1 - iy0 + 1);
+    return;
+  }
   for (i64 y = iy0; y <= iy1; ++y) {
     const double tv = ((static_cast<double>(y) + 0.5) - Y0) * rh;
     for (i64 x = ix0; x <= ix1; ++x) {
@@ -575,6 +604,7 @@ void Impl::kick(u64 v, bool has_f, bool do_kick) {
 }
 
 void Impl::draw_primitive() {
+  ++stat_prims;
   Draw d;
   const u64 attr = (prmodecont & 1) ? prim : prmode;
   d.type = static_cast<int>(prim & 7);

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,7 @@ public:
   struct Impl;
 
 private:
+  mutable std::recursive_mutex mu_;  // the GS is driven by the GIF worker, read by the EE threads and by the screenshot
   std::uint64_t stat_regs_[128] = {};
   std::uint64_t stat_last_[128] = {};  // the last value written to each register
   std::uint64_t stat_image_bytes_ = 0;
