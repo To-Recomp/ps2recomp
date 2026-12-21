@@ -827,16 +827,17 @@ void test_png(Fixture& f) {
 }  // namespace
 
 int main() {
-  { Fixture f; test_reset_and_status(f); }
-  { Fixture f; test_transfers(f); }
-  { Fixture f; test_flat_triangles(f); }
-  { Fixture f; test_gouraud(f); }
-  { Fixture f; test_rect_semi_mask_clip(f); }
-  { Fixture f; test_textures(f); }
-  { Fixture f; test_lines(f); }
-  { Fixture f; test_timing(f); }
-  { Fixture f; test_display(f); }
-  { Fixture f; test_png(f); }
+  std::setvbuf(stderr, nullptr, _IONBF, 0);
+  { std::fputs("test_reset_and_status\n", stderr); Fixture f; test_reset_and_status(f); }
+  { std::fputs("test_transfers\n", stderr); Fixture f; test_transfers(f); }
+  { std::fputs("test_flat_triangles\n", stderr); Fixture f; test_flat_triangles(f); }
+  { std::fputs("test_gouraud\n", stderr); Fixture f; test_gouraud(f); }
+  { std::fputs("test_rect_semi_mask_clip\n", stderr); Fixture f; test_rect_semi_mask_clip(f); }
+  { std::fputs("test_textures\n", stderr); Fixture f; test_textures(f); }
+  { std::fputs("test_lines\n", stderr); Fixture f; test_lines(f); }
+  { std::fputs("test_timing\n", stderr); Fixture f; test_timing(f); }
+  { std::fputs("test_display\n", stderr); Fixture f; test_display(f); }
+  { std::fputs("test_png\n", stderr); Fixture f; test_png(f); }
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
