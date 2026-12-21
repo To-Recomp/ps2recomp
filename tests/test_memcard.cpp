@@ -481,9 +481,11 @@ void test_rpc(bool first_run) {
 
     s32 type = -1, fre = -1, fmt = -1;
     if (first_run) {
-      // a new card: "changed" once, then unformatted
+      // a new card: "changed" once, then a present card whose `formatted` word is 0 (XMCSERV); the old numbering folds it into -2
       CHECK(mc.info(0, 0, type, fre, fmt) == -1 && type == 2 && fre == 0 && fmt == 0);
-      CHECK(mc.info(0, 0, type, fre, fmt) == -2 && type == 2 && fre == 0 && fmt == 0);
+      CHECK(mc.info(0, 0, type, fre, fmt) == 0 && type == 2 && fre == 0 && fmt == 0);
+      CHECK(mc.info(0, 0, type, fre, fmt) == 0 && type == 2 && fre == 0 && fmt == 0);  // and it stays so
+      CHECK(mc.call(0x78, mc.desc(0, 0, 0, 1, 1, 0, 0, Mc::kEnd)) == -2);
       CHECK(mc.open("/X", 0x203) == -2);
       CHECK(mc.call(0x10, mc.desc(0, 0, 0, 0, 0, 0, 0, 0)) == 0);  // format
     } else {
@@ -600,7 +602,7 @@ void test_rpc(bool first_run) {
     // unformat at the end of the second run only; the first leaves its card for it
     if (!first_run) {
       CHECK(mc.call(0x11, mc.desc(0, 0, 0, 0, 0, 0, 0, 0)) == 0);
-      CHECK(mc.info(0, 0, type, fre, fmt) == -2 && type == 2 && fmt == 0);
+      CHECK(mc.info(0, 0, type, fre, fmt) == 0 && type == 2 && fmt == 0);
       CHECK(mc.open("/SAVE/KEEP", 1) == -2);
     }
   });
