@@ -9,7 +9,7 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #define PS1RT_UNLIKELY(x) (x)
 #else
-#define PS1RT_UNLIKELY(x) PS1RT_UNLIKELY(!!(x))
+#define PS1RT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
 namespace ps1rt {
