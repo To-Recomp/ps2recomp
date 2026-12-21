@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The program that runs a recompiled PSP game: boots the module from the player's disc image into a Machine, registers the generated code,
+// and runs it, headless (frame limit, screenshots, scripted input) or with a window (when built with SDL2).
+#pragma once
+
+namespace psprt {
+
+// `register_game` is the generated `register_<ns>()`. Arguments (all optional except --disc):
+//   --disc IMAGE.iso          the player's UMD image
+//   --module PATH             the module on the disc (default PSP_GAME/SYSDIR/BOOT.BIN)
+//   --ms-root DIR             host directory standing for the memory stick (ms0:); save data lives in DIR/PSP/SAVEDATA
+//   --frames N                stop after N video frames (default: run until the game exits)
+//   --shot PATH               write the final picture as PNG
+//   --shot-every N:PREFIX     write PREFIX<frame>.png every N frames
+//   --dump-ram PATH           write the RAM at the end
+//   --press FRAME:BUTTONS:HOLD   hold BUTTONS (names joined by '+': select start up right down left l r triangle circle cross square) for HOLD
+//                             frames from frame FRAME; repeatable
+//   --hash-log                print "<frame> <hash>" of every displayed frame (differential checks)
+//   --interpret               run everything in the interpreter instead of the generated code
+//   --realtime                pace to 59.94 frames per second (always on with a window)
+//   --no-window               headless even when built with SDL2
+// Returns the process exit status.
+int run_game(int argc, char** argv, void (*register_game)());
+
+}  // namespace psprt
