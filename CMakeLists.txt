@@ -8,7 +8,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_library(ps2recomp STATIC src/elf.cpp src/r5900.cpp src/analysis.cpp src/sdk.cpp src/codegen.cpp)
+add_library(ps2recomp STATIC src/elf.cpp src/r5900.cpp src/r3000.cpp src/analysis.cpp src/sdk.cpp src/codegen.cpp)
 target_include_directories(ps2recomp PUBLIC include)
 if(MSVC)
   target_compile_options(ps2recomp PRIVATE /W4)
@@ -65,7 +65,7 @@ if(PS2RT_WITH_SDL)
 endif()
 
 add_executable(ps2-analyze tools/ps2_analyze.cpp)
-target_link_libraries(ps2-analyze PRIVATE ps2recomp)
+target_link_libraries(ps2-analyze PRIVATE ps2recomp ps2rt)
 add_executable(ps2-gen tools/ps2_gen.cpp)
 target_link_libraries(ps2-gen PRIVATE ps2recomp ps2rt)
 
@@ -103,6 +103,12 @@ if(BUILD_TESTING)
     add_executable(ps2rt_iopcpu_tests tests/test_iopcpu.cpp)
     target_link_libraries(ps2rt_iopcpu_tests PRIVATE ps2rt)
     add_test(NAME ps2rt_iopcpu_tests COMMAND ps2rt_iopcpu_tests)
+  endif()
+
+  find_program(PS2RT_BASH bash)
+  if(PS2RT_BASH AND NOT WIN32)
+    add_test(NAME ps2_scratch_build COMMAND ${PS2RT_BASH} ${CMAKE_CURRENT_SOURCE_DIR}/tests/scratch_build_test.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/e2e/e2e.elf $<TARGET_FILE:ps2-gen>)
+    set_tests_properties(ps2_scratch_build PROPERTIES DEPENDS ps2_e2e)
   endif()
 
   # End to end: build a synthetic executable, translate it with ps2-gen, compile the result against ps2rt and run it.

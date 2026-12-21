@@ -242,6 +242,38 @@ void test_disc() {
   CHECK(!bad.open("this-file-does-not-exist.iso"));
 }
 
+// A PlayStation 1 dump: the same volume in raw 2352-byte Mode 2 sectors (24-byte header, 2048 user bytes, 280 of EDC/ECC), named by a .cue.
+void test_disc_raw_cue() {
+  const std::vector<unsigned char> iso = make_test_disc();
+  std::vector<unsigned char> raw(iso.size() / 2048 * 2352, 0xEE);
+  for (std::size_t s = 0; s < iso.size() / 2048; ++s) std::memcpy(&raw[s * 2352 + 24], &iso[s * 2048], 2048);
+  {
+    std::ofstream f("ps2rt_test_disc (Track 1).bin", std::ios::binary);
+    f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    std::ofstream c("ps2rt_test_disc.cue");
+    c << "FILE \"ps2rt_test_disc (Track 1).bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n"
+         "FILE \"ps2rt_test_disc (Track 2).bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n";
+  }
+  for (const char* path : {"ps2rt_test_disc.cue", "ps2rt_test_disc (Track 1).bin"}) {
+    Disc d;
+    CHECK(d.open(path));
+    CHECK(d.label() == "TESTDISC" && d.sectors() == 30);
+    Disc::Entry e;
+    CHECK(d.find("/DATA/A.BIN", e) && e.lsn == 24 && e.size == 10);
+    std::vector<std::uint8_t> file;
+    CHECK(d.read_file("README.TXT", file) && file.size() == 5000 && std::memcmp(file.data(), "hello", 5) == 0 && file[5] == 0 && file[4999] == 0);
+  }
+  std::remove("ps2rt_test_disc (Track 1).bin");
+  std::remove("ps2rt_test_disc.cue");
+  Disc missing_track;
+  {
+    std::ofstream c("ps2rt_test_missing.cue");
+    c << "FILE \"nowhere.bin\" BINARY\n";
+  }
+  CHECK(!missing_track.open("ps2rt_test_missing.cue"));
+  std::remove("ps2rt_test_missing.cue");
+}
+
 // CRI's CVM archives: a 3-sector header, then an ISO 9660 volume whose sector numbers count from its own start.
 void test_disc_cvm() {
   std::vector<unsigned char> img(70 * 2048, 0);
@@ -410,6 +442,7 @@ void test_fileio() {
 int main() {
   test_sif_protocol();
   test_disc();
+  test_disc_raw_cue();
   test_disc_cvm();
   test_fileio();
   if (g_failures) {
