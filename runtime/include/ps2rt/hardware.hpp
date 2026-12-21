@@ -55,6 +55,7 @@ private:
     // Channels 3 and 4 are not over before the IPU has delivered / taken everything queued up to this transfer (cumulative
     // quadword counts, compared with ipu_out_delivered_ / ipu_in_taken_).
     std::uint64_t ipu_out_mark = 0, ipu_in_mark = 0;
+    u32 qwords = 0;  // moved by the transfer (GIF_STAT.FQC counts the channel 2 ones while they are in flight)
   };
   std::vector<DmaDone> dma_done_;
   // Hands `qwords` quadwords at `addr` to the device behind a channel (GIF, VIF1) or drops them (channels nobody listens to).
