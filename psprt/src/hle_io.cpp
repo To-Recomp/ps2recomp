@@ -249,8 +249,8 @@ void IoGetstat(Cpu& c) {
     return ret(c, kErrNoEnt);
   }
   const u32 out = arg(c, 1);
-  if (u8* p = guest_ptr(c, out, 96)) {
-    std::memset(p, 0, 96);
+  if (u8* p = guest_ptr(c, out, 88)) {  // sizeof(SceIoStat) is 88: the game packs these structs back to back
+    std::memset(p, 0, 88);
     const u32 mode = dir ? 0x1000 | 0x1ff : 0x2000 | 0x1ff, attr = dir ? 0x10 : 0x20;
     std::memcpy(p, &mode, 4);
     std::memcpy(p + 4, &attr, 4);
