@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -550,9 +552,11 @@ void test_iso() {
 }  // namespace
 
 int main() {
-  char tmpl[] = "/tmp/ps1rt_cdrom_XXXXXX";
-  if (!mkdtemp(tmpl)) return 2;
-  g_dir = tmpl;
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("ps1rt_cdrom_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::error_code ec;
+  if (!fs::create_directories(dir, ec)) return 2;
+  g_dir = dir.generic_string();
   build_disc();
   test_decoder();
   test_registers_and_commands();
@@ -560,8 +564,7 @@ int main() {
   test_xa();
   test_cdda();
   test_iso();
-  std::string cleanup = "rm -rf " + g_dir;
-  if (std::system(cleanup.c_str()) != 0) {}
+  fs::remove_all(dir, ec);
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
