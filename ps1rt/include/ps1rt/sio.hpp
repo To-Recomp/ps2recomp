@@ -23,6 +23,8 @@ public:
   // Input from the front-end. `buttons` is the hardware word, active low (bit 0 select, 1 L3, 2 R3, 3 start, 4 up, 5 right, 6 down, 7 left,
   // 8 L2, 9 R2, 10 L1, 11 R1, 12 triangle, 13 circle, 14 cross, 15 square) with 1 = released; sticks are 0..255 centred on 128.
   void set_pad(unsigned port, u16 buttons, u8 right_x = 128, u8 right_y = 128, u8 left_x = 128, u8 left_y = 128, bool analog = false);
+  // Rumble motors as last commanded by the game on a DualShock (small: on/off, large: 0..255); false when no analog pad is attached.
+  bool pad_rumble(unsigned port, u8& small_motor, u8& large_motor) const;
   // Memory card images (128 KiB raw files, created formatted when missing). Empty path = no card in the slot.
   bool set_memcard(unsigned port, const std::string& path);
   // Direct access for the BIOS high-level emulation (the card file API works on the image, not through the serial protocol): the 128 KiB

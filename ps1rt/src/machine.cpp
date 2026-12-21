@@ -36,6 +36,7 @@ void Machine::run_events() {
     kernel.interrupt(cpu);
     delivering = false;
   }
+  if (on_event) on_event();
 }
 
 void Machine::ram_written(u32 addr, u32 len) {

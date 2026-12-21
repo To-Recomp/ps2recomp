@@ -10,6 +10,13 @@ struct Cpu;
 // High-level emulation of the BIOS the game expects: the state it leaves behind when it starts an executable, the three function tables
 // (A0h, B0h, C0h), the exception handler with its interrupt queue, events, the file API of the memory cards ("bu00:"), the heap, C
 // library functions, critical sections, and the exception/syscall entry points. No BIOS image is used or needed.
+//
+// Layout: the retail kernel's (A table at 0x200, C table at 0x674, B table at 0x874, table of tables at 0x100, control blocks in the 8 KiB
+// "kernel memory" at 0xe000). Every table entry is a code address in kernel RAM that call() dispatches to the C++ function.
+//
+// Exceptions: ReturnFromException (B0 0x17) never returns on the real console; here it throws ps1rt::ReturnFromExceptionSignal, which
+// interrupt() catches. Generated code between the two must therefore be compiled with exception unwinding enabled (the default) and must
+// not catch (...) or sit in a noexcept function. Threads (OpenTh/ChangeTh) are not supported: generated code runs on the host stack.
 class Kernel {
 public:
   explicit Kernel(Machine& machine);
@@ -29,6 +36,16 @@ public:
   // 0). Runs the game's registered interrupt handlers (SysEnqIntRP queue, events, callbacks) as the BIOS exception handler would, with
   // the CPU state saved and restored around it.
   void interrupt(Cpu& c);
+
+  // The kernel's own interrupt handlers and exit routines are code addresses in kernel RAM (so chain elements, HookEntryInt structures and
+  // BIOS jump tables can name them); the dispatcher reaches them through generated stubs that land here. `id` is internal.
+  void hle_internal(Cpu& c, unsigned id);
+
+  // WaitEvent / _card_wait let emulated time pass (service()) until the event fires. A wait longer than `cycles` CPU cycles would hang the
+  // real console forever; it is reported and aborts instead. Default 20 seconds.
+  void set_wait_limit(u64 cycles);
+  // Region letter of the version string the ROM window carries ("System ROM Version 4.5 05/25/00 A" at 0xbfc7ff32): 'J', 'A' or 'E'.
+  void set_rom_region(char region);
 
 private:
   struct Impl;

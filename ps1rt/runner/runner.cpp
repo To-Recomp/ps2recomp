@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "runner.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "ps1rt/dispatch.hpp"
+#include "ps1rt/machine.hpp"
+#include "ps2rt/disc.hpp"
+#ifdef PS1RT_SDL
+#include <atomic>
+#include "sdl_frontend.hpp"
+#endif
+
+namespace ps1rt {
+
+namespace {
+
+struct Press { u64 frame; u16 mask; u64 hold; };
+
+struct Options {
+  std::string disc, exe, memcard_a, memcard_b, shot, shot_prefix;
+  u64 frames = 0, shot_every = 0;
+  bool realtime = false, window = true;
+  std::vector<Press> presses;
+};
+
+int button_bit(const std::string& n) {
+  static const char* names[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+  for (int i = 0; i < 16; ++i) if (n == names[i]) return i;
+  return -1;
+}
+
+bool parse_press(const std::string& s, Press& out) {
+  const auto a = s.find(':'), b = s.rfind(':');
+  if (a == std::string::npos || a == b) return false;
+  out.frame = std::strtoull(s.substr(0, a).c_str(), nullptr, 10);
+  out.hold = std::strtoull(s.substr(b + 1).c_str(), nullptr, 10);
+  out.mask = 0;
+  std::string names = s.substr(a + 1, b - a - 1);
+  for (std::size_t pos = 0; pos <= names.size();) {
+    const auto plus = names.find('+', pos);
+    const std::string n = names.substr(pos, plus == std::string::npos ? std::string::npos : plus - pos);
+    const int bit = button_bit(n);
+    if (bit < 0) return false;
+    out.mask |= static_cast<u16>(1u << bit);
+    if (plus == std::string::npos) break;
+    pos = plus + 1;
+  }
+  return true;
+}
+
+bool parse(int argc, char** argv, Options& o) {
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+    const char* v = nullptr;
+    if (a == "--disc" && (v = next())) o.disc = v;
+    else if (a == "--exe" && (v = next())) o.exe = v;
+    else if (a == "--memcard-a" && (v = next())) o.memcard_a = v;
+    else if (a == "--memcard-b" && (v = next())) o.memcard_b = v;
+    else if (a == "--frames" && (v = next())) o.frames = std::strtoull(v, nullptr, 10);
+    else if (a == "--shot" && (v = next())) o.shot = v;
+    else if (a == "--shot-every" && (v = next())) {
+      const std::string s = v;
+      const auto c = s.find(':');
+      if (c == std::string::npos) return false;
+      o.shot_every = std::strtoull(s.substr(0, c).c_str(), nullptr, 10);
+      o.shot_prefix = s.substr(c + 1);
+    } else if (a == "--press" && (v = next())) {
+      Press p;
+      if (!parse_press(v, p)) {
+        std::fprintf(stderr, "bad --press %s (FRAME:BUTTON[+BUTTON]:HOLD)\n", v);
+        return false;
+      }
+      o.presses.push_back(p);
+    } else if (a == "--realtime") o.realtime = true;
+    else if (a == "--no-window") o.window = false;
+    else {
+      std::fprintf(stderr, "unknown or incomplete argument: %s\n", a.c_str());
+      return false;
+    }
+  }
+  if (o.disc.empty()) {
+    std::fputs("usage: <game> --disc IMAGE.cue [--exe NAME] [--memcard-a P] [--memcard-b P] [--frames N] [--shot PNG] [--shot-every N:PREFIX]\n"
+               "              [--press FRAME:BUTTONS:HOLD]... [--realtime]\n", stderr);
+    return false;
+  }
+  return true;
+}
+
+// The boot executable named by SYSTEM.CNF ("BOOT = cdrom:\SLPS_030.50;1").
+std::string boot_name(ps2rt::Disc& disc) {
+  std::vector<std::uint8_t> cnf;
+  if (!disc.read_file("SYSTEM.CNF", cnf)) return {};
+  const std::string text(cnf.begin(), cnf.end());
+  const auto at = text.find("BOOT");
+  if (at == std::string::npos) return {};
+  auto eq = text.find('=', at);
+  if (eq == std::string::npos) return {};
+  std::string v = text.substr(eq + 1, text.find_first_of("\r\n", eq) - eq - 1);
+  const auto colon = v.find(':');
+  if (colon != std::string::npos) v = v.substr(colon + 1);
+  while (!v.empty() && (v.front() == ' ' || v.front() == '\\' || v.front() == '/')) v.erase(v.begin());
+  const auto semi = v.find(';');
+  if (semi != std::string::npos) v.resize(semi);
+  while (!v.empty() && v.back() == ' ') v.pop_back();
+  return v;
+}
+
+u32 le32(const std::vector<std::uint8_t>& b, std::size_t at) { return b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (static_cast<u32>(b[at + 3]) << 24); }
+
+}  // namespace
+
+int run_game(int argc, char** argv, void (*register_game)()) {
+  Options o;
+  if (!parse(argc, argv, o)) return 2;
+
+  ps2rt::Disc disc;
+  if (!disc.open(o.disc)) {
+    std::fprintf(stderr, "cannot read %s as an ISO 9660 disc image\n", o.disc.c_str());
+    return 1;
+  }
+  const std::string exe_name = o.exe.empty() ? boot_name(disc) : o.exe;
+  std::vector<std::uint8_t> exe;
+  if (exe_name.empty() || !disc.read_file(exe_name, exe) || exe.size() < 0x800 || std::memcmp(exe.data(), "PS-X EXE", 8) != 0) {
+    std::fprintf(stderr, "no PS-X EXE '%s' on the disc\n", exe_name.c_str());
+    return 1;
+  }
+  const u32 pc = le32(exe, 0x10), gp = le32(exe, 0x14), addr = le32(exe, 0x18), size = le32(exe, 0x1c);
+  const u32 sp_base = le32(exe, 0x30), sp_off = le32(exe, 0x34);
+  const u32 phys = addr & 0x1fffff;
+  if (size > exe.size() - 0x800 || phys + size > 0x200000) {
+    std::fputs("executable header does not fit the file or RAM\n", stderr);
+    return 1;
+  }
+
+  Machine m;
+  register_game();
+  std::string err;
+  if (!m.cdrom.open(o.disc, &err)) {
+    std::fprintf(stderr, "cdrom: %s\n", err.c_str());
+    return 1;
+  }
+  if (!o.memcard_a.empty()) m.sio.set_memcard(0, o.memcard_a);
+  if (!o.memcard_b.empty()) m.sio.set_memcard(1, o.memcard_b);
+  m.spu.cd_audio = [&m](s16& l, s16& r) { return m.cdrom.audio_frame(l, r); };
+
+  std::memcpy(m.ram.data() + phys, exe.data() + 0x800, size);
+  const u32 sp = (sp_base ? sp_base + sp_off : 0x801fff00u);
+  m.kernel.set_rom_region(m.cdrom.disc_region() ? m.cdrom.disc_region() : 'A');
+  m.kernel.boot(sp, gp);
+  Cpu& c = m.cpu;
+  c.r[28] = gp;
+  c.r[29] = c.r[30] = sp;
+  c.r[31] = 0;
+  c.ovl_dirty = true;
+
+  // Frame-driven work: input script, screenshots, frame limit, real-time pacing.
+  u64 last_frame = 0;
+  const auto start = std::chrono::steady_clock::now();
+#ifdef PS1RT_SDL
+  std::unique_ptr<SdlFrontend> window;
+  if (o.window) {
+    window = std::make_unique<SdlFrontend>(m, "Tales of Eternia", 3, false);
+    o.realtime = true;
+  }
+#endif
+  m.on_event = [&] {
+    const u64 f = m.gpu.frames();
+    if (f == last_frame) return;
+    last_frame = f;
+    u16 held = 0;
+    for (const Press& p : o.presses) if (f >= p.frame && f < p.frame + p.hold) held |= p.mask;
+    if (!o.presses.empty()) m.sio.set_pad(0, static_cast<u16>(~held));  // scripted input; a window feeds the pad itself
+#ifdef PS1RT_SDL
+    if (window) window->publish_frame();
+#endif
+    if (o.shot_every && f % o.shot_every == 0) m.gpu.save_png(o.shot_prefix + std::to_string(f) + ".png");
+    if (o.realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(f * 1000000 / 60));
+    if (o.frames && f >= o.frames) {
+      if (!o.shot.empty() && !m.gpu.save_png(o.shot)) std::fprintf(stderr, "cannot write %s\n", o.shot.c_str());
+      m.sio.flush();
+      std::fprintf(stderr, "stopped after %llu frames (%llu cycles)\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(m.cpu.cycles));
+      std::exit(0);
+    }
+  };
+
+#ifdef PS1RT_SDL
+  if (window) {
+    // The game runs on its own thread; this one shows the window until it is closed (the process then ends with the game thread).
+    std::atomic<bool> game_done{false};
+    std::thread game([&] {
+      call(c, pc);
+      game_done = true;
+    });
+    window->run(game_done);
+    m.sio.flush();
+    std::fflush(stderr);
+    std::_Exit(0);
+  }
+#endif
+  call(c, pc);
+  m.sio.flush();
+  std::fputs("the game returned from its entry point\n", stderr);
+  return 0;
+}
+
+}  // namespace ps1rt

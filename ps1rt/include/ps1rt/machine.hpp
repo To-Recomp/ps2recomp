@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -82,6 +83,8 @@ public:
   // Called through service(): tick every device and deliver an interrupt when one is pending and enabled.
   void run_events();
   bool delivering = false;
+  // Called at the end of every run_events() (about every 2000 cycles): the front-end presents frames, pumps window events, paces real time.
+  std::function<void()> on_event;
 
   // A DMA (or the CPU through a kernel call) wrote [addr, addr+len) of main RAM.
   void ram_written(u32 addr, u32 len);

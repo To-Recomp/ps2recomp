@@ -29,6 +29,8 @@ public:
   void render(s16* out, u32 frames);
   // CD audio (CDDA and XA-ADPCM): called once per 44100 Hz frame while the CD controller is playing; returns false when there is none.
   std::function<bool(s16& left, s16& right)> cd_audio;
+  // External audio (expansion port, I2SB): same contract as cd_audio, mixed with the BVOL registers when ATTR.bit1 is set.
+  std::function<bool(s16& left, s16& right)> ext_audio;
 
 private:
   struct Impl;

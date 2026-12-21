@@ -35,6 +35,13 @@ public:
 
   // Last logical block that the controller read into RAM by DMA 3 and the RAM address (the dispatcher uses it to recognise overlays).
   struct DmaNote { u32 lba = 0, count = 0, ram_addr = 0; };
+  // The sector(s) the last DMA 3 transfer took: lba (logical block, 0 = 00:02:00) of the sector it began with and how many it covered.
+  // ram_addr is left 0: the DMA controller does not tell the device where the words go.
+  const DmaNote& last_dma() const;
+
+  // Region of the licensed disc ('I' Japan, 'A' America, 'E' Europe) read from the licence sectors at the start of the disc; 0 when the
+  // disc is missing, unlicensed or an audio disc. The controller accepts the disc of any region (GetID returns this disc's own SCEx).
+  char disc_region() const;
 
 private:
   struct Impl;

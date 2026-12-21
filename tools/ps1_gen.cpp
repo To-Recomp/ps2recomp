@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// ps1-gen: turns a PlayStation 1 executable into C++ that runs on the ps1rt library.
+//   ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]...
+//   ps1-gen - <out-dir> --iso GAME.cue --config GAME.cfg
+// The second form reads the executable and the overlays named in the config from the player's disc image. Config lines (`#` starts a
+// comment):
+//   exe NAME                 the PS-X EXE on the disc (also written to <out-dir>/NAME for the runner)
+//   base 0xADDR              the load address of the overlays that follow (overridden by an address on the overlay line)
+//   overlay NAME PATH [0xADDR]   a code file the game loads at run time (see ps1rt::register_overlay)
+// An overlay has no header: its load address must be given (`base`, the optional address, or --base for all that have none).
+// <out-dir>/CMakeLists.txt defines the static library `<ns>_recomp` (default namespace "game") that links ps1rt.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "ps2recomp/analysis.hpp"
+#include "ps2recomp/codegen_r3000.hpp"
+#include "ps2recomp/elf.hpp"
+#include "ps2rt/disc.hpp"
+
+using namespace ps2recomp;
+
+namespace {
+
+std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
+  std::uint64_t h = 0xcbf29ce484222325ull;
+  for (std::size_t i = 0; i < size; ++i) h = (h ^ data[i]) * 0x100000001b3ull;
+  return h;
+}
+
+struct OverlaySource {
+  std::string name;
+  std::vector<std::uint8_t> bytes;
+  std::uint32_t base = 0;
+  bool have_base = false;
+};
+
+std::vector<std::uint8_t> read_file(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw Error("cannot read " + path);
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void write_if_changed(const std::filesystem::path& p, const std::string& text) {
+  {  // leave a file alone when it already holds the same text, so that a build does not recompile it
+    std::ifstream existing(p, std::ios::binary);
+    if (existing) {
+      const std::string old((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+      if (old == text) return;
+    }
+  }
+  std::ofstream o(p, std::ios::binary);  // binary: the same bytes on every platform
+  o.write(text.data(), static_cast<std::streamsize>(text.size()));
+  if (!o) throw Error("cannot write " + p.string());
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    if (argc < 3) {
+      std::fputs("usage: ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]...\n"
+                 "       ps1-gen - <out-dir> --iso GAME.cue --config GAME.cfg\n", stderr);
+      return 2;
+    }
+    GenOptions opt;
+    bool stats = false, have_default_base = false;
+    std::uint32_t default_base = 0;
+    std::vector<std::string> overlay_args;
+    std::string iso_path, config_path;
+    for (int i = 3; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "--namespace" && i + 1 < argc) opt.ns = argv[++i];
+      else if (a == "--per-file" && i + 1 < argc) opt.instructions_per_file = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+      else if (a == "--stats") stats = true;
+      else if (a == "--base" && i + 1 < argc) { default_base = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0)); have_default_base = true; }
+      else if (a == "--overlay" && i + 1 < argc) overlay_args.push_back(argv[++i]);
+      else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
+      else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
+      else {
+        std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
+        return 2;
+      }
+    }
+    const std::filesystem::path out = argv[2];
+    std::vector<OverlaySource> overlays;
+    std::vector<std::uint8_t> exe_bytes;
+    std::string exe_name;
+    if (!iso_path.empty() || !config_path.empty()) {
+      if (iso_path.empty() || config_path.empty()) throw Error("--iso and --config go together");
+      ps2rt::Disc disc;
+      if (!disc.open(iso_path)) throw Error("cannot read " + iso_path + " as an ISO 9660 image");
+      std::ifstream cfg(config_path);
+      if (!cfg) throw Error("cannot read " + config_path);
+      std::string line;
+      std::uint32_t base = default_base;
+      bool have_base = have_default_base;
+      while (std::getline(cfg, line)) {
+        if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+        std::istringstream ls(line);
+        std::string kind;
+        if (!(ls >> kind)) continue;
+        if (kind == "exe") {
+          ls >> exe_name;
+          if (exe_name.empty()) throw Error("bad exe line in " + config_path + ": " + line);
+          if (!disc.read_file(exe_name, exe_bytes)) throw Error("the disc has no " + exe_name);
+        } else if (kind == "base") {
+          std::string v;
+          ls >> v;
+          if (v.empty()) throw Error("bad base line in " + config_path + ": " + line);
+          base = static_cast<std::uint32_t>(std::strtoul(v.c_str(), nullptr, 0));
+          have_base = true;
+        } else if (kind == "overlay") {
+          OverlaySource o;
+          std::string path, at;
+          ls >> o.name >> path >> at;
+          if (o.name.empty() || path.empty()) throw Error("bad overlay line in " + config_path + ": " + line);
+          if (!disc.read_file(path, o.bytes)) throw Error("the disc has no " + path);
+          o.base = at.empty() ? base : static_cast<std::uint32_t>(std::strtoul(at.c_str(), nullptr, 0));
+          o.have_base = !at.empty() || have_base;
+          overlays.push_back(std::move(o));
+        } else {
+          throw Error("unknown line in " + config_path + ": " + line);
+        }
+      }
+      if (exe_bytes.empty()) throw Error(config_path + " names no executable (exe NAME)");
+      std::filesystem::create_directories(out);
+      std::ofstream(out / exe_name, std::ios::binary).write(reinterpret_cast<const char*>(exe_bytes.data()), static_cast<std::streamsize>(exe_bytes.size()));
+    } else {
+      exe_bytes = read_file(argv[1]);
+    }
+    for (const std::string& arg : overlay_args) {
+      const std::size_t eq = arg.find('=');
+      if (eq == std::string::npos || eq == 0) throw Error("--overlay expects NAME=FILE[@ADDRESS]: " + arg);
+      OverlaySource o;
+      o.name = arg.substr(0, eq);
+      std::string path = arg.substr(eq + 1);
+      const std::size_t at = path.rfind('@');
+      if (at != std::string::npos) {
+        o.base = static_cast<std::uint32_t>(std::strtoul(path.c_str() + at + 1, nullptr, 0));
+        o.have_base = true;
+        path.resize(at);
+      } else if (have_default_base) {
+        o.base = default_base;
+        o.have_base = true;
+      }
+      o.bytes = read_file(path);
+      overlays.push_back(std::move(o));
+    }
+
+    const Elf exe = Elf::from_psx(exe_bytes);
+    std::filesystem::create_directories(out);
+    std::vector<GenFile> files;
+    GenStats st;
+    for (OverlaySource& o : overlays) {
+      if (!o.have_base) throw Error("overlay " + o.name + " has no load address: give `base 0xADDR`, NAME PATH 0xADDR or --base");
+      if (o.bytes.empty()) throw Error("overlay " + o.name + " is empty");
+      if (o.base < 0x20000000u) o.base |= 0x80000000u;  // KSEG0 form, as the dispatcher looks overlay functions up
+      const Elf image = Elf::from_raw(o.base, o.bytes, o.base, static_cast<std::uint32_t>(o.bytes.size()));
+      AnalysisOptions ao;
+      ao.isa = Isa::R3000;
+      ao.whole_code_range = true;
+      const Analysis oa = analyze(image, ao);
+      GenOptions oo;
+      oo.ns = "ov_" + o.name;
+      oo.instructions_per_file = opt.instructions_per_file;
+      oo.overlay_base = o.base;
+      oo.overlay_size = static_cast<std::uint32_t>(o.bytes.size());
+      oo.overlay_hash = fnv1a(o.bytes.data(), o.bytes.size());
+      GenStats os;
+      for (GenFile& f : r3000::generate(image, oa, oo, &os)) {
+        if (f.name.size() > 4 && f.name.compare(f.name.size() - 4, 4, ".cpp") == 0) opt.overlay_sources.push_back(f.name);
+        files.push_back(std::move(f));
+      }
+      opt.overlay_namespaces.push_back(oo.ns);
+      std::printf("overlay %s at 0x%08x, %zu bytes: %u functions, %u instructions\n", o.name.c_str(), o.base, o.bytes.size(), os.functions, os.instructions);
+    }
+    AnalysisOptions ao;
+    ao.isa = Isa::R3000;
+    const Analysis an = analyze(exe, ao);
+    for (GenFile& f : r3000::generate(exe, an, opt, &st)) files.push_back(std::move(f));
+    for (const GenFile& f : files) write_if_changed(out / f.name, f.text);
+    std::printf("%u functions, %u instructions in %zu files; %u tail calls, %u indirect jumps, %u invalid words\n", st.functions, st.instructions, files.size(),
+                st.tail_calls, st.indirect_jumps, st.invalid_words);
+    if (stats) {
+      for (const auto& m : st.mnemonics) std::printf("%8u  %s\n", m.second, m.first.c_str());
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 1;
+  }
+}
