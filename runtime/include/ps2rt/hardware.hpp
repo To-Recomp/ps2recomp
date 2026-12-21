@@ -59,7 +59,8 @@ private:
   };
   std::vector<DmaDone> dma_done_;
   // Hands `qwords` quadwords at `addr` to the device behind a channel (GIF, VIF1) or drops them (channels nobody listens to).
-  void dma_feed(unsigned channel, u32 addr, u32 qwords);
+  // `tadr_after` is, for a source-chain transfer, the address of the tag that follows the one these quadwords came from.
+  void dma_feed(unsigned channel, u32 addr, u32 qwords, u32 tadr_after = 0, bool chained = false, u32 tag_hi = 0);
   u32 chain(unsigned channel, u32 base);  // source-chain transfer; returns the number of quadwords moved
   // The IPU's side of channels 3 and 4. A transfer is queued as segments of guest memory and pumped between the IPU and memory
   // whenever something could make progress (a command, a FIFO access, a new transfer): channel 4 segments enter the input FIFO
@@ -68,7 +69,16 @@ private:
   struct IpuSegment {
     u32 addr;  // resolved physical or scratchpad address
     u32 qwords;
+    u32 vaddr = 0;       // the address as the program gave it, advanced as the quadwords move (D4_MADR)
+    u32 tadr_after = 0;  // D4_TADR while this segment moves: the next tag of a source chain
+    bool chained = false;
+    u32 tag_hi = 0;  // the tag's upper half as CHCR shows it (TAG field)
   };
+  // A running channel 4 transfer shows its progress in D4_MADR, D4_QWC and D4_TADR, as the hardware does: programs size their
+  // stream buffers from them. Once everything moved they hold the values a finished transfer leaves.
+  void ipu_sync_regs();
+  void ipu_stop();
+  struct { bool set = false, chained = false; u32 madr = 0, tadr = 0; } ipu_final_;
   std::mutex ipu_mu_;  // guards ipu_ and the queues below; taken before (never inside) the kernel's lock
   Ipu ipu_;
   std::vector<IpuSegment> ipu_to_, ipu_from_;
