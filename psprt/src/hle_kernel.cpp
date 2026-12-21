@@ -457,7 +457,7 @@ void sceKernelStderr(Cpu& c) { RETV(2); }
 
 // ---- UMD -------------------------------------------------------------------------------------------------------------------------
 void sceUmdGetDriveStat(Cpu& c) { RETV(0x32); }  // present, initialised, ready
-void sceUmdWaitDriveStat(Cpu& c) { RETV(0x32); }
+void sceUmdWaitDriveStat(Cpu& c) { RETV(0); }  // the wait for the requested status succeeds at once (callers loop until it returns 0)
 void sceUmdActivate(Cpu& c) { RETV(0); }
 
 const HleEntry kTable[] = {

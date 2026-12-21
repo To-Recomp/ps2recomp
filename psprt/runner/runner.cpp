@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 
+#include "psprt/audio.hpp"
 #include "psprt/machine.hpp"
 #ifdef PSPRT_SDL
 #include "sdl_frontend.hpp"
@@ -49,6 +50,7 @@ bool parse_press(const std::string& s, Press& out) {
 int run_game(int argc, char** argv, void (*register_game)()) {
   Options o;
   bool window = true;
+  std::string wav_path;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -57,6 +59,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     else if (a == "--module" && (v = next())) o.module_path = v;
     else if (a == "--module-file" && (v = next())) o.module_file = v;
     else if (a == "--ms-root" && (v = next())) o.ms_root = v;
+    else if (a == "--wav" && (v = next())) wav_path = v;
     else if (a == "--frames" && (v = next())) o.frames = std::strtoull(v, nullptr, 10);
     else if (a == "--shot" && (v = next())) o.shot = v;
     else if (a == "--dump-ram" && (v = next())) o.dump_ram = v;
@@ -86,11 +89,25 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   hle_init_all();
   register_game();
   (void)window;
+  // --wav: everything the game plays, mixed to 44.1 kHz stereo in virtual time, up to the machine's final clock.
+  WavWriter wav;
+  AudioStream audio([&wav](const s16* pcm, u32 frames) { wav.write(pcm, frames); }, [] { return g_machine ? g_machine->now_us() : 0; });
+  if (!wav_path.empty()) {
+    if (!wav.open(wav_path)) { std::fprintf(stderr, "cannot write %s\n", wav_path.c_str()); return 2; }
+    o.audio_sink = audio.sink();
+  }
   Machine machine(o);
+  int status;
 #ifdef PSPRT_SDL
-  if (window) return run_with_window(machine);
+  if (window) status = run_with_window(machine);
+  else
 #endif
-  return machine.run();
+    status = machine.run();
+  if (!wav_path.empty()) {
+    audio.update();
+    wav.close();
+  }
+  return status;
 }
 
 }  // namespace psprt
