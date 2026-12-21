@@ -73,7 +73,7 @@ inline void test_mac_flags() {
   p.add(U(0x2B, XYZW, 2, 2, 4), FMOR(1, 0));                        // 3: MAX sets no flags; FMOR sees the old MAC (0)
   p.add(UNOP, FMOR(2, 0));                                          // 4
   p.add(UNOP, FMOR(3, 0));                                          // 5
-  p.add(UNOP, FMOR(4, 0));                                          // 6: 4 cycles after the ADD: 0x4902
+  p.add(UNOP, FMOR(4, 0));                                          // 6: 4 cycles after the ADD: 0x2049
   p.add(UNOP, FLAG12(0x16, 5, 0xFFF));                              // FSAND vi5 = status
   p.add(UNOP, IADDIU(6, 0, 0x7FFF));
   p.add(UNOP, FMAND(7, 6));                                         // vi7 = mac & 0x7FFF
@@ -82,12 +82,34 @@ inline void test_mac_flags() {
   store(p, 3, 10);
   p.end();
   r.run(p);
-  // MAC: zero x (bit 11) and w (bit 8), sign y (bit 14), overflow z (bit 1)
-  CHECK_EQ(r.rd(8, 0), 0); CHECK_EQ(r.rd(8, 1), 0); CHECK_EQ(r.rd(8, 2), 0x4902);
+  // MAC: zero x (bit 3) and w (bit 0), sign y (bit 6), overflow z (bit 13)
+  CHECK_EQ(r.rd(8, 0), 0); CHECK_EQ(r.rd(8, 1), 0); CHECK_EQ(r.rd(8, 2), 0x2049);
   CHECK_EQ(r.rd(8, 3), 0x2CB);   // Z|S|O plus the sticky copies
-  CHECK_EQ(r.rd(9, 0), 0x4902);
+  CHECK_EQ(r.rd(9, 0), 0x2049);
   CHECK_EQ(r.rd(10, 2), 0x7F7FFFFFu);
   CHECK_EQ(r.rd(10, 1), fb(-2.0f));
+}
+
+// MAX and MINI compare with denormals flushed but return the winning operand's own bits; programs rely on it to move small integers
+// (loaded as raw words) into vector registers.
+inline void test_max_min_keep_bits() {
+  Rig r;
+  r.wr(0, 0, 0x80000000u, 0x00000003u, 0x00000003u);  // 0, -0, denormal, denormal
+  r.wr(1, 0x00000003u, 0x00000003u, 0, fb(-1.0f));    // denormal, denormal, 0, -1
+  Prog p;
+  load_vf(p, 1, 0); load_vf(p, 2, 1);
+  p.add(U(0x2B, XYZW, 2, 1, 3), LNOP);  // MAX vf3 = max(vf1, vf2)
+  p.add(U(0x2F, XYZW, 2, 1, 4), LNOP);  // MINI vf4 = min(vf1, vf2)
+  p.nops(4);
+  store(p, 3, 8); store(p, 4, 9);
+  p.end();
+  r.run(p);
+  // x: 0 vs denormal: not greater, so MAX returns the second operand (bits 3); MINI also returns the second
+  CHECK_EQ(r.rd(8, 0), 3u); CHECK_EQ(r.rd(9, 0), 3u);
+  // z: denormal vs 0: equal after flushing, the second operand (0) wins in both
+  CHECK_EQ(r.rd(8, 2), 0u); CHECK_EQ(r.rd(9, 2), 0u);
+  // w: denormal vs -1: MAX keeps the denormal's bits, MINI returns -1
+  CHECK_EQ(r.rd(8, 3), 3u); CHECK_EQ(r.rd(9, 3), fb(-1.0f));
 }
 
 inline void test_underflow_flag() {
@@ -104,7 +126,7 @@ inline void test_underflow_flag() {
   store(p, 3, 9);
   p.end();
   r.run(p);
-  CHECK_EQ(r.rd(8, 0), 0x880);   // zero x, underflow x
+  CHECK_EQ(r.rd(8, 0), 0x808);   // zero x (bit 3), underflow x (bit 11)
   CHECK_EQ(r.rd(8, 1), 0x145);   // Z|U and sticky
   CHECK_EQ(r.rd(9, 0), 0);
   CHECK_EQ(r.rd(9, 1), fb(1.0f));

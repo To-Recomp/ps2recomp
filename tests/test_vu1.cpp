@@ -17,6 +17,7 @@ int main() {
     t::test_clip_latency_old_value();
     t::test_mac_flags();
     t::test_underflow_flag();
+    t::test_max_min_keep_bits();
     t::test_convert();
     t::test_ldst_forms();
     t::test_random_unit();

@@ -66,6 +66,7 @@ public:
 
 private:
   std::uint64_t stat_regs_[128] = {};
+  std::uint64_t stat_last_[128] = {};  // the last value written to each register
   std::uint64_t stat_image_bytes_ = 0;
   std::vector<u8> vram_;
   Impl* impl_;

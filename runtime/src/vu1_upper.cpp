@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // VU1 upper (FMAC) instructions. Float semantics are those of the EE FPU (fpu.hpp): no NaN/Inf, denormals flush to zero,
-// results truncate toward zero and saturate to +-Fmax. MAC bits per lane: sign 15..12, zero 11..8, underflow 7..4, overflow 3..0
+// results truncate toward zero and saturate to +-Fmax. MAC bits per lane: zero 3..0, sign 7..4, underflow 11..8, overflow 15..12
 // with x as the top bit of each nibble. MAX/MINI/ABS/FTOI/ITOF do not touch the flags.
 #include <cmath>
 #include <cstdio>
@@ -23,10 +23,10 @@ float lane_out(Pending& o, int i, double d, bool flags) {
   const u32 bits = fpu::out(d, fl);
   if (flags) {
     const u32 bit = 8u >> i;
-    if (bits & 0x80000000u) o.mac |= bit << 12;
-    if ((bits & 0x7FFFFFFFu) == 0) o.mac |= bit << 8;
-    if (fl & fpu::kU) o.mac |= bit << 4;
-    if (fl & fpu::kO) o.mac |= bit;
+    if (bits & 0x80000000u) o.mac |= bit << 4;
+    if ((bits & 0x7FFFFFFFu) == 0) o.mac |= bit;
+    if (fl & fpu::kU) o.mac |= bit << 8;
+    if (fl & fpu::kO) o.mac |= bit << 12;
   }
   return fpu::as_float(bits);
 }
@@ -50,8 +50,10 @@ void arith(Core& c, Pending& o, Kind k, u32 dest, unsigned fs, Src s, unsigned f
     if (!lane(dest, i)) continue;
     const double a = din(c.vf[fs].f[i]);
     double b = bq;
-    if (s == Src::Vec) b = din(c.vf[ft].f[i]);
-    else if (s >= Src::X && s <= Src::W) b = din(c.vf[ft].f[static_cast<int>(s) - 1]);
+    float braw = s == Src::Q ? c.read_q() : c.i;
+    if (s == Src::Vec) braw = c.vf[ft].f[i];
+    else if (s >= Src::X && s <= Src::W) braw = c.vf[ft].f[static_cast<int>(s) - 1];
+    if (s == Src::Vec || (s >= Src::X && s <= Src::W)) b = din(braw);
     const double ac = uses_acc ? din(c.acc[i]) : 0.0;
     double r = 0;
     switch (k) {
@@ -62,6 +64,13 @@ void arith(Core& c, Pending& o, Kind k, u32 dest, unsigned fs, Src s, unsigned f
       case Kind::Msub: r = ac - a * b; break;
       case Kind::Max: r = a > b ? a : b; break;
       case Kind::Mini: r = a < b ? a : b; break;
+    }
+    if (k == Kind::Max || k == Kind::Mini) {
+      // The comparison flushes denormals, the result is the winning operand's own bits: MAXi against an integer constant
+      // loaded with LOI is how programs move small integers into vector registers.
+      const float araw = c.vf[fs].f[i];
+      o.v[i] = (k == Kind::Max ? a > b : a < b) ? araw : braw;
+      continue;
     }
     o.v[i] = lane_out(o, i, r, flags);
   }

@@ -35,23 +35,26 @@ inline void test_arith() {
   CHECK_F(r.rd(12, 0), -3); CHECK_F(r.rd(12, 1), 6); CHECK_F(r.rd(12, 2), -3); CHECK_F(r.rd(12, 3), 0);
 }
 
-// LOI, MAXi/MINIi, ABS, MOVE/MR32, vf0 is constant, a lower op in the same pair reads the pre-pair registers.
+// LOI (the upper instruction of the same pair still sees the old I), MAXi/MINIi, ABS, MOVE/MR32, vf0 is constant, a lower op in the
+// same pair reads the pre-pair registers.
 inline void test_misc_upper() {
   Rig r;
   r.wrf(0, 1, -2, 3, -4);
   Prog p;
   load_vf(p, 1, 0);
-  p.add(U(0x22, XYZW, 0, 1, 2), fb(0.5f), kI);   // ADDi vf2 = vf1 + I, LOI 0.5 in the same pair
+  p.add(U(0x22, XYZW, 0, 1, 2), fb(0.5f), kI);   // ADDi vf2 = vf1 + I (the old I, 0), LOI 0.5 in the same pair
+  p.add(U(0x22, XYZW, 0, 1, 8), LNOP);           // ADDi vf8 = vf1 + I (now 0.5)
   p.add(U(0x1D, XYZW, 0, 1, 3), LNOP);           // MAXi vf3
   p.add(U(0x1F, XYZW, 0, 1, 4), LNOP);           // MINIi vf4
   p.add(US(29, XYZW, 5, 1), LNOP);               // ABS vf5 = |vf1|
   p.add(U(0x28, XYZW, 1, 1, 0), LNOP);           // ADD vf0 = vf1 + vf1: ignored
   p.add(U(0x28, XYZW, 1, 1, 6), L2(48, XYZW, 1, 5));  // ADD vf6 = vf1 + vf1 while MOVE vf1 <- vf5: the ADD reads the old vf1
   p.add(UNOP, L2(49, XYZW, 7, 6));               // MR32 vf7 = (vf6.y, z, w, x)
-  store(p, 2, 8); store(p, 3, 9); store(p, 4, 10); store(p, 5, 11); store(p, 0, 12); store(p, 6, 13); store(p, 1, 14); store(p, 7, 15);
+  store(p, 8, 16); store(p, 2, 8); store(p, 3, 9); store(p, 4, 10); store(p, 5, 11); store(p, 0, 12); store(p, 6, 13); store(p, 1, 14); store(p, 7, 15);
   p.end();
   r.run(p);
-  CHECK_F(r.rd(8, 0), 1.5); CHECK_F(r.rd(8, 1), -1.5); CHECK_F(r.rd(8, 2), 3.5); CHECK_F(r.rd(8, 3), -3.5);
+  CHECK_F(r.rd(8, 0), 1); CHECK_F(r.rd(8, 1), -2); CHECK_F(r.rd(8, 2), 3); CHECK_F(r.rd(8, 3), -4);
+  CHECK_F(r.rd(16, 0), 1.5); CHECK_F(r.rd(16, 1), -1.5); CHECK_F(r.rd(16, 2), 3.5); CHECK_F(r.rd(16, 3), -3.5);
   CHECK_F(r.rd(9, 0), 1); CHECK_F(r.rd(9, 1), 0.5); CHECK_F(r.rd(9, 2), 3); CHECK_F(r.rd(9, 3), 0.5);
   CHECK_F(r.rd(10, 0), 0.5); CHECK_F(r.rd(10, 1), -2); CHECK_F(r.rd(10, 2), 0.5); CHECK_F(r.rd(10, 3), -4);
   CHECK_F(r.rd(11, 0), 1); CHECK_F(r.rd(11, 1), 2); CHECK_F(r.rd(11, 2), 3); CHECK_F(r.rd(11, 3), 4);

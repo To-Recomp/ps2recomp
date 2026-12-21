@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // GS register file, image transfers, privileged registers, interrupts and the video output composition.
+#include <cstdio>
 #include <algorithm>
 #include <cstring>
 
@@ -95,6 +96,7 @@ void Impl::write_reg(u8 reg, u64 v) {
 
 void Gs::write_reg(u8 reg, u64 value) {
   ++stat_regs_[reg & 0x7F];
+  stat_last_[reg & 0x7F] = value;
   impl_->write_reg(reg, value);
 }
 void Gs::write_image(const u8* data, std::size_t bytes) {
@@ -105,6 +107,12 @@ std::string Gs::stats() const {
   std::string out = "GS: image bytes " + std::to_string(stat_image_bytes_) + ", register writes:";
   for (int i = 0; i < 128; ++i) {
     if (stat_regs_[i]) out += " 0x" + std::to_string(i) + "(dec)=" + std::to_string(stat_regs_[i]);
+  }
+  out += "\nGS: last values:";
+  char b[64];
+  for (const unsigned r : {0x00u, 0x18u, 0x19u, 0x40u, 0x41u, 0x42u, 0x43u, 0x45u, 0x47u, 0x48u, 0x4Cu, 0x4Du, 0x4Eu, 0x4Fu}) {
+    std::snprintf(b, sizeof b, " [%02x]=%llx", r, static_cast<unsigned long long>(stat_last_[r]));
+    out += b;
   }
   return out + "\n";
 }

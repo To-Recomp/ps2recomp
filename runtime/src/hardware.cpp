@@ -337,7 +337,7 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
     }
     if (log && channel == 1 && qwc) {
       std::fprintf(stderr, "[hw]   vif1 data at 0x%08x (%u qw):", data, qwc);
-      for (u32 q = 0; q < qwc && q < 24; ++q) {
+      for (u32 q = 0; q < qwc && q < 64; ++q) {
         u32 w[4];
         std::memcpy(w, mem_.ptr(resolve(data) + q * 16, 16), 16);
         std::fprintf(stderr, " | %08x %08x %08x %08x", w[0], w[1], w[2], w[3]);

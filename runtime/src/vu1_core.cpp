@@ -34,7 +34,7 @@ void Core::flush_flags() {
     const FlagEv& e = fev[fev_head];
     if (e.kind == 0) {
       mac = e.a & 0xFFFF;
-      const u32 now = ((e.a >> 8) & 0xF ? 1u : 0u) | ((e.a >> 12) & 0xF ? 2u : 0u) | ((e.a >> 4) & 0xF ? 4u : 0u) | (e.a & 0xF ? 8u : 0u);
+      const u32 now = (e.a & 0xF ? 1u : 0u) | ((e.a >> 4) & 0xF ? 2u : 0u) | ((e.a >> 8) & 0xF ? 4u : 0u) | ((e.a >> 12) & 0xF ? 8u : 0u);
       status = (status & 0xFF0u) | now | (now << 6);
     } else {
       clip = ((clip << 6) | e.a) & 0xFFFFFFu;
@@ -85,12 +85,12 @@ void Core::run(u32 start) {
     std::memcpy(&w, micro + pc * 8, 8);
     const u32 lo = static_cast<u32>(w), hi = static_cast<u32>(w >> 32);
     const bool ibit = (hi & 0x80000000u) != 0;
-    if (ibit) std::memcpy(&i, &lo, 4);  // LOI: the upper instruction of this pair already sees the new I
     flush_flags();
     Pending pd;
     upper(hi, pd);
     if (!ibit) lower(lo);
     commit(pd);
+    if (ibit) std::memcpy(&i, &lo, 4);  // LOI: the immediate reaches I after this pair; the upper instruction used the old value
     ++cycle;
     if (hi & 0x40000000u) e_hit = true;
     if (pend >= 0) {
