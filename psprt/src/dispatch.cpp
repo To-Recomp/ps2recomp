@@ -32,6 +32,9 @@ const bool g_trace = std::getenv("PSPRT_TRACE_HLE") != nullptr;
 
 }  // namespace
 
+bool g_trace_calls = std::getenv("PSPRT_TRACE_CALLS") != nullptr;
+void trace_call_slow(Cpu& c, u32 pc) { std::fprintf(stderr, "[call] %08x ra=%08x a0=%08x a1=%08x\n", pc, c.r[31], c.r[4], c.r[5]); }
+
 void register_functions(const FuncEntry* table, std::size_t count) {
   for (std::size_t i = 0; i < count; ++i) {
     if (table[i].addr < g_lo) g_lo = table[i].addr;

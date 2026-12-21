@@ -165,7 +165,7 @@ struct Reach {
 
 class Generator {
 public:
-  bool dispatch_calls = false;
+  bool dispatch_calls = false, trace_calls = false;
   Generator(const Elf& elf, const Analysis& a, GenStats& stats) : elf_(elf), an_(a), stats_(stats) {}
 
   std::string function(std::uint32_t entry) {
@@ -380,6 +380,7 @@ private:
       if (i.falls_through() && !r.insns.count(pc + 8)) body += "  bad_code(c, " + addr(pc + 8) + ", \"execution runs off the recompiled code\");\n";
     }
     std::string head = fmt("  tick(c, %u);\n", block_len(r, entry));
+    if (trace_calls) head += "  trace_call(c, " + addr(entry) + ");\n";
     return "void " + func_name(entry) + "(Cpu& c) {\n" + head + body + "}\n";
   }
 
@@ -428,6 +429,7 @@ std::vector<GenFile> generate(const Elf& elf, const Analysis& analysis, const Ge
   GenStats stats;
   Generator g(elf, analysis, stats);
   g.dispatch_calls = options.dispatch_calls;
+  g.trace_calls = options.trace_blocks;
   std::vector<std::uint32_t> entries;
   for (const auto& f : analysis.functions) entries.push_back(f.first);
   std::sort(entries.begin(), entries.end());

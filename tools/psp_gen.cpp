@@ -41,7 +41,7 @@ void write_if_changed(const std::filesystem::path& p, const std::string& text) {
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fputs("usage: psp-gen <module.prx | -> <out-dir> [--iso GAME.iso [--file PATH]] [--base 0xADDR] [--namespace NAME] [--per-file N] [--stats] [--dispatch-calls]\n", stderr);
+      std::fputs("usage: psp-gen <module.prx | -> <out-dir> [--iso GAME.iso [--file PATH]] [--base 0xADDR] [--namespace NAME] [--per-file N] [--stats] [--dispatch-calls] [--trace-calls]\n", stderr);
       return 2;
     }
     GenOptions opt;
@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
       else if (a == "--per-file" && i + 1 < argc) opt.instructions_per_file = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       else if (a == "--stats") stats = true;
       else if (a == "--dispatch-calls") opt.dispatch_calls = true;
+      else if (a == "--trace-calls") opt.trace_blocks = true;
       else if (a == "--base" && i + 1 < argc) base = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
       else if (a == "--file" && i + 1 < argc) file = argv[++i];

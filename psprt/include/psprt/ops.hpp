@@ -18,6 +18,13 @@ void kernel_tick(Cpu& c);
 // The machine's clock: instructions executed by every thread (only one runs at a time) plus the cost of HLE calls.
 extern u64 g_cycles, g_next_event;
 
+// Generated with `psp-gen --trace-calls`: every function reports its entry; PSPRT_TRACE_CALLS=1 prints them (see dispatch.cpp).
+extern bool g_trace_calls;
+void trace_call_slow(Cpu& c, u32 pc);
+inline void trace_call(Cpu& c, u32 pc) {
+  if (__builtin_expect(g_trace_calls, 0)) trace_call_slow(c, pc);
+}
+
 inline void tick(Cpu& c, u32 n) {
   g_cycles += n;
   if (__builtin_expect(g_cycles >= g_next_event, 0)) kernel_tick(c);
