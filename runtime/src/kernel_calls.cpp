@@ -111,8 +111,7 @@ s32 Kernel::refer_thread(s32 id, u32 out) {
 s32 Kernel::change_priority(std::unique_lock<std::mutex>&, s32 id, s32 prio, bool) {
   Thread* t = id == 0 ? &self() : find(id);
   if (!t) return ke::kUnknownThread;
-  if (prio == 0) prio = self().priority;
-  if (prio < 1 || prio > 127) return ke::kIllegalPriority;
+  if (prio < 0 || prio > 127) return ke::kIllegalPriority;  // 0 is the highest priority: the game enters its critical sections with it
   if (t->state == ThreadState::Dormant) return ke::kDormant;
   const s32 old = t->priority;  // the call returns the priority the thread had: programs restore it with a second call
   if (t->state == ThreadState::Ready) {
@@ -127,7 +126,7 @@ s32 Kernel::change_priority(std::unique_lock<std::mutex>&, s32 id, s32 prio, boo
 
 s32 Kernel::rotate_queue(std::unique_lock<std::mutex>& lk, s32 prio, bool irq) {
   Thread& me = self();
-  if (prio == 0) prio = me.priority;
+  if (prio == 0) prio = me.priority;  // rotating "priority 0" means the caller's own queue
   if (prio < 1 || prio > 127) return ke::kIllegalPriority;
   if (!irq && me.state == ThreadState::Running && me.priority == prio) {
     const auto it = ready_.find(prio);

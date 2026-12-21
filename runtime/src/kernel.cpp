@@ -89,8 +89,8 @@ std::string Kernel::describe_threads() {
     const Thread& th = *t.second;
     if (th.deleted) continue;
     char line[160];
-    std::snprintf(line, sizeof line, "thread %d: state %u priority %d wait %u(%d) last function entered 0x%08x%s\n", th.id,
-                  static_cast<unsigned>(th.state), th.priority, static_cast<unsigned>(th.wait), th.wait_id, th.cpu.pc_hint,
+    std::snprintf(line, sizeof line, "thread %d: state %u priority %d wait %u(%d) last function entered 0x%08x, ra 0x%08x%s\n", th.id,
+                  static_cast<unsigned>(th.state), th.priority, static_cast<unsigned>(th.wait), th.wait_id, th.cpu.pc_hint, th.cpu.r[31].w[0],
                   th.id == current_ ? " [running]" : "");
     out += line;
   }
