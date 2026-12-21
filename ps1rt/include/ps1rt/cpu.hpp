@@ -6,6 +6,12 @@
 #include "ps1rt/gte.hpp"
 #include "ps1rt/types.hpp"
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PS1RT_UNLIKELY(x) (x)
+#else
+#define PS1RT_UNLIKELY(x) PS1RT_UNLIKELY(!!(x))
+#endif
+
 namespace ps1rt {
 
 class Machine;
@@ -76,7 +82,7 @@ struct PcSnapshot { u32 pc, r[32]; };
 extern std::vector<PcSnapshot>* g_block_trace;  // block entries (and registers) of generated code built with `ps1-gen --trace-blocks`
 extern std::vector<PcSnapshot>* g_pc_trace;     // every instruction (and registers) the interpreter runs
 inline void trace_block(const Cpu& c, u32 pc) {
-  if (__builtin_expect(g_block_trace != nullptr, 0)) {
+  if (PS1RT_UNLIKELY(g_block_trace != nullptr)) {
     PcSnapshot s;
     s.pc = pc;
     std::memcpy(s.r, c.r, sizeof s.r);
@@ -87,7 +93,7 @@ inline void trace_block(const Cpu& c, u32 pc) {
 #define PS1RT_STORE(NAME, T, SIZE)                                                                            \
   inline void NAME(Cpu& c, u32 a, T v) {                                                                      \
     const u32 p = detail::phys(a);                                                                            \
-    if (__builtin_expect(g_store_trace != nullptr, 0) && (p < 0x800000u || p - 0x1f800000u < 0x400u))         \
+    if (PS1RT_UNLIKELY(g_store_trace != nullptr) && (p < 0x800000u || p - 0x1f800000u < 0x400u))         \
       g_store_trace->push_back({a, static_cast<u32>(v), SIZE});                                               \
     if (p < 0x800000u) {                                                                                      \
       if (c.cop0[12] & Cpu::kSrIsolateCache) return;                                                          \
