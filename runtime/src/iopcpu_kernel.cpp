@@ -280,6 +280,7 @@ void IopRuntime::process_events() {
 
 u32 IopRuntime::call_guest(const Callback& cb, u32 a0, u32 a1, u32 a2) {
   const IopCpu::Snapshot snap = cpu_.snapshot();
+  cpu_.discard_load();  // a load in flight belongs to the interrupted code: it lands when the snapshot is restored, not in the handler
   const u32 sr0 = cpu_.sr;
   const bool switched0 = switched_;
   const u32 sp = nest_ == 0 ? kIntrStackTop : (cpu_.r[29] - 128) & ~7u;

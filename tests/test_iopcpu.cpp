@@ -1332,6 +1332,8 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
   a.beq(s0, t0, "fno12");
   a.ins(addiu(t0, zero, 13));
   a.beq(s0, t0, "fno13");
+  a.ins(addiu(t0, zero, 14));
+  a.beq(s0, t0, "fno14");
   a.ins({srl(t1, s2, 2), addu(t2, s1, zero)});
   a.label("add_loop");
   a.beq(t1, zero, "rpc_ret");
@@ -1449,6 +1451,46 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
   a.la(t0, "d_tick_marker");
   a.ins({lw(t1, 0, t0), nop, sw(t1, 8, s1)});
   a.jmp("rpc_ret");
+  a.label("fno14");  // the fno11 timer while the thread spins on `lw ra; nop; jr ra`: an interrupt between the load and its use must not leak
+                     // the load into the handler (it would return into the thread's code)
+  a.la(t0, "d_timer_hits");
+  a.ins(sw(zero, 0, t0));
+  a.ins({addiu(a0, zero, 1), addiu(a1, zero, 32), addiu(a2, zero, 8)});
+  a.jal("timrman:4");
+  a.la(t0, "d_timid");
+  a.ins(sw(v0, 0, t0));
+  a.ins({addu(a0, v0, zero), addiu(a1, zero, 100)});
+  a.la(a2, "timer_handler");
+  a.ins(addiu(a3, zero, 0x77));
+  a.jal("timrman:20");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), addiu(a1, zero, 1), addu(a2, zero, zero), addiu(a3, zero, 8)});
+  a.jal("timrman:22");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:23");
+  a.la(t1, "spin_next");
+  a.la(t0, "d_cont");
+  a.ins({sw(t1, 0, t0), addiu(t6, zero, 8000)});
+  a.label("spin_loop");
+  a.la(t0, "d_cont");
+  a.ins(lw(ra, 0, t0));
+  a.ins(nop);
+  a.ins(jr(ra));
+  a.ins(nop);
+  a.label("spin_next");
+  a.ins({nop, nop, addiu(t6, t6, static_cast<u32>(-1))});
+  a.bne(t6, zero, "spin_loop");
+  a.ins(nop);
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:24");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:6");
+  a.la(t0, "d_timer_hits");
+  a.ins({lw(t1, 0, t0), nop, sw(t1, 0, s1), addu(t2, t6, zero), sw(t2, 4, s1)});
+  a.jmp("rpc_ret");
   a.label("timer_handler2");  // (arg) -> the next compare value
   a.la(t0, "d_timer2_hits");
   a.ins({lw(t1, 0, t0), nop, addiu(t1, t1, 1), sw(t1, 0, t0), addiu(v0, zero, 3687), jr(ra), nop});
@@ -1470,7 +1512,7 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
     a.word(0x800), a.word(t.second.second);
   }
   a.label("data");
-  for (const char* d : {"d_argc", "d_argv1", "d_sem_hi", "d_sem_lo", "d_sem_irq", "d_sem_tick", "d_hi_marker", "d_lo_marker", "d_irq_marker", "d_irq_arg", "d_tick_marker", "d_intr_state", "d_timid", "d_timer_hits", "d_timer_arg", "d_timer2_hits", "d_setup_ret", "d_clk1", "d_clk1b", "d_clk2",
+  for (const char* d : {"d_argc", "d_argv1", "d_sem_hi", "d_sem_lo", "d_sem_irq", "d_sem_tick", "d_hi_marker", "d_lo_marker", "d_irq_marker", "d_irq_arg", "d_tick_marker", "d_intr_state", "d_cont", "d_timid", "d_timer_hits", "d_timer_arg", "d_timer2_hits", "d_setup_ret", "d_clk1", "d_clk1b", "d_clk2",
                         "d_clk2b", "d_queue", "d_queue1", "d_queue2", "d_queue3", "d_queue4", "d_queue5", "d_sd"}) {
     a.label(d);
     a.word(0);
@@ -1675,6 +1717,12 @@ void test_modules_run() {
     call(c, srv, 13, send, 16, recv, 12);
     CHECK_EQ(m.rd<u32>(recv + 4), m.rd<u32>(recv));
     CHECK(m.rd<u32>(recv + 8) > m.rd<u32>(recv + 4));
+
+    // An interrupt that arrives between a load and the instruction after it (here `lw ra` and `nop`, then `jr ra`) leaves the thread's
+    // load in flight: it completes for the thread afterwards, not inside the handler, which would return into the thread's code
+    call(c, srv, 14, send, 16, recv, 8);
+    CHECK(m.rd<u32>(recv) >= 100 && m.rd<u32>(recv) <= 120);
+    CHECK_EQ(m.rd<u32>(recv + 4), 0);  // the loop ran to its end
 
     // The description names what runs
     {
