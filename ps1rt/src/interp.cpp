@@ -7,6 +7,9 @@
 //  * load delay slot: the destination of a load (lb..lwr, mfc0, mfc2, cfc2) keeps its old value for the next instruction and receives
 //    the loaded value after it. The next instruction's own write to that register wins (the load result is dropped), a second load
 //    of the same register replaces the first one's result, and lwl/lwr read the register's pending value (their pair forwards).
+#include <set>
+#include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -175,6 +178,15 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
     if (!is_control(w)) {
       cur_ = pend_;
       pend_ = {};
+      {  // TEMP-WATCH
+        static const char* wenv = std::getenv("PS1RT_WATCH");
+        if (wenv && op >= 0x28 && op <= 0x2b) {
+          static u32 wlo = static_cast<u32>(std::strtoul(wenv, nullptr, 0)), whi = static_cast<u32>(std::strtoul(std::strchr(wenv, ':') + 1, nullptr, 0));
+          static std::set<u32> seen;
+          const u32 ea = (c.r[rs] + static_cast<u32>(static_cast<s32>(static_cast<s16>(w & 0xffff)))) & 0x1fffffff;
+          if (ea >= wlo && ea < whi && seen.insert(pc).second) std::fprintf(stderr, "[watch] pc=%08x store ea=%08x ra=%08x\n", pc, ea | 0x80000000u, c.r[31]);
+        }
+      }
       exec(w, pc);
       commit();
       pc += 4;
