@@ -124,6 +124,11 @@ static void test_elf() {
   std::uint32_t lo = 0, hi = 0;
   CHECK(e.code_range(lo, hi) && lo == 0x100000 && hi == 0x10000C);
 
+  // A patch replaces one instruction word of the recompiled code and refuses addresses with no file bytes behind them.
+  CHECK(e.patch_word(0x100008, 0x24020001) && e.word(0x100008, w) && w == 0x24020001);
+  CHECK(e.word(0x100004, w) && w == 0x03e00008);  // the neighbours are untouched
+  CHECK(!e.patch_word(0x10000C, 0) && !e.patch_word(0x100002, 0) && !e.patch_word(0x50, 0));
+
   // The linker's several overlapping .bss views become one segment; .bss never counts as code.
   Elf b = Elf::parse(make_elf(0x100000, {{0x100000, 12, 12, 7, code}, {0x200000, 0, 0x100, 7, {}}, {0x200000, 0, 0x300, 7, {}},
                                          {0x200080, 0, 0x40, 6, {}}}));
@@ -221,6 +226,48 @@ static void test_analysis_jump_table() {
   CHECK(f.jump_tables == 1 && f.indirect_jumps == 0);
   CHECK(f.end >= 0x100058);  // the three case bodies and the join were reached through the table
   CHECK(a.owner[(0x100038 - a.code_lo) / 4] == 0x100000 && a.owner[(0x100040 - a.code_lo) / 4] == 0x100000);
+}
+
+static void test_analysis_pointer_table_past_reached_code() {
+  // A table of eight function pointers lies past everything the entry point reaches; its targets (static constructors) lie there too.
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  std::vector<std::uint32_t> w(0x200, NOP);
+  w[at(0x100000)] = ADDIU_SP_M16; w[at(0x100004)] = JR_RA; w[at(0x100008)] = ADDIU_SP_P16;  // the entry function
+  const std::uint32_t table = 0x100400;
+  for (unsigned k = 0; k < 8; ++k) {
+    const std::uint32_t f = 0x100200 + 0x20 * k;
+    w[at(f)] = ADDIU_SP_M16; w[at(f + 4)] = JAL(0x100300); w[at(f + 8)] = NOP; w[at(f + 12)] = JR_RA; w[at(f + 16)] = ADDIU_SP_P16;
+    w[at(table) + k] = f;
+  }
+  w[at(0x100300)] = JR_RA; w[at(0x100304)] = NOP;  // shared helper, reached only from the constructors
+  // Three pointers are a coincidence, not a table.
+  std::vector<std::uint32_t> few = w;
+  for (unsigned k = 3; k < 8; ++k) few[at(table) + k] = 0;
+  const auto load = [&](const std::vector<std::uint32_t>& v) {
+    return Elf::parse(make_elf(0x100000, {{0x100000, static_cast<std::uint32_t>(v.size() * 4), static_cast<std::uint32_t>(v.size() * 4), 5, words(v)}}));
+  };
+  const Analysis a = analyze(load(w));
+  for (unsigned k = 0; k < 8; ++k) CHECK(a.functions.count(0x100200 + 0x20 * k));
+  CHECK(a.functions.count(0x100300));
+  const Analysis b = analyze(load(few));
+  CHECK(!b.functions.count(0x100200 + 0x20 * 5));
+}
+
+static void test_analysis_extra_entries() {
+  // A leaf function (no prologue) that only an overlay calls: the executable's own analysis never reaches it, but the entries the
+  // overlays name are seeds. An entry outside the code or off the word grid is ignored.
+  auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
+  std::vector<std::uint32_t> w(0x40, NOP);
+  w[at(0x100000)] = ADDIU_SP_M16; w[at(0x100004)] = JR_RA; w[at(0x100008)] = ADDIU_SP_P16;  // the entry function
+  w[at(0x100020)] = 0x00851021; w[at(0x100024)] = JR_RA; w[at(0x100028)] = NOP;             // addu v0,a0,a1 ; jr ra
+  const Elf e = Elf::parse(make_elf(0x100000, {{0x100000, 0x100, 0x100, 5, words(w)}}));
+  CHECK(!analyze(e).functions.count(0x100020));
+  AnalysisOptions o;
+  o.extra_entries = {0x100020, 0x100022, 0x900000};
+  const Analysis a = analyze(e, o);
+  CHECK(a.functions.count(0x100020) && a.origins.at(0x100020) == Origin::DirectCall);
+  CHECK(!a.functions.count(0x100022) && !a.functions.count(0x900000));
+  CHECK(a.functions.at(0x100020).end == 0x10002C);
 }
 
 static void test_sdk_identification() {
@@ -470,6 +517,8 @@ int main() {
   test_analysis_discovers_functions();
   test_analysis_sweep_rejects_data();
   test_analysis_jump_table();
+  test_analysis_pointer_table_past_reached_code();
+  test_analysis_extra_entries();
   test_sdk_identification();
   test_sdk_rpc_bind();
   test_sdk_rpc_call();

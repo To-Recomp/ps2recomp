@@ -128,6 +128,9 @@ void Kernel::dispatch(Cpu& c, int nr) {
       me.stack = stack_base_;
       me.stack_size = size;
       me.gp = arg(0);
+      // Handlers that fire while every thread waits run on the idle register file: they address the program's globals through the
+      // gp that SetupThread gave the kernel (the C library's start-up code passes the program's).
+      idle_cpu_.r[28].d[0] = static_cast<u64>(static_cast<s64>(static_cast<s32>(arg(0))));
       c.r[2].d[0] = top - 0x2A0;  // the kernel keeps the argument block at the top
       return;
     }

@@ -45,6 +45,9 @@ public:
   const Segment* find(std::uint32_t addr) const;
   // Little-endian word at `addr` (4-byte aligned, inside a segment); false when unmapped.
   bool word(std::uint32_t addr, std::uint32_t& out) const;
+  // Replaces the instruction word at `addr` (4-byte aligned, inside a file-backed part of a segment); false when there is none. Only the
+  // recompiled code changes: the program's memory at run time is whatever the file holds.
+  bool patch_word(std::uint32_t addr, std::uint32_t value);
   // `len` bytes at `addr` when they lie inside one segment's file-backed bytes, else nullptr.
   const std::uint8_t* span(std::uint32_t addr, std::size_t len) const;
   // [lo, hi) of the lowest and highest address of executable, file-backed bytes (not .bss: it holds no code

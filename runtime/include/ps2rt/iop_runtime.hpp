@@ -261,7 +261,6 @@ public:
   std::map<u32, RpcQueue> queues_;                       // qd address -> queue
   std::map<u32, Callback> cmd_handlers_;                 // SIF command id -> handler
   std::map<u32, RpcRequest> active_;                     // server data -> request handed out by sceSifGetNextRequest
-  u32 sregs_[32] = {};
   u32 sif_dma_id_ = 0;
   std::vector<Alarm> alarms_;
   HardTimer timers_[6];

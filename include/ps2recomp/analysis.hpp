@@ -52,6 +52,9 @@ struct AnalysisOptions {
   // The executable range holds only code (an overlay's text): functions are looked for in all of it, not only in the part the entry
   // point reaches, and the sweep covers it entirely. For a program the range after the reached code is data that merely decodes.
   bool whole_code_range = false;
+  // Entry points the program's own code does not reach: targets of direct calls in other images (overlays call back into the program,
+  // into functions nothing in the executable calls). Seeds that lie outside the code range are ignored.
+  std::vector<std::uint32_t> extra_entries;
 };
 Analysis analyze(const Elf& elf, const AnalysisOptions& options = {});
 

@@ -308,6 +308,25 @@ void test_alarm() {
   CHECK_LOG("alarm:" + std::to_string(15734) + ":" + std::to_string(0x1234) + " main");
 }
 
+// An alarm that fires while every thread sleeps runs with the gp the program gave SetupThread: its globals (gp-relative) stay reachable.
+u64 g_handler_gp = 0;
+void gp_alarm_handler(Cpu& c) {
+  g_handler_gp = c.r[28].d[0];
+  sys(c, I_WAKEUP, static_cast<u32>(g_alarm_main));
+}
+void test_handler_gp_at_idle() {
+  Env e;
+  Env::table({{0x100100, gp_alarm_handler}});
+  g_handler_gp = 0;
+  e.kernel->run([](Cpu& c) {
+    g_alarm_main = sys(c, GET_THREAD_ID);
+    sys(c, SETUP_THREAD, 0x5DD4F0, 0xFFFFFFFFu, 0x10000, 0);
+    sys(c, SET_ALARM, 100, 0x100100, 0);
+    sys(c, SLEEP_THREAD);
+  });
+  CHECK(g_handler_gp == 0x5DD4F0u);
+}
+
 void test_alarm_release() {
   Env e;
   Env::table({{0x100100, alarm_handler}});
@@ -456,6 +475,7 @@ int main() {
   run_order(1, "high low");   // SA_THPRI: the more urgent waiter first
   test_alarm();
   test_alarm_release();
+  test_handler_gp_at_idle();
   test_vblank_interrupts();
   test_faults_and_deadlock();
   test_exit_and_info();

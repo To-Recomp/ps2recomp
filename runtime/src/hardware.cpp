@@ -145,7 +145,9 @@ void EeHardware::gs_events() {
 u64 EeHardware::read(u32 addr, unsigned bytes) {
   if (addr >= kIpuRegs && addr < kIpuRegsEnd) {
     std::lock_guard<std::mutex> g(ipu_mu_);
-    return ipu_.read(addr, bytes);
+    const u64 rv = ipu_.read(addr, bytes);
+    if (log) std::fprintf(stderr, "[hw] ipu read  0x%08x -> 0x%llx\n", addr, static_cast<unsigned long long>(rv));
+    return rv;
   }
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
@@ -179,7 +181,19 @@ u64 EeHardware::read(u32 addr, unsigned bytes) {
     std::memcpy(&v, vif1_.vu1_data() + (addr - kVu1Data), bytes);
     return v;
   }
-  if (addr == kGifRegs + 0x20) return 0;  // GIF_STAT: idle
+  if (addr == kGifRegs + 0x20) {  // GIF_STAT: M3R and IMT echo GIF_MODE, M3P is the VIF1's MSKPATH3, FQC (the FIFO's quadword count, at most 16) is what channel 2 transfers
+    // still in flight hold; no path is ever active
+    std::uint32_t mode, fqc = 0;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      const auto m = regs_.find(kGifRegs + 0x10);
+      mode = m == regs_.end() ? 0 : static_cast<std::uint32_t>(m->second);
+      for (const DmaDone& d : dma_done_) {
+        if (d.channel == 2) fqc += d.qwords;
+      }
+    }
+    return (mode & 5u) | (vif1_.path3_masked() ? 2u : 0u) | (std::min<std::uint32_t>(fqc, 16) << 24);
+  }
   std::lock_guard<std::mutex> g(mu_);
   if (log && !(addr >= 0x10008000 && addr < 0x1000F000)) std::fprintf(stderr, "[hw] read  0x%08x\n", addr);
   if (addr == kDStat) return dma_stat_;
@@ -192,6 +206,7 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
   const u32 v = static_cast<u32>(value);
   if (addr >= kIpuRegs && addr < kIpuRegsEnd) {
     std::lock_guard<std::mutex> g(ipu_mu_);
+    if (log) std::fprintf(stderr, "[hw] ipu write 0x%08x = 0x%llx\n", addr, static_cast<unsigned long long>(value));
     ipu_.write(addr, bytes, value);
     ipu_pump();  // a command that ended (or a reset) lets queued channel 3/4 data move
     return;
@@ -343,6 +358,10 @@ void EeHardware::ipu_pump() {
         IpuSegment& s = ipu_from_.front();
         const u32 got = ipu_.dma_from_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(s.qwords) * 16), s.qwords);
         if (!got) break;
+        if (log) {
+          const u16* h = static_cast<const u16*>(static_cast<const void*>(mem_.ptr(s.addr, 16)));
+          std::fprintf(stderr, "[hw] ipu out %u qw to 0x%08x: %04x %04x %04x %04x %04x %04x %04x %04x\n", got, s.addr, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        }
         ipu_out_delivered_.fetch_add(got);
         s.addr += got * 16;
         s.qwords -= got;
@@ -511,7 +530,7 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
   const u64 now = kernel_.now_ns();
   std::lock_guard<std::mutex> g(mu_);
   dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base, gif_.mark(),
-                       channel == 3 ? ipu_out_requested_.load() : 0, channel == 4 ? ipu_in_queued_.load() : 0});
+                       channel == 3 ? ipu_out_requested_.load() : 0, channel == 4 ? ipu_in_queued_.load() : 0, moved_qwords});
 }
 
 }  // namespace ps2rt

@@ -266,7 +266,7 @@ void ref_block(const RefParams& p, int dc, const std::vector<Coef>& cs, int* sam
   int out[64];
   ref_idct(f, out);
   for (int k = 0; k < 64; ++k) {
-    int v = out[k] + (p.intra ? 128 : 0);
+    int v = out[k];
     if (p.intra) v = v < 0 ? 0 : (v > 255 ? 255 : v);
     samples[k] = v;
   }
@@ -421,23 +421,24 @@ void test_vdec() {
 }
 
 // One intra macroblock of flat blocks (DC only): all sample values worked out by hand.
-//   luma predictor starts at 128 (idp 0), a DC of pred*8 gives samples pred + 128 after the IDCT and the offset.
+//   the predictors start at 128 (idp 0) and a DC of pred*8 gives a flat block of value pred, so the differentials below walk the luma
+//   predictor through the sample values 16, 235, 126, 128 and leave the chroma predictors at 128 (neutral).
 std::vector<u8> gray_macroblock(int dct_type = -1, bool with_quant = false) {
   Bits w;
   w.str(with_quant ? "01" : "1");  // macroblock_type: intra (or intra + quant)
   if (dct_type >= 0) w.bit(dct_type);
   if (with_quant) w.str("00100");  // quantiser_scale_code 4
-  put_dc(w, true, -240);     // pred -112 -> sample 16
+  put_dc(w, true, -112);     // pred 16 -> sample 16
   w.str("10");
-  put_dc(w, true, 219);      // pred 107 -> 235
+  put_dc(w, true, 219);      // pred 235
   w.str("10");
-  put_dc(w, true, -109);     // pred -2 -> 126
+  put_dc(w, true, -109);     // pred 126
   w.str("10");
-  put_dc(w, true, 2);        // pred 0 -> 128
+  put_dc(w, true, 2);        // pred 128
   w.str("10");
-  put_dc(w, false, -128);    // Cb pred 0 -> 128
+  put_dc(w, false, 0);       // Cb 128
   w.str("10");
-  put_dc(w, false, -128);    // Cr pred 0 -> 128
+  put_dc(w, false, 0);       // Cr 128
   w.str("10");
   return w.bytes();
 }
@@ -575,6 +576,28 @@ void put_non_intra(Bits& w, const std::vector<Coef>& cs) {
     first = false;
   }
   w.str("10");
+}
+
+// The first macroblock of a real MPEG-1 movie (an all-black frame): with the DC predictors reset to 128 the luma differential -128
+// makes the first block 0, the later luma blocks (differential 0) stay 0 and the chroma blocks stay at the neutral 128. A decoder
+// that adds a level shift of its own shows grey instead of black.
+void test_bdec_intra_black_macroblock() {
+  Rig r;
+  r.ipu.write32(kCtrl, ctrl_word(0, 0, 0, 0, 0, 1));
+  r.cmd(cmd_bclr(0));
+  r.cmd(cmd_bdec(1, 1, 0, 2));
+  Bits w;
+  put_dc(w, true, -128);
+  w.str("10");
+  for (unsigned b = 1; b < 6; ++b) {
+    put_dc(w, b < 4, 0);
+    w.str("10");
+  }
+  CHECK(r.send(w.bytes()));
+  const std::vector<u8> o = r.drain();
+  CHECK_EQ(o.size(), 768);
+  for (std::size_t k = 0; k < 4 * 64; ++k) CHECK_EQ(le16s(o, k * 2), 0);
+  for (std::size_t k = 4 * 64; k < 6 * 64; ++k) CHECK_EQ(le16s(o, k * 2), 128);
 }
 
 // BDEC without MBI: coded_block_pattern selects the blocks, residuals are not offset, uncoded blocks are zero.
@@ -891,8 +914,8 @@ void test_idec_options_and_dc_prediction() {
     CHECK(plain.send(gray_macroblock()));
     CHECK(quant.send(gray_macroblock(-1, true)));
     CHECK(plain.drain() == quant.drain());
-    CHECK_EQ(plain.ipu.stats().bytes_consumed, 11);  // 95 bits
-    CHECK_EQ(quant.ipu.stats().bytes_consumed, 12);  // 101 bits: the quantiser code adds 5, the type 1
+    CHECK_EQ(plain.ipu.stats().bytes_consumed, 7);  // 62 bits: 1 + (6+7+2) + (7+8+2) + (6+7+2) + (2+2+2) + 2 * (2+2)
+    CHECK_EQ(quant.ipu.stats().bytes_consumed, 8);  // 68 bits: the quantiser code adds 5, the type 1
     CHECK_EQ(quant.busy_flag(), 0u);
   }
   auto two = [&](bool slice_header) {
@@ -903,7 +926,7 @@ void test_idec_options_and_dc_prediction() {
     put_dc(w, true, -100);  // luma predictor 28
     w.str("10");
     for (unsigned b = 1; b < 6; ++b) {
-      put_dc(w, b < 4, b < 4 ? 0 : -128);  // chroma predictors 0: neutral colours
+      put_dc(w, b < 4, 0);  // the other predictors keep their value: neutral colours
       w.str("10");
     }
     const unsigned pad = (8 - w.n % 8) % 8;
@@ -930,11 +953,10 @@ void test_idec_options_and_dc_prediction() {
     CHECK_EQ(o.size(), 1024);
     return le32(o, 0);
   };
-  // Predictor 28 + 10 = 38 -> Y 166 -> grey (149 * 150 + 64) >> 7 = 175.
-  CHECK_EQ(two(false), 0x80AFAFAFu);
-  // After the slice header the predictors restart at 128: Y saturates at 255 and the chroma predictors (128) saturate too:
-  // R = (149 * 239 + 204 * 127 + 64) >> 7 -> 255, G = (35611 - 104 * 127 - 50 * 127 + 64) >> 7 = 125, B -> 255.
-  CHECK_EQ(two(true), 0x80FF7DFFu);
+  // Predictor 28 + 10 = 38 -> Y 38 -> grey (149 * 22 + 64) >> 7 = 26.
+  CHECK_EQ(two(false), 0x801A1A1Au);
+  // After the slice header the predictors restart at 128: Y 138 and neutral chroma, (149 * 122 + 64) >> 7 = 142.
+  CHECK_EQ(two(true), 0x808E8E8Eu);
 }
 
 void test_start_code_flags() {
@@ -1124,6 +1146,7 @@ int main() {
   test_blocks_against_reference();
   test_idct_accuracy();
   test_bdec_non_intra();
+  test_bdec_intra_black_macroblock();
   test_csc();
   test_pack();
   test_start_code_flags();

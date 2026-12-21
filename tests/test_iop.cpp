@@ -439,7 +439,19 @@ void test_fileio() {
 
 }  // namespace
 
+// Games size their IOP loads against the free IOP memory (a sound engine that wants 512 KiB left after the modules it brought).
+void test_iop_heap() {
+  Memory m;
+  Iop iop(m, nullptr);
+  const u32 total = iop.free_memory();
+  CHECK(total >= 0x160000);
+  const u32 a = iop.alloc(0x1000);
+  CHECK(a != 0 && iop.free_memory() == total - 0x1000);
+  CHECK(iop.alloc(total) == 0);  // more than what is left
+}
+
 int main() {
+  test_iop_heap();
   test_sif_protocol();
   test_disc();
   test_disc_raw_cue();

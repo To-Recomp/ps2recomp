@@ -1318,6 +1318,8 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
   a.beq(s0, t0, "fno10");
   a.ins(addiu(t0, zero, 11));
   a.beq(s0, t0, "fno11");
+  a.ins(addiu(t0, zero, 12));
+  a.beq(s0, t0, "fno12");
   a.ins({srl(t1, s2, 2), addu(t2, s1, zero)});
   a.label("add_loop");
   a.beq(t1, zero, "rpc_ret");
@@ -1383,6 +1385,39 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
   a.la(t0, "d_timid");
   a.ins({lw(t1, 0, t0), nop, sw(t1, 8, s1)});
   a.jmp("rpc_ret");
+  a.label("fno12");  // a 32-bit counter without a prescaler (prescale 1): setup must succeed; a handler every 3687 clocks (100 us) for 1 ms
+  a.ins({addiu(a0, zero, 1), addiu(a1, zero, 32), addiu(a2, zero, 1)});
+  a.jal("timrman:4");
+  a.la(t0, "d_timid");
+  a.ins(sw(v0, 0, t0));
+  a.ins({addu(a0, v0, zero), addiu(a1, zero, 3687)});
+  a.la(a2, "timer_handler2");
+  a.ins(addiu(a3, zero, 0x78));
+  a.jal("timrman:20");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), addiu(a1, zero, 1), addu(a2, zero, zero), addiu(a3, zero, 1)});
+  a.jal("timrman:22");
+  a.la(t0, "d_setup_ret");
+  a.ins(sw(v0, 0, t0));
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:23");
+  a.ins(addiu(a0, zero, 1000));
+  a.jal("thbase:33");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:24");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:6");
+  a.la(t0, "d_timer2_hits");
+  a.ins({lw(t1, 0, t0), nop, sw(t1, 0, s1)});
+  a.la(t0, "d_setup_ret");
+  a.ins({lw(t1, 0, t0), nop, sw(t1, 4, s1)});
+  a.jmp("rpc_ret");
+  a.label("timer_handler2");  // (arg) -> the next compare value
+  a.la(t0, "d_timer2_hits");
+  a.ins({lw(t1, 0, t0), nop, addiu(t1, t1, 1), sw(t1, 0, t0), addiu(v0, zero, 3687), jr(ra), nop});
   a.label("timer_handler");  // (arg) -> the next compare value
   a.la(t0, "d_timer_hits");
   a.ins({lw(t1, 0, t0), nop, addiu(t1, t1, 1), sw(t1, 0, t0)});
@@ -1401,7 +1436,7 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
     a.word(0x800), a.word(t.second.second);
   }
   a.label("data");
-  for (const char* d : {"d_argc", "d_argv1", "d_sem_hi", "d_sem_lo", "d_sem_irq", "d_hi_marker", "d_lo_marker", "d_irq_marker", "d_irq_arg", "d_timid", "d_timer_hits", "d_timer_arg", "d_clk1", "d_clk1b", "d_clk2",
+  for (const char* d : {"d_argc", "d_argv1", "d_sem_hi", "d_sem_lo", "d_sem_irq", "d_hi_marker", "d_lo_marker", "d_irq_marker", "d_irq_arg", "d_timid", "d_timer_hits", "d_timer_arg", "d_timer2_hits", "d_setup_ret", "d_clk1", "d_clk1b", "d_clk2",
                         "d_clk2b", "d_queue", "d_queue1", "d_queue2", "d_queue3", "d_queue4", "d_queue5", "d_sd"}) {
     a.label(d);
     a.word(0);
@@ -1596,6 +1631,11 @@ void test_modules_run() {
     CHECK_EQ(m.rd<u32>(recv + 8) >> 28, 5);  // counter 4 is the first free 32-bit one that allows prescale 8: timer id (4 + 1) << 28 | ...
     CHECK_EQ(m.rd<u32>(recv + 8) & 0x0FFFFFFF, 0x1F801490u >> 4);
 
+    // The same without a prescaler (CEI's 4 ms timer, Namco's sound engine): SetupHardTimer must accept prescale 1, and the handler runs
+    call(c, srv, 12, send, 16, recv, 8);
+    CHECK_EQ(m.rd<u32>(recv + 4), 0);
+    CHECK(m.rd<u32>(recv) >= 9 && m.rd<u32>(recv) <= 11);
+
     // The description names what runs
     {
       const std::string d = iop.describe();  // takes the IOP lock itself
@@ -1612,6 +1652,64 @@ void test_modules_run() {
     g_cids.clear();
     send_cmd(c, 0x80000009, {0x5, kScratch + 0x1000, 1, 0x330000, 0x12345678});
     wait_packets(c, 1);
+  });
+}
+
+// The command channel between a module and the EE: sceSifSetSreg from the EE reaches the module's sceSifGetSreg (shared software
+// registers), and sceSifSendCmdIntr sends like sceSifSendCmd and then runs its completion callback with the caller's data.
+void test_sif_sreg_and_send_cmd_intr() {
+  Env e;
+  Iop& iop = *e.iop;
+  e.kernel->run([&](Cpu& c) {
+    g_main = sys(c, 47);
+    sys(c, 18, 5, 0x100100, 0, 0);
+    sys(c, 22, 5);
+    send_cmd(c, 0x80000002, {kPktBuf});
+    send_cmd(c, 0x80000002, {}, 0, 0, 0, 1);
+    wait_packets(c, 1);
+    for (int i = 0; i < 200 && iop.sreg(5) != 0xABCD; ++i) {
+      if (i == 0) send_cmd(c, 0x80000001, {5, 0xABCD});
+      sys(c, 24, 200, 0x100200, 0);
+      sys(c, 50);
+    }
+    CHECK_EQ(iop.sreg(5), 0xABCD);
+
+    const Server lf = bind(c, 0x80000006);
+    IrxAsm s;
+    s.imports("sifcmd", 0x0101, {28});
+    s.label("_start");
+    s.ins({addiu(sp, sp, static_cast<u32>(-48)), sw(ra, 44, sp)});
+    s.la(t0, "cb");
+    s.ins({sw(zero, 16, sp), sw(zero, 20, sp), sw(t0, 24, sp), addiu(t1, zero, 0x1234), sw(t1, 28, sp)});
+    s.ins(addiu(a0, zero, 0x77));
+    s.la(a1, "d_pkt");
+    s.ins({addiu(a2, zero, 0x20), addu(a3, zero, zero)});
+    s.jal("sifcmd:28");
+    s.ins({addu(v0, zero, zero), lw(ra, 44, sp), addiu(sp, sp, 48), jr(ra), nop});
+    s.label("cb");  // (data): remember it
+    s.la(t0, "d_cb");
+    s.ins({sw(a0, 0, t0), jr(ra), nop});
+    s.label("data");
+    s.label("d_cb");
+    s.word(0);
+    s.label("d_pkt");
+    for (int i = 0; i < 8; ++i) s.word(0);
+    const auto st = s.build("sendcmd", "_start", "data");
+    g_cids.clear();
+    load_module_buffer(c, lf, st.elf, "", 0);
+    IopRuntime* rt = iop.runtime();
+    CHECK(rt != nullptr);
+    if (!rt) return;
+    const u8* cb_word = iop.ram(rt->modules()[0].base + st.labels.at("d_cb"), 4);
+    u32 got = 0;
+    for (int i = 0; i < 200; ++i) {
+      std::memcpy(&got, cb_word, 4);
+      if (got && std::find(g_cids.begin(), g_cids.end(), 0x77u) != g_cids.end()) break;
+      sys(c, 24, 200, 0x100200, 0);
+      sys(c, 50);
+    }
+    CHECK(std::find(g_cids.begin(), g_cids.end(), 0x77u) != g_cids.end());
+    CHECK_EQ(got, 0x1234);
   });
 }
 
@@ -1642,6 +1740,7 @@ int main() {
   test_counters_and_dma();
   test_irx_format();
   test_modules_run();
+  test_sif_sreg_and_send_cmd_intr();
   test_spu2_adapter();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
