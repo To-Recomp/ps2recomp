@@ -89,10 +89,22 @@ std::string Kernel::describe_threads() {
     const Thread& th = *t.second;
     if (th.deleted) continue;
     char line[160];
-    std::snprintf(line, sizeof line, "thread %d: state %u priority %d wait %u(%d) last function entered 0x%08x, ra 0x%08x%s\n", th.id,
-                  static_cast<unsigned>(th.state), th.priority, static_cast<unsigned>(th.wait), th.wait_id, th.cpu.pc_hint, th.cpu.r[31].w[0],
+    std::snprintf(line, sizeof line, "thread %d: state %u priority %d wait %u(%d) last function entered 0x%08x, ra 0x%08x, wakeups %d%s\n", th.id,
+                  static_cast<unsigned>(th.state), th.priority, static_cast<unsigned>(th.wait), th.wait_id, th.cpu.pc_hint, th.cpu.r[31].w[0], th.wakeups,
                   th.id == current_ ? " [running]" : "");
     out += line;
+    // Return addresses found near the top of the stack: where the thread came from.
+    const u32 sp = th.cpu.r[29].w[0];
+    std::string chain = "  stack:";
+    for (u32 k = 0; k < 96 && chain.size() < 300; ++k) {
+      const u32 w = mem_.rd<u32>(sp + 4 * k);
+      if (w >= 0x100000 && w < 0x2d0000 && (w & 3) == 0) {
+        char b[16];
+        std::snprintf(b, sizeof b, " %x", w);
+        chain += b;
+      }
+    }
+    out += chain + "\n";
   }
   char line[200];
   std::snprintf(line, sizeof line, "intc mask 0x%x stat 0x%x, dmac mask 0x%x deferred 0x%x\n", intc_mask_, intc_stat_.load(), dmac_mask_, dmac_deferred_);
