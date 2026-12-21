@@ -33,6 +33,8 @@ public:
   virtual void write16(u32 off, u16 value) = 0;
   virtual void dma_write(int core, const u8* data, u32 bytes) = 0;  // RAM -> SPU2 memory of `core`
   virtual void dma_read(int core, u8* data, u32 bytes) = 0;         // SPU2 memory of `core` -> RAM
+  // True while the core's AutoDMA input is enabled: the chip then consumes what its DMA delivers at the audio rate (48 kHz stereo).
+  virtual bool autodma(int /*core*/) { return false; }
   virtual void set_irq_callback(std::function<void(int core, int reason)> cb) = 0;
   virtual void run(u64 ns) = 0;
   virtual std::string describe() const = 0;
@@ -133,6 +135,7 @@ private:
   Timer timers_[6];
   Dma dma_[kDmaChannels];
   u32 dpcr_ = 0x0BBBBBBB, dpcr2_ = 0xBBBBBBBB, dicr_ = 0, dicr2_ = 0, dmacen_ = 0, dmacinten_ = 0;
+  u64 adma_tail_[2] = {};  // cycle at which the SPU2 core's AutoDMA input runs dry
   u32 dma_flags_ = 0;  // bit n: channel n has a flagged, enabled completion interrupt
   bool log_unmapped_ = false;
   std::vector<std::pair<u32, bool>> unmapped_;
