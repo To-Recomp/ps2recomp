@@ -1318,6 +1318,8 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
   a.beq(s0, t0, "fno10");
   a.ins(addiu(t0, zero, 11));
   a.beq(s0, t0, "fno11");
+  a.ins(addiu(t0, zero, 12));
+  a.beq(s0, t0, "fno12");
   a.ins({srl(t1, s2, 2), addu(t2, s1, zero)});
   a.label("add_loop");
   a.beq(t1, zero, "rpc_ret");
@@ -1383,6 +1385,39 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
   a.la(t0, "d_timid");
   a.ins({lw(t1, 0, t0), nop, sw(t1, 8, s1)});
   a.jmp("rpc_ret");
+  a.label("fno12");  // a 32-bit counter without a prescaler (prescale 1): setup must succeed; a handler every 3687 clocks (100 us) for 1 ms
+  a.ins({addiu(a0, zero, 1), addiu(a1, zero, 32), addiu(a2, zero, 1)});
+  a.jal("timrman:4");
+  a.la(t0, "d_timid");
+  a.ins(sw(v0, 0, t0));
+  a.ins({addu(a0, v0, zero), addiu(a1, zero, 3687)});
+  a.la(a2, "timer_handler2");
+  a.ins(addiu(a3, zero, 0x78));
+  a.jal("timrman:20");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), addiu(a1, zero, 1), addu(a2, zero, zero), addiu(a3, zero, 1)});
+  a.jal("timrman:22");
+  a.la(t0, "d_setup_ret");
+  a.ins(sw(v0, 0, t0));
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:23");
+  a.ins(addiu(a0, zero, 1000));
+  a.jal("thbase:33");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:24");
+  a.la(t0, "d_timid");
+  a.ins({lw(a0, 0, t0), nop});
+  a.jal("timrman:6");
+  a.la(t0, "d_timer2_hits");
+  a.ins({lw(t1, 0, t0), nop, sw(t1, 0, s1)});
+  a.la(t0, "d_setup_ret");
+  a.ins({lw(t1, 0, t0), nop, sw(t1, 4, s1)});
+  a.jmp("rpc_ret");
+  a.label("timer_handler2");  // (arg) -> the next compare value
+  a.la(t0, "d_timer2_hits");
+  a.ins({lw(t1, 0, t0), nop, addiu(t1, t1, 1), sw(t1, 0, t0), addiu(v0, zero, 3687), jr(ra), nop});
   a.label("timer_handler");  // (arg) -> the next compare value
   a.la(t0, "d_timer_hits");
   a.ins({lw(t1, 0, t0), nop, addiu(t1, t1, 1), sw(t1, 0, t0)});
@@ -1401,7 +1436,7 @@ std::pair<IrxAsm::Built, IrxAsm::Built> build_modules() {
     a.word(0x800), a.word(t.second.second);
   }
   a.label("data");
-  for (const char* d : {"d_argc", "d_argv1", "d_sem_hi", "d_sem_lo", "d_sem_irq", "d_hi_marker", "d_lo_marker", "d_irq_marker", "d_irq_arg", "d_timid", "d_timer_hits", "d_timer_arg", "d_clk1", "d_clk1b", "d_clk2",
+  for (const char* d : {"d_argc", "d_argv1", "d_sem_hi", "d_sem_lo", "d_sem_irq", "d_hi_marker", "d_lo_marker", "d_irq_marker", "d_irq_arg", "d_timid", "d_timer_hits", "d_timer_arg", "d_timer2_hits", "d_setup_ret", "d_clk1", "d_clk1b", "d_clk2",
                         "d_clk2b", "d_queue", "d_queue1", "d_queue2", "d_queue3", "d_queue4", "d_queue5", "d_sd"}) {
     a.label(d);
     a.word(0);
@@ -1595,6 +1630,11 @@ void test_modules_run() {
     CHECK_EQ(m.rd<u32>(recv + 4), 0x77);
     CHECK_EQ(m.rd<u32>(recv + 8) >> 28, 5);  // counter 4 is the first free 32-bit one that allows prescale 8: timer id (4 + 1) << 28 | ...
     CHECK_EQ(m.rd<u32>(recv + 8) & 0x0FFFFFFF, 0x1F801490u >> 4);
+
+    // The same without a prescaler (CEI's 4 ms timer, Namco's sound engine): SetupHardTimer must accept prescale 1, and the handler runs
+    call(c, srv, 12, send, 16, recv, 8);
+    CHECK_EQ(m.rd<u32>(recv + 4), 0);
+    CHECK(m.rd<u32>(recv) >= 9 && m.rd<u32>(recv) <= 11);
 
     // The description names what runs
     {

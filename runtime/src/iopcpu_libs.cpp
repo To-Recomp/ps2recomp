@@ -1321,6 +1321,7 @@ const HleEntry kTable[] = {
          return;
        }
        switch (prescale) {
+         case 1: break;  // no prescaler: the counter runs at the source's rate (CEI's 4 ms timer asks for this)
          case 8: m |= i >= 3 ? 0x2000u : 0x200u; break;
          case 16: m |= 0x4000; break;
          case 256: m |= 0x6000; break;
