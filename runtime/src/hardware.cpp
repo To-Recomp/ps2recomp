@@ -610,7 +610,9 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
   }
   const u64 now = kernel_.now_ns();
   std::lock_guard<std::mutex> g(mu_);
-  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base, gif_.mark(),
+  // Only the channels that feed the GIF (VIF1, GIF) are over when the GS has taken their data: a scratchpad or IPU transfer does not
+  // wait for the drawing queue (a movie's polling of the scratchpad DMA stalled behind the whole frame otherwise).
+  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base, (channel == 1 || channel == 2) ? gif_.mark() : 0,
                        channel == 3 ? ipu_out_requested_.load() : 0, channel == 4 ? ipu_in_queued_.load() : 0, moved_qwords});
 }
 

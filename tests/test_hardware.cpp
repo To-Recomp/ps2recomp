@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "ps2rt/gif.hpp"
 #include "ps2rt/gs.hpp"
@@ -102,11 +103,54 @@ void test_gif_stat_fqc() {
   });
 }
 
+// A scratchpad transfer is over when its data has moved, not when the GS has drawn what the GIF holds: a movie player polls channel 9's
+// STR bit and used to wait for a whole frame of drawing.
+void test_spr_dma_does_not_wait_for_gs() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs, true);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  static s32 main_id;
+  FuncEntry fns[] = {{0x100210, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}};
+  register_functions(fns, 1);
+  kernel.run([&](Cpu& c) {
+    // a 1024x1024 RGBA32 upload keeps the GS busy for a while after the producer is done
+    const auto put = [&](std::vector<std::uint64_t>& v, std::uint64_t lo, std::uint64_t hi) { v.push_back(lo); v.push_back(hi); };
+    std::vector<std::uint64_t> q;
+    put(q, 4 | (1ull << 15) | (1ull << 60), 0xE);  // NLOOP 4, EOP, PACKED, NREG 1, REGS A+D
+    put(q, 16ull << 48, 0x50);
+    put(q, 0, 0x51);
+    put(q, 1024ull | (1024ull << 32), 0x52);
+    put(q, 0, 0x53);
+    for (int i = 0; i < 8; ++i) {
+      put(q, 32767 | (1ull << 15) | (2ull << 58), 0);  // IMAGE
+      q.resize(q.size() + 32767 * 2, 0x00112233445566ull);
+    }
+    gif.submit(3, reinterpret_cast<const std::uint8_t*>(q.data()), q.size() / 2);
+    const std::uint64_t mark = gif.mark();
+    hw.write(0x1000D480, 4, 0);       // SADR
+    hw.write(0x1000D410, 4, 0x100000);  // MADR
+    hw.write(0x1000D420, 4, 4);       // QWC
+    hw.write(0x1000D400, 4, 0x101);   // from memory, STR
+    sys(c, 24, 200, 0x100210, 0);
+    sys(c, 50);
+    if (!gif.reached(mark)) CHECK_EQ(hw.read(0x1000D400, 4) & 0x100, 0);
+  });
+}
+
 }  // namespace
 
 int main() {
   test_gif_stat();
   test_gif_stat_fqc();
+  test_spr_dma_does_not_wait_for_gs();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
