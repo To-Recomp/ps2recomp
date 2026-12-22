@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
     CHECK(r(11) == 42 && r(12) == 16);  // mult with a destination; 100 / 7 -> 14 + 2
     CHECK(r(13) == 120);         // recursive factorial of 5
     CHECK(r(14) == 16);          // tail call with the argument in the slot
+    CHECK(r(15) == 10);          // a routine whose entry lies above code of its own that a branch goes back to
 
     float v[4];
     std::memcpy(v, mem->ptr(0x200320, 16), 16);

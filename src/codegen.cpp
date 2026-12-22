@@ -151,6 +151,12 @@ public:
     Reach r = reach(entry);
     std::ostringstream out;
     out << "void " << func_name(entry) << "(Cpu& c) {\n  poll(c);\n  c.pc_hint = " << addr(entry) << ";\n  if (trace_enabled) trace_enter(c, " << addr(entry) << ");\n";
+    // Code is emitted in address order. A function whose entry is not its lowest reached address (a loop back above the
+    // entry, or code of the same function placed before it) starts with a jump to the entry.
+    if (!r.insns.empty() && r.insns.begin()->first != entry && r.insns.count(entry)) {
+      r.labels.insert(entry);
+      out << "  goto " << label(entry) << ";\n";
+    }
     std::set<std::uint32_t> consumed;
     for (auto it = r.insns.begin(); it != r.insns.end(); ++it) {
       const std::uint32_t pc = it->first;
