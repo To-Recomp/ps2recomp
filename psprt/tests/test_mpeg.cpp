@@ -170,7 +170,7 @@ struct Movie {
   std::vector<std::vector<u8>> audio; // the fake ATRAC3plus frames (payload without header)
 };
 
-Movie make_movie(unsigned seed, int pictures, int audio_frames) {
+Movie make_movie(unsigned seed, int pictures, int audio_frames, int audio_from = 0) {
   std::mt19937 rng(seed);
   Movie m;
   std::vector<u8> ps;
@@ -201,7 +201,7 @@ Movie make_movie(unsigned seed, int pictures, int audio_frames) {
       pos += n;
     }
     // some audio between the pictures: frames of 568 bytes each (8 byte header + 560), 3 per packet
-    for (int k = 0; k < 2 && ai < audio_frames; ++k, ++ai) {
+    for (int k = 0; k < 2 && ai < audio_frames && i >= audio_from; ++k, ++ai) {
       std::vector<u8> payload(560);
       for (u8& b : payload) b = static_cast<u8>(rng());
       m.audio.push_back(payload);
@@ -667,6 +667,41 @@ void test_ycbcr() {
   (void)vid;
 }
 
+// A game-style polling loop (Narikiri Dungeon X): two video AUs, then only the audio is polled every "frame", the ring is refilled with
+// RingbufferPut only while AvailableSize > 0. The first audio comes after more video than the ring holds, so the free space must grow
+// although the video is not being fetched.
+void test_poll_loop() {
+  static const FuncEntry fe[] = {{0x08900000u, ring_callback}};
+  static const ModuleDesc md = {"test", 0x08900000u, 0x08900000u, 0x08900010u, 0, 0, 0, 0, 0, 0, fe, 1, nullptr, 0};
+  register_module(md);
+  Env env;
+  Machine& m = env.m;
+  g_machine = &m;
+  Cpu& c = env.c;
+  Movie movie = make_movie(9, 14, 8, 10);
+  g_movie = &movie;
+  g_file_pos = 0x800;
+  const u32 ring = 0x08c00000, ring_data = 0x08d00000, mpeg_data = 0x08e00000, mpeg_ptr = 0x08c01000, au_v = 0x08c04000, au_a = 0x08c04100,
+            attr = 0x08c04200, kPackets = 8;
+  CHECK(hle(c, "sceMpegRingbufferConstruct", ring, kPackets, ring_data, kPackets * 2048, 0x08900000, 0) == 0);
+  CHECK(hle(c, "sceMpegCreate", mpeg_ptr, mpeg_data, 0x10000, ring, 512, 0, 0) == 0);
+  const u32 h = rd(c, mpeg_ptr);
+  const u32 vid = hle(c, "sceMpegRegistStream", h, 0, 0), aud = hle(c, "sceMpegRegistStream", h, 1, 0);
+  hle(c, "sceMpegInitAu", h, 0x08c20000, au_v);
+  hle(c, "sceMpegInitAu", h, 0x08c30000, au_a);
+  int video_aus = 0, polls = 0;
+  bool audio = false;
+  for (; polls < 300 && !audio; ++polls) {
+    const u32 avail = hle(c, "sceMpegRingbufferAvailableSize", ring);
+    if (avail > 0) hle(c, "sceMpegRingbufferPut", ring, avail, avail);
+    if (video_aus < 2 && hle(c, "sceMpegGetAvcAu", h, vid, au_v, attr) == 0) ++video_aus;
+    if (video_aus == 2) audio = hle(c, "sceMpegGetAtracAu", h, aud, au_a, attr) == 0;
+  }
+  CHECK(video_aus == 2);
+  CHECK(audio);
+  if (audio) CHECK(std::memcmp(m.host_ptr(rd(c, au_a + 16), 560), movie.audio[0].data(), 560) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -674,6 +709,7 @@ int main() {
   test_player();
   test_hle();
   test_ycbcr();
+  test_poll_loop();
   if (const char* real = std::getenv("TOE_MPEG")) test_real_hle(real);
   return finish();
 }
