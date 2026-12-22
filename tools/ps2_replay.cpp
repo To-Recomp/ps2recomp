@@ -96,7 +96,7 @@ int do_vu1(const std::string& file, const std::string& engine, std::uint64_t lim
   return run_vu1<vu1::Core>(file, limit, times);
 }
 
-int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int times, const std::string& backend, bool compare) {
+int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int times, const std::string& backend, bool compare, std::size_t chunk) {
   for (int pass = 0; pass < times; ++pass) {
     replay::GsReader rd(file);
     std::vector<std::uint8_t> vram, state;
@@ -134,7 +134,7 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
     while (rd.ops(ops)) {
       std::size_t i = 0;
       while (i < ops.size()) {
-        std::size_t take = ops.size() - i;
+        std::size_t take = std::min<std::size_t>(ops.size() - i, chunk);
         if (hash_every && n + take > next) take = static_cast<std::size_t>(next - n);
         gs.execute(ops.data() + i, take);
         i += take;
@@ -160,7 +160,7 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
 int main(int argc, char** argv) {
   if (argc < 3) {
     std::fputs("usage: ps2-replay vu1 FILE [--engine fast|ref] [--limit N] [--times N]\n"
-               "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--times N]\n", stderr);
+               "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--chunk OPS] [--times N]\n", stderr);
     return 2;
   }
   const std::string mode = argv[1], file = argv[2];
@@ -168,6 +168,7 @@ int main(int argc, char** argv) {
   std::uint64_t limit = 0, hash_every = 0;
   int times = 1, threads = -1;
   bool compare = false;
+  std::size_t chunk = ~static_cast<std::size_t>(0);
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--engine" && i + 1 < argc) engine = argv[++i];
@@ -176,13 +177,14 @@ int main(int argc, char** argv) {
     else if (a == "--hash-every" && i + 1 < argc) hash_every = std::strtoull(argv[++i], nullptr, 0);
     else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
     else if (a == "--compare") compare = true;
+    else if (a == "--chunk" && i + 1 < argc) chunk = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 0));
     else if (a == "--times" && i + 1 < argc) times = std::atoi(argv[++i]);
     else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
   }
   if (mode == "vu1") return do_vu1(file, engine, limit, times);
   if (mode == "gs") {
     if (backend != "software" && backend != "gl") { std::fprintf(stderr, "backend is software or gl\n"); return 2; }
-    return do_gs(file, hash_every, threads, times, backend, compare);
+    return do_gs(file, hash_every, threads, times, backend, compare, chunk);
   }
   std::fputs("mode is vu1 or gs\n", stderr);
   return 2;

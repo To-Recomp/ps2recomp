@@ -150,6 +150,8 @@ thread_local u64 slice_serial = 0;
 std::atomic<unsigned long long> spin_skipped_polls{0};
 
 void spin_check(Cpu& c, u32 site) {
+  static const bool off = std::getenv("PS2RT_NO_SPIN") != nullptr;
+  if (off) return;
   SpinState& s = spin_tl;
   const unsigned char* base = reinterpret_cast<const unsigned char*>(&c.r);
   const std::size_t n = static_cast<std::size_t>(reinterpret_cast<const unsigned char*>(&c.vu) - base);
