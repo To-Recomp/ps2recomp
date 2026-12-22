@@ -149,6 +149,17 @@ int main(int argc, char** argv) {
   a.addu(t4, t2, zero);
   out(t3);
   out(t4);
+  a.li(t2, 7);  // a load in the delay slot of a jump to a run of ten loads (a function epilogue): the chain of loads in flight is as long as the run
+  a.j("ld_run");
+  a.lw(t2, s7, 0x100);
+  a.label("ld_run");
+  const unsigned run_regs[10] = {t3, t4, t5, t6, t7, t8, t9, a1, a2, a3};
+  for (unsigned i = 0; i < 10; ++i) a.lw(run_regs[i], s7, 0x100 + 4 * static_cast<int>(i % 2));
+  a.addu(v0, t3, t9);
+  a.addu(v1, a1, a3);
+  out(v0);
+  out(v1);
+  out(t2);
   a.li(a0, 7);  // a load in the delay slot of a call whose callee reads that register first
   a.jal("callee_reads");
   a.lw(a0, s7, 0x100);

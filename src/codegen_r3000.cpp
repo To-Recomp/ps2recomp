@@ -204,7 +204,6 @@ Stmt plain(const Insn& i, unsigned pend) {
 struct Reach {
   std::map<std::uint32_t, Insn> insns;  // by address, slots included
   std::set<std::uint32_t> labels;       // addresses some branch or table lands on
-  std::set<std::uint32_t> back;         // the labels a backward branch lands on: where time is accounted
   std::set<std::uint32_t> slots;        // addresses that are the delay slot of the instruction before
   std::set<std::uint32_t> walked;       // addresses control flow reaches as an instruction of its own (a slot may never be one)
 };
@@ -255,9 +254,8 @@ private:
   Reach reach(std::uint32_t entry) const {
     Reach r;
     std::deque<std::uint32_t> work{entry};
-    auto land = [&](std::uint32_t from, std::uint32_t target) {
+    auto land = [&](std::uint32_t, std::uint32_t target) {
       r.labels.insert(target);
-      if (target <= from) r.back.insert(target);
       work.push_back(target);
     };
     while (!work.empty()) {
@@ -307,12 +305,15 @@ private:
     return r;
   }
 
-  // Instructions executed from `pc` up to and including the next control transfer and its slot: what a tick accounts for.
-  static unsigned block_len(const Reach& r, std::uint32_t pc) {
+  // Instructions executed from `pc` up to and including the next control transfer and its slot, or up to the next label (which has a tick
+  // of its own): what a tick accounts for. Every instruction is charged exactly once on every path, so the cycle counter is the
+  // interpreter's, only advanced a block at a time.
+  unsigned block_len(const Reach& r, std::uint32_t pc) const {
     unsigned n = 0;
     for (;;) {
       const auto it = r.insns.find(pc);
       if (it == r.insns.end() || !it->second.valid() || n >= 256) break;
+      if (n && labels_.count(pc)) break;
       ++n;
       if (it->second.has_delay_slot()) {
         ++n;
@@ -370,7 +371,8 @@ private:
     count(i);
     if (!i.has_delay_slot()) {
       const Stmt s = plain(i, y);
-      return s.text + " " + continue_to(pc + 4, s.out, depth + 1);
+      // straight-line code always ends (the address only grows): only branches count towards the depth that bounds the copying
+      return "tick(c, 1); " + s.text + " " + continue_to(pc + 4, s.out, depth);
     }
     const auto sit = r_->insns.find(pc + 4);
     if (sit == r_->insns.end() || !sit->second.valid() || sit->second.has_delay_slot())
@@ -378,6 +380,7 @@ private:
     count(sit->second);
     std::string text;
     const unsigned carry = control(text, i, sit->second, y, depth + 1);
+    text = "tick(c, 2); " + text;
     if (!flow_falls_through(i)) return text;
     return text + " " + continue_to(pc + 8, carry, depth + 1);
   }
@@ -455,6 +458,7 @@ private:
     }
     std::set<std::uint32_t> consumed;
     unsigned carry = 0;  // a load in flight into the instruction about to be emitted (never into a label)
+    bool fresh = false;  // the previous instruction ended a block and fell through to this one
 
     // After an instruction (and its slot) whose fall-through path starts at `next` with the load of `y` in flight.
     auto after = [&](std::uint32_t next, unsigned y) {
@@ -475,8 +479,11 @@ private:
       if (consumed.count(pc)) continue;
       if (labels_.count(pc)) {
         body += label(pc) + ":;\n" + (trace_blocks ? fmt("  trace_block(c, %s);\n", addr(pc).c_str()) : std::string());
-        if (r.back.count(pc)) body += fmt("  tick(c, %u);\n", block_len(r, pc));
+        body += fmt("  tick(c, %u);\n", block_len(r, pc));
+      } else if (fresh) {
+        body += fmt("  tick(c, %u);\n", block_len(r, pc));
       }
+      fresh = false;
       count(i);
       if (i.valid() && i.has_delay_slot() && !r.walked.count(pc)) {
         // a branch in the delay slot of another: control never gets here as a branch, so its target is not part of the function
@@ -512,13 +519,16 @@ private:
         // A branch that lands on the slot itself needs the slot as an instruction of its own.
         if (flow_falls_through(i)) body += "  " + continue_to(pc + 8, y, 0) + "\n";
         const Stmt s = plain(sit->second, 0);
-        body += label(slot_pc) + ":;\n  " + s.text + " " + continue_to(pc + 8, s.out, 0) + "\n";
+        body += label(slot_pc) + ":;\n  tick(c, 1); " + s.text + " " + continue_to(pc + 8, s.out, 0) + "\n";
         continue;
       }
-      if (flow_falls_through(i)) after(pc + 8, y);
+      if (flow_falls_through(i)) {
+        after(pc + 8, y);
+        fresh = true;
+      }
     }
     // The function's own text: entry accounting first, then the declaration of the pending-load slot when something used it.
-    std::string head = fmt("  tick(c, %u);\n", block_len(r, entry));
+    std::string head = labels_.count(entry) ? std::string() : fmt("  tick(c, %u);\n", block_len(r, entry));  // a label at the entry accounts for itself
     if (body.find("ld_") != std::string::npos) head += "  u32 ld_ = 0;\n  (void)ld_;\n";
     return "void " + func_name(entry) + "(Cpu& c) {\n" + head + body + "}\n";
   }

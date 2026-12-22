@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -23,6 +24,8 @@ namespace ps1rt {
 namespace {
 
 struct Press { u64 frame; u16 mask; u64 hold; };
+struct Poke { u64 frame; u32 addr, value, bytes; };           // --poke FRAME:ADDR:VALUE[:BYTES]
+struct ShotAt { u64 frame; std::string path; };                // --shot-at FRAME:PATH
 
 struct Options {
   std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram, hash_log, title = "PlayStation";
@@ -31,6 +34,11 @@ struct Options {
   u32 cpi = 0;
   std::vector<Press> presses;
   std::vector<std::pair<u32, u32>> peeks;  // --peek ADDR[:WORDS]
+  std::vector<Poke> pokes;
+  std::vector<u64> pc_rings;  // --pc-ring FRAME
+  struct Hist { u64 first, frames; std::string path; };
+  std::vector<Hist> pc_hists;  // --pc-hist FRAME:COUNT:PATH
+  std::vector<ShotAt> shots_at;
 };
 
 int button_bit(const std::string& n) {
@@ -93,7 +101,33 @@ bool parse(int argc, char** argv, Options& o) {
     else if (a == "--hash-log" && (v = next())) o.hash_log = v;
     else if (a == "--title" && (v = next())) o.title = v;
     else if (a == "--cpi" && (v = next())) o.cpi = static_cast<u32>(std::strtoul(v, nullptr, 10));
-    else if (a == "--peek" && (v = next())) {
+    else if (a == "--pc-ring" && (v = next())) o.pc_rings.push_back(std::strtoull(v, nullptr, 10));
+    else if (a == "--pc-hist" && (v = next())) {
+      const std::string t = v;
+      const auto c1 = t.find(':'), c2 = t.find(':', c1 == std::string::npos ? 0 : c1 + 1);
+      if (c1 == std::string::npos || c2 == std::string::npos) return false;
+      o.pc_hists.push_back({std::strtoull(t.substr(0, c1).c_str(), nullptr, 10), std::strtoull(t.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 10), t.substr(c2 + 1)});
+    }
+    else if (a == "--poke" && (v = next())) {
+      // FRAME:ADDR:VALUE[:BYTES]: write VALUE (1, 2 or 4 bytes, default 4) to main RAM at the start of frame FRAME, a cheat for reaching a state.
+      std::vector<std::string> f;
+      for (std::string t = v;;) {
+        const auto c = t.find(':');
+        f.push_back(t.substr(0, c));
+        if (c == std::string::npos) break;
+        t = t.substr(c + 1);
+      }
+      if (f.size() < 3 || f.size() > 4) return false;
+      Poke p{std::strtoull(f[0].c_str(), nullptr, 10), static_cast<u32>(std::strtoul(f[1].c_str(), nullptr, 0)), static_cast<u32>(std::strtoul(f[2].c_str(), nullptr, 0)),
+             f.size() == 4 ? static_cast<u32>(std::strtoul(f[3].c_str(), nullptr, 0)) : 4u};
+      if (p.bytes != 1 && p.bytes != 2 && p.bytes != 4) return false;
+      o.pokes.push_back(p);
+    } else if (a == "--shot-at" && (v = next())) {
+      const std::string t = v;
+      const auto c = t.find(':');
+      if (c == std::string::npos) return false;
+      o.shots_at.push_back({std::strtoull(t.substr(0, c).c_str(), nullptr, 10), t.substr(c + 1)});
+    } else if (a == "--peek" && (v = next())) {
       const std::string t = v;
       const auto c = t.find(':');
       o.peeks.emplace_back(static_cast<u32>(std::strtoul(t.c_str(), nullptr, 0)), c == std::string::npos ? 1u : static_cast<u32>(std::strtoul(t.c_str() + c + 1, nullptr, 0)));
@@ -105,7 +139,7 @@ bool parse(int argc, char** argv, Options& o) {
   }
   if (o.disc.empty()) {
     std::fputs("usage: <game> --disc IMAGE.cue [--exe NAME] [--memcard-a P] [--memcard-b P] [--frames N] [--shot PNG] [--shot-every N:PREFIX]\n"
-               "              [--press FRAME:BUTTONS:HOLD]... [--realtime]\n", stderr);
+               "              [--press FRAME:BUTTONS:HOLD]... [--poke FRAME:ADDR:VALUE[:BYTES]]... [--shot-at FRAME:PNG]... [--realtime]\n", stderr);
     return false;
   }
   return true;
@@ -166,7 +200,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   }
   if (!o.memcard_a.empty()) m.sio.set_memcard(0, o.memcard_a);
   if (!o.memcard_b.empty()) m.sio.set_memcard(1, o.memcard_b);
-  // Always a DualShock: a game's libpad may only settles on a pad that answers the configuration commands.
+  // Always a DualShock (it answers the configuration commands a newer libpad needs) that starts in digital mode, as on the console.
   m.sio.set_pad(0, 0xffff, 128, 128, 128, 128, true);
   m.spu.cd_audio = [&m](s16& l, s16& r) { return m.cdrom.audio_frame(l, r); };
 
@@ -191,6 +225,9 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     o.realtime = true;
   }
 #endif
+  PcRing ring;
+  std::vector<u32> pc_hist;
+  if (!o.pc_rings.empty()) g_pc_ring = &ring;
   std::FILE* hash_file = o.hash_log.empty() ? nullptr : std::fopen(o.hash_log.c_str(), "w");
   if (!o.hash_log.empty() && !hash_file) {
     std::fprintf(stderr, "cannot write %s\n", o.hash_log.c_str());
@@ -210,6 +247,44 @@ int run_game(int argc, char** argv, void (*register_game)()) {
       for (u32 k = 0; k < pk.second; ++k) std::fprintf(stderr, " %08x", rd32(m.cpu, pk.first + 4 * k));
       std::fputc('\n', stderr);
     }
+    for (const Options::Hist& h : o.pc_hists) {
+      if (f == h.first) {
+        pc_hist.assign(0x80000, 0);
+        g_pc_hist = &pc_hist;
+      } else if (f == h.first + h.frames && g_pc_hist == &pc_hist) {
+        g_pc_hist = nullptr;
+        if (std::FILE* out = std::fopen(h.path.c_str(), "w")) {
+          for (std::size_t k = 0; k < pc_hist.size(); ++k)
+            if (pc_hist[k]) std::fprintf(out, "%08x %u\n", 0x80000000u + static_cast<u32>(k) * 4, pc_hist[k]);
+          std::fclose(out);
+        } else {
+          std::fprintf(stderr, "cannot write %s\n", h.path.c_str());
+        }
+      }
+    }
+    for (const u64 pf : o.pc_rings) {
+      if (pf != f) continue;
+      // The addresses of the last 4096 interpreted instructions with how often each ran, then the registers and the interrupt state.
+      std::map<u32, u32> hist;
+      for (const u32 pc : ring.pcs) ++hist[pc];
+      std::fprintf(stderr, "[frame %llu] pc ring (interpreter only): %zu distinct addresses in the last 4096 instructions\n", static_cast<unsigned long long>(f), hist.size());
+      for (const auto& h : hist) std::fprintf(stderr, "  %08x x%u\n", h.first, h.second);
+      std::fprintf(stderr, "  last 24 in order:");
+      for (u32 k = 24; k > 0; --k) std::fprintf(stderr, " %08x", ring.pcs[(ring.head - k) & 4095]);
+      std::fputc('\n', stderr);
+      for (int k = 0; k < 32; k += 8)
+        std::fprintf(stderr, "  r%-2d %08x %08x %08x %08x %08x %08x %08x %08x\n", k, m.cpu.r[k], m.cpu.r[k + 1], m.cpu.r[k + 2], m.cpu.r[k + 3], m.cpu.r[k + 4], m.cpu.r[k + 5], m.cpu.r[k + 6], m.cpu.r[k + 7]);
+      std::fprintf(stderr, "  SR=%08x CAUSE=%08x EPC=%08x I_STAT=%03x I_MASK=%03x\n", m.cpu.cop0[12], m.cpu.cop0[13], m.cpu.cop0[14], m.i_stat, m.i_mask);
+    }
+    for (const Poke& p : o.pokes) {
+      if (p.frame != f) continue;
+      if (p.bytes == 1) wr8(m.cpu, p.addr, static_cast<u8>(p.value));
+      else if (p.bytes == 2) wr16(m.cpu, p.addr, static_cast<u16>(p.value));
+      else wr32(m.cpu, p.addr, p.value);
+      m.ram_written(p.addr, p.bytes);
+    }
+    for (const ShotAt& s : o.shots_at)
+      if (s.frame == f && !m.gpu.save_png(s.path)) std::fprintf(stderr, "cannot write %s\n", s.path.c_str());
     if (!o.presses.empty()) m.sio.set_pad(0, static_cast<u16>(~held), 128, 128, 128, 128, true);  // scripted input; a window feeds the pad itself
 #ifdef PS1RT_SDL
     if (window) window->publish_frame();

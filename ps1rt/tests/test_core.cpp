@@ -70,7 +70,38 @@ static void test_dicr_dpcr_sub_word_reads() {
   CHECK(m.io_read(0x1f8010f1, 1) == 0x43);
 }
 
+// Devices tick on a fixed grid of 2048 cycles whatever cycle count the CPU had when it noticed: generated code charges a block at a time
+// and overshoots by up to a block, the interpreter by one instruction; the sound clock and the video must not depend on that.
+static void test_device_grid_does_not_depend_on_the_overshoot() {
+  Machine a, b;
+  a.cpu.cycles = 5000 + 3;
+  b.cpu.cycles = 5000 + 700;
+  a.run_events();
+  b.run_events();
+  CHECK(a.cpu.next_event == 6144);
+  CHECK(b.cpu.next_event == 6144);
+  Machine c;
+  c.cpu.cycles = 4096;
+  c.run_events();
+  CHECK(c.cpu.next_event == 6144);
+}
+
+// A register access catches the root counters up to the CPU's cycle count, which is past the grid point the next tick runs at: the
+// counter must go on from there, not wrap around.
+static void test_timer_survives_a_tick_behind_a_register_access() {
+  Machine m;
+  m.io_write(0x1f801104, 4, 0);  // counter 0: free run, system clock
+  m.cpu.cycles = 5000;
+  const u32 before = m.io_read(0x1f801100, 4);
+  m.run_events();  // grid point 4096 < 5000
+  m.cpu.cycles = 5100;
+  const u32 after = m.io_read(0x1f801100, 4);
+  CHECK(after >= before && after - before <= 200);
+}
+
 int main() {
+  test_device_grid_does_not_depend_on_the_overshoot();
+  test_timer_survives_a_tick_behind_a_register_access();
   test_dicr_dpcr_sub_word_reads();
   test_i_stat_acknowledge();
   test_dma_ordering_table_and_irq();

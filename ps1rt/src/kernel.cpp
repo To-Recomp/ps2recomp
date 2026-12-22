@@ -340,6 +340,8 @@ void KernelState::fatal_exception(Cpu& c, const char* what, u32 pc, u32 code) {
 }
 
 void KernelState::syscall(Cpu& c) {
+  static const bool trace = std::getenv("PS1RT_TRACE_BIOS") != nullptr;
+  if (trace) std::fprintf(stderr, "[syscall] %u sr=%08x ra=%08x\n", c.r[4], c.sr(), c.r[31]);
   switch (c.r[4]) {
     case 0: break;  // NoFunction
     case 1: {       // EnterCriticalSection: interrupts off, returns whether they were on
