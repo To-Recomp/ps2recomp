@@ -1,0 +1,116 @@
+// The VU1 interpreter as it was before the translated engine (a frozen copy, namespace ps2rt::vu1ref): the oracle of test_vu1_engines.cpp.
+// Do not change it to follow the engine; it is the definition of what the engine must equal.
+// SPDX-License-Identifier: GPL-3.0-or-later
+// VU1 microprogram interpreter state (not installed). Timing model (PCSX2's VU interpreter; the VU1 has the same register interlocks
+// in micro mode): one instruction pair issues per cycle. A pair stalls until the vf lanes it reads have been written back (FMAC and
+// load/move results: 4 cycles; the accumulator is forwarded and never stalls). MAC/status/clip flags written by an FMAC op become
+// visible to instructions issued 4 cycles or more after it; DIV/SQRT/RSQRT (Q: 7/7/13 cycles, the D and I status bits with it) and the
+// EFU ops (P) show their old value until the latency has passed, WAITQ/WAITP stall for them. Integer ops take effect at once, except
+// that a branch reads a VI register written by the instruction right before it as it stood before that write, and waits 4 cycles for
+// an ILW/ILWR result. When both halves of a pair write the same vf register (or the clip flag) the lower half is dropped.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "ps2rt/cpu.hpp"
+#include "ps2rt/replay.hpp"
+#include "ps2rt/vif.hpp"
+
+namespace ps2rt {
+namespace vu1ref {
+
+constexpr u32 kMicroBytes = 16384, kDataBytes = 16384, kMaxInstructions = 4u << 20;
+
+struct Pending {  // the result of the upper instruction, committed after the lower one has read its operands
+  bool vf = false, acc = false, flags = false, clip = false;
+  unsigned fd = 0;
+  u32 dest = 0, mac = 0, clipbits = 0;
+  float v[4] = {0, 0, 0, 0};
+};
+
+class Core {
+public:
+  alignas(16) u8 micro[kMicroBytes] = {};
+  alignas(16) u8 data[kDataBytes] = {};
+  Reg128 vf[32];
+  u16 vi[16] = {};
+  float acc[4] = {0, 0, 0, 0};
+  float q = 0, p = 0, i = 0;
+  u32 r = 0x3F800000;
+  u32 status = 0, mac = 0, clip = 0;
+  u32 tpc = 0, top = 0, itop = 0;
+  GifSink* sink = nullptr;
+
+  Core();
+  // Runs from instruction index `start` until the E bit (plus its delay slot). Throws Fault after kMaxInstructions pairs.
+  void run(u32 start);
+
+  // The state that survives between runs (see replay.hpp), for capture and replay, and its hash with the data memory.
+  void save_regs(replay::Vu1Regs& out) const;
+  void load_regs(const replay::Vu1Regs& in);
+  u64 state_hash() const;
+
+  // Used by the instruction files.
+  u64 cycle = 0;
+  u64 vf_ready[32][4] = {};  // per lane: the cycle a result written to the lane can be read
+  u64 ialu_ready[16] = {};   // ILW/ILWR results: only a branch waits for them
+  bool q_pend = false, p_pend = false;
+  float q_new = 0, p_new = 0;
+  u32 q_status = 0;          // D/I status bits that arrive with Q
+  u64 q_ready = 0, p_ready = 0;
+  int vi_bk_reg = -1;        // VI register whose value before the last write(s) a branch reads, see vi_backup()
+  u16 vi_bk_old = 0;
+  u64 vi_bk_cycle = 0;
+  struct FlagEv { u64 ready; u32 kind, a, b; } fev[16];
+  unsigned fev_head = 0, fev_n = 0;
+  int taken = -1;   // branch target set by the lower instruction being executed
+  bool e_hit = false;
+  u32 pc = 0;
+
+  // Lane masks use the instruction's dest layout: bit 3 = x ... bit 0 = w.
+  void need_vf(unsigned r, unsigned mask = 0xF) {
+    if (!r) return;
+    for (int k = 0; k < 4; ++k) if (((mask >> (3 - k)) & 1) && vf_ready[r][k] > cycle) cycle = vf_ready[r][k];
+  }
+  void vf_written(unsigned r, unsigned mask) {
+    if (!r) return;
+    for (int k = 0; k < 4; ++k) if ((mask >> (3 - k)) & 1) vf_ready[r][k] = cycle + 4;
+  }
+  void vi_backup(unsigned r);                // called before an integer op writes VI register r
+  void need_branch_vi(unsigned r) { if (r && ialu_ready[r] > cycle) cycle = ialu_ready[r]; }
+  u16 branch_vi(unsigned r) const { return (static_cast<int>(r) == vi_bk_reg && cycle - vi_bk_cycle < 2) ? vi_bk_old : vi[r]; }
+  static unsigned lower_vf_dest(u32 raw);    // the vf register a lower instruction writes (0: none)
+  void wait_p();  // WAITP and a following EFU op: released one cycle before P is visible, as PCSX2 does
+  void settle_q();
+  float read_q();
+  float read_p();
+  void flush_flags();
+  void push_flag(u32 kind, u32 a, u32 b);
+  void finish_pipes();
+  void upper(u32 raw, Pending& out);
+  void lower(u32 raw);
+  void lower_fast(u32 raw);
+  void commit(const Pending& pd);
+  void efu(unsigned idx, u32 raw);
+  void xgkick(unsigned vis);
+
+  // A pair decoded once: the FMAC instructions (the commonest by far) as a function and its operands, and what run() needs to know
+  // about the lower half. An entry is valid for the micro memory word it was made from (`raw`), so a program upload needs no
+  // invalidation; a word that was never decoded takes the generic paths, which is always right.
+  using ArithFn = void (*)(Core&, Pending&, u32 dest, unsigned fs, unsigned ft, bool to_acc, unsigned fd);
+  struct Dec {
+    u64 raw = 0;
+    ArithFn ufn = nullptr;  // null: upper() decodes the instruction (and does nothing at all for a NOP)
+    u8 udest = 0, ufs = 0, uft = 0, ufd = 0;
+    bool uacc = false, unop = false;
+    bool lnop = false;      // `move vf0,vf0`: the lower half does nothing
+    bool lfcset = false;    // FCSET: it and an upper half that sets the clip flag cannot both act
+    u8 lvf = 0;             // the vf register the lower half writes (0: none)
+  };
+  Dec dec[2048];
+  void decode(Dec& d, u64 word);
+};
+
+}  // namespace vu1ref
+}  // namespace ps2rt

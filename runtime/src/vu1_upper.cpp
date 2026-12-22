@@ -4,6 +4,7 @@
 // with x as the top bit of each nibble. MAX/MINI/ABS/FTOI/ITOF do not touch the flags.
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include "ps2rt/fpu.hpp"
 #include "vu1.hpp"
@@ -191,6 +192,7 @@ void Core::decode(Dec& d, u64 word) {
   const auto pick = [&](Kind k, Src s, bool acc) {
     d.ufn = table.fn[static_cast<int>(k)][static_cast<int>(s)];
     d.uacc = acc;
+    d.fast = std::getenv("NOFAST") ? nullptr : fast_for(static_cast<int>(k), static_cast<int>(s), dest);
   };
   static const Kind kBc[7] = {Kind::Add, Kind::Sub, Kind::Madd, Kind::Msub, Kind::Max, Kind::Mini, Kind::Mul};
   if (f < 0x1C) {

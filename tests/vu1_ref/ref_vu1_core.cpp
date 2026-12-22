@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// VU1: the instruction-pair loop, branch delay slots, the flag/Q/P pipelines and the commit of the upper result.
+#include <cstdio>
+#include <cstring>
+
+#include "ref_vu1.hpp"
+
+namespace ps2rt::vu1ref {
+
+Core::Core() {
+  std::memset(vf, 0, sizeof vf);
+  vf[0].f[3] = 1.0f;
+}
+
+void Core::save_regs(replay::Vu1Regs& o) const {
+  std::memset(&o, 0, sizeof o);
+  std::memcpy(o.vf, vf, sizeof vf);
+  std::memcpy(o.vi, vi, sizeof vi);
+  std::memcpy(o.acc, acc, sizeof acc);
+  o.q = q; o.p = p; o.i = i;
+  o.r = r; o.status = status; o.mac = mac; o.clip = clip; o.tpc = tpc; o.top = top; o.itop = itop;
+}
+
+void Core::load_regs(const replay::Vu1Regs& o) {
+  std::memcpy(vf, o.vf, sizeof vf);
+  std::memcpy(vi, o.vi, sizeof vi);
+  std::memcpy(acc, o.acc, sizeof acc);
+  q = o.q; p = o.p; i = o.i;
+  r = o.r; status = o.status; mac = o.mac; clip = o.clip; tpc = o.tpc; top = o.top; itop = o.itop;
+}
+
+u64 Core::state_hash() const {
+  replay::Vu1Regs rg;
+  save_regs(rg);
+  u64 h = replay::fnv(replay::kFnvBasis, data, kDataBytes);
+  return replay::fnv(h, &rg, sizeof rg);
+}
+
+void Core::settle_q() {
+  q = q_new;
+  q_pend = false;
+  status = (status & 0xFCFu) | q_status;  // only DIV/SQRT/RSQRT touch the D and I bits, and they arrive with the result
+}
+
+float Core::read_q() {
+  if (q_pend && cycle >= q_ready) settle_q();
+  return q;
+}
+
+void Core::wait_p() {
+  if (!p_pend) return;
+  if (p_ready > cycle + 1) cycle = p_ready - 1;
+  p = p_new;
+  p_pend = false;
+}
+
+void Core::vi_backup(unsigned r) {
+  r &= 15;
+  if (!r) return;
+  if (static_cast<int>(r) == vi_bk_reg && cycle - vi_bk_cycle < 2) {
+    vi_bk_cycle = cycle;  // a chain of writes: the branch still sees the value from before the first
+    return;
+  }
+  vi_bk_reg = static_cast<int>(r);
+  vi_bk_old = vi[r];
+  vi_bk_cycle = cycle;
+}
+
+float Core::read_p() {
+  if (p_pend && cycle >= p_ready) { p = p_new; p_pend = false; }
+  return p;
+}
+
+void Core::push_flag(u32 kind, u32 a, u32 b) {
+  if (fev_n == 16) flush_flags();  // cannot happen with a 4 cycle latency; keep the ring safe regardless
+  if (fev_n == 16) { cycle = fev[fev_head].ready; flush_flags(); }
+  fev[(fev_head + fev_n) & 15] = FlagEv{cycle + 4, kind, a, b};
+  ++fev_n;
+}
+
+void Core::flush_flags() {
+  if (q_pend && cycle >= q_ready) settle_q();  // the D/I status bits come with Q
+  while (fev_n && fev[fev_head].ready <= cycle) {
+    const FlagEv& e = fev[fev_head];
+    if (e.kind == 0) {
+      mac = e.a & 0xFFFF;
+      const u32 now = (e.a & 0xF ? 1u : 0u) | ((e.a >> 4) & 0xF ? 2u : 0u) | ((e.a >> 8) & 0xF ? 4u : 0u) | ((e.a >> 12) & 0xF ? 8u : 0u);
+      status = (status & 0xFF0u) | now | (now << 6);
+    } else {
+      clip = ((clip << 6) | e.a) & 0xFFFFFFu;
+    }
+    fev_head = (fev_head + 1) & 15;
+    --fev_n;
+  }
+}
+
+void Core::finish_pipes() {
+  if (q_pend) settle_q();
+  if (p_pend) { p = p_new; p_pend = false; }
+  while (fev_n) {
+    if (fev[fev_head].ready > cycle) cycle = fev[fev_head].ready;
+    flush_flags();
+  }
+  for (auto& r : vf_ready) for (u64 t : r) if (t > cycle) cycle = t;
+  for (u64 t : ialu_ready) if (t > cycle) cycle = t;
+  vi_bk_reg = -1;
+}
+
+void Core::commit(const Pending& pd) {
+  if (pd.vf && pd.fd) {
+    for (int k = 0; k < 4; ++k) if ((pd.dest >> (3 - k)) & 1) vf[pd.fd].f[k] = pd.v[k];
+    vf_written(pd.fd, pd.dest);
+  }
+  if (pd.acc) {
+    for (int k = 0; k < 4; ++k) if ((pd.dest >> (3 - k)) & 1) acc[k] = pd.v[k];
+  }
+  if (pd.flags) push_flag(0, pd.mac, 0);
+  if (pd.clip) push_flag(1, pd.clipbits, 0);
+}
+
+// The lower instructions that make up most of a program (loads, stores, the loop counter and its branches), written as lower() has
+// them, without its set-up for the rest. Everything else goes to lower().
+inline void Core::lower_fast(u32 raw) {
+  const u32 op = raw >> 25;
+  const unsigned ft = (raw >> 16) & 31, fs = (raw >> 11) & 31, it = ft & 15, is = fs & 15;
+  const s32 imm11 = static_cast<s32>(raw << 21) >> 21;
+  switch (op) {
+    case 0x00: {  // LQ
+      const u32 dest = (raw >> 21) & 0xF;
+      u8 m[16];
+      std::memcpy(m, data + ((static_cast<u32>(vi[is]) + static_cast<u32>(imm11)) & 0x3FF) * 16, 16);
+      if (ft) {
+        for (int k = 0; k < 4; ++k)
+          if ((dest >> (3 - k)) & 1) std::memcpy(&vf[ft].w[k], m + 4 * k, 4);
+      }
+      vf_written(ft, dest);
+      return;
+    }
+    case 0x01: {  // SQ: vf in the fs field, base in the ft field
+      const u32 dest = (raw >> 21) & 0xF;
+      need_vf(fs, dest);
+      u8* p = data + ((static_cast<u32>(vi[it]) + static_cast<u32>(imm11)) & 0x3FF) * 16;
+      for (int k = 0; k < 4; ++k)
+        if ((dest >> (3 - k)) & 1) std::memcpy(p + 4 * k, &vf[fs].w[k], 4);
+      return;
+    }
+    case 0x08:  // IADDIU
+      vi_backup(it);
+      if (it) vi[it] = static_cast<u16>(vi[is] + (((raw >> 10) & 0x7800) | (raw & 0x7FF)));
+      return;
+    case 0x28: case 0x29: {  // IBEQ / IBNE
+      need_branch_vi(is);
+      need_branch_vi(it);
+      if ((branch_vi(it) == branch_vi(is)) == (op == 0x28)) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF);
+      return;
+    }
+    default: lower(raw); return;
+  }
+}
+
+void Core::run(u32 start) {
+  pc = start & 0x7FF;
+  vi_bk_reg = -1;
+  int pend = -1;
+  bool e_next = false;
+  for (u32 n = 0;; ++n) {
+    if (n >= kMaxInstructions) {
+      char b[128];
+      std::snprintf(b, sizeof b, "VU1: microprogram started at %u still running after %u instructions (infinite loop?) at pc %u", start & 0x7FF,
+                    kMaxInstructions, pc);
+      throw Fault(b);
+    }
+    const bool stop = e_next;
+    e_next = false;
+    e_hit = false;
+    taken = -1;
+    u64 w;
+    std::memcpy(&w, micro + pc * 8, 8);
+    const u32 lo = static_cast<u32>(w), hi = static_cast<u32>(w >> 32);
+    const bool ibit = (hi & 0x80000000u) != 0;
+    Dec& dc = dec[pc];
+    if (dc.raw != w) decode(dc, w);
+    flush_flags();
+    Pending pd;
+    if (dc.ufn) dc.ufn(*this, pd, dc.udest, dc.ufs, dc.uft, dc.uacc, dc.ufd);
+    else if (!dc.unop) upper(hi, pd);
+    if (!ibit && !dc.lnop) {
+      // A pair whose halves write the same vf register, or both the clip flag, keeps the upper result only.
+      const bool both_vf = pd.vf && pd.fd && dc.lvf == pd.fd;
+      const bool both_clip = pd.clip && dc.lfcset;
+      if (!both_vf && !both_clip) lower_fast(lo);
+    }
+    if (pd.vf | pd.acc | pd.flags | pd.clip) commit(pd);
+    if (ibit) std::memcpy(&i, &lo, 4);  // LOI: the immediate reaches I after this pair; the upper instruction used the old value
+    ++cycle;
+    if (hi & 0x40000000u) e_hit = true;
+    if (pend >= 0) {
+      pc = static_cast<u32>(pend) & 0x7FF;
+    } else {
+      pc = (pc + 1) & 0x7FF;
+    }
+    pend = taken;
+    if (stop) break;
+    if (e_hit) e_next = true;
+  }
+  tpc = pc;
+  finish_pipes();
+}
+
+}  // namespace ps2rt::vu1ref

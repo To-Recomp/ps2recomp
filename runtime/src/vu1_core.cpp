@@ -72,7 +72,7 @@ float Core::read_p() {
 }
 
 void Core::push_flag(u32 kind, u32 a, u32 b) {
-  if (fev_n == 16) flush_flags();  // cannot happen with a 4 cycle latency; keep the ring safe regardless
+  if (fev_n == 16) flush_flags();  // the flags are applied lazily: the oldest of 16 events is long due
   if (fev_n == 16) { cycle = fev[fev_head].ready; flush_flags(); }
   fev[(fev_head + fev_n) & 15] = FlagEv{cycle + 4, kind, a, b};
   ++fev_n;
@@ -180,17 +180,20 @@ void Core::run(u32 start) {
     const bool ibit = (hi & 0x80000000u) != 0;
     Dec& dc = dec[pc];
     if (dc.raw != w) decode(dc, w);
-    flush_flags();
+    // (the flag pipeline is applied when something reads it: flush_flags() in the readers and at the end of the run)
     Pending pd;
-    if (dc.ufn) dc.ufn(*this, pd, dc.udest, dc.ufs, dc.uft, dc.uacc, dc.ufd);
+    const bool fast = dc.fast != nullptr;
+    if (fast) dc.fast(*this, dc);
+    else if (dc.ufn) dc.ufn(*this, pd, dc.udest, dc.ufs, dc.uft, dc.uacc, dc.ufd);
     else if (!dc.unop) upper(hi, pd);
     if (!ibit && !dc.lnop) {
       // A pair whose halves write the same vf register, or both the clip flag, keeps the upper result only.
-      const bool both_vf = pd.vf && pd.fd && dc.lvf == pd.fd;
+      const bool both_vf = fast ? (!dc.uacc && dc.ufd && dc.lvf == dc.ufd) : (pd.vf && pd.fd && dc.lvf == pd.fd);
       const bool both_clip = pd.clip && dc.lfcset;
       if (!both_vf && !both_clip) lower_fast(lo);
     }
-    if (pd.vf | pd.acc | pd.flags | pd.clip) commit(pd);
+    if (fast) commit_fast(dc);
+    else if (pd.vf | pd.acc | pd.flags | pd.clip) commit(pd);
     if (ibit) std::memcpy(&i, &lo, 4);  // LOI: the immediate reaches I after this pair; the upper instruction used the old value
     ++cycle;
     if (hi & 0x40000000u) e_hit = true;

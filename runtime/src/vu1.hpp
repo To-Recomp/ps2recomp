@@ -15,6 +15,10 @@
 #include "ps2rt/replay.hpp"
 #include "ps2rt/vif.hpp"
 
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64)
+#define PS2RT_VU1_SSE 1
+#endif
+
 namespace ps2rt {
 namespace vu1 {
 
@@ -96,10 +100,20 @@ public:
   // A pair decoded once: the FMAC instructions (the commonest by far) as a function and its operands, and what run() needs to know
   // about the lower half. An entry is valid for the micro memory word it was made from (`raw`), so a program upload needs no
   // invalidation; a word that was never decoded takes the generic paths, which is always right.
+  struct Dec;
+  // The FMAC instructions that have a vector routine (vu1_fast.cpp): it leaves the result in `ures` (committed after the lower half
+  // has read its operands, see commit_fast) and queues the MAC flags itself.
+  using FastFn = void (*)(Core&, const Dec&);
+  alignas(16) float ures[4] = {0, 0, 0, 0};
+  u32 umac = 0;
+  bool uflags = false;
+  static FastFn fast_for(int kind, int src, u32 dest);
+  void commit_fast(const Dec& d);
   using ArithFn = void (*)(Core&, Pending&, u32 dest, unsigned fs, unsigned ft, bool to_acc, unsigned fd);
   struct Dec {
     u64 raw = 0;
     ArithFn ufn = nullptr;  // null: upper() decodes the instruction (and does nothing at all for a NOP)
+    FastFn fast = nullptr;  // set when the instruction has a vector routine: used instead of ufn
     u8 udest = 0, ufs = 0, uft = 0, ufd = 0;
     bool uacc = false, unop = false;
     bool lnop = false;      // `move vf0,vf0`: the lower half does nothing
