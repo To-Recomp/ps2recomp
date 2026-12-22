@@ -267,6 +267,10 @@ private:
     return "call(c, " + addr(target) + ");";
   }
 
+  // After a call: the callee returned to an address other than the one it was called with (Cpu::xfer): continue there, or return at once when
+  // another function's frame owns that address (dispatch.hpp, xfer_resume).
+  std::string resume() const { return " if (PSPRT_UNLIKELY(c.xfer != 0)) { xfer_resume(c, ra0_, " + addr(entry_) + "); return; }"; }
+
   std::string transfer(std::uint32_t entry, std::uint32_t target) {
     if (local_target(entry, target)) return "goto " + label(target) + ";";
     ++stats_.tail_calls;
@@ -280,7 +284,7 @@ private:
     const std::uint32_t entry = entry_;
     switch (i.flow) {
       case Flow::Return:
-        o += "  { " + slot + "if (PSPRT_UNLIKELY(c.r[31] != ra0_)) interpret_return(c, ra0_); return; }\n";
+        o += "  { " + slot + "if (PSPRT_UNLIKELY(c.r[31] != ra0_)) c.xfer = c.r[31]; return; }\n";
         return;
       case Flow::Jump:
         o += "  { " + slot + transfer(entry, i.target) + " }\n";
@@ -297,14 +301,14 @@ private:
       case Flow::Call: {
         const std::string link = "c.r[31] = " + addr(i.pc + 8) + "; ";
         if (is(i, "jal")) {
-          o += "  { " + link + slot + invoke(i.target) + " }\n";
+          o += "  { " + link + slot + invoke(i.target) + resume() + " }\n";
           return;
         }
-        o += "  { const bool t_ = " + condition(i) + "; " + link + slot + "if (t_) { " + invoke(i.target) + " } }\n";  // bltzal, bgezal
+        o += "  { const bool t_ = " + condition(i) + "; " + link + slot + "if (t_) { " + invoke(i.target) + resume() + " } }\n";  // bltzal, bgezal
         return;
       }
       case Flow::CallReg:
-        o += "  { const u32 t_ = " + R(i.rs()) + "; " + W(i.rd(), addr(i.pc + 8)) + (i.rd() ? " " : "") + slot + "call(c, t_); }\n";
+        o += "  { const u32 t_ = " + R(i.rs()) + "; " + W(i.rd(), addr(i.pc + 8)) + (i.rd() ? " " : "") + slot + "call(c, t_);" + resume() + " }\n";
         return;
       case Flow::JumpReg: {
         o += "  { const u32 t_ = " + R(i.rs()) + "; " + slot;

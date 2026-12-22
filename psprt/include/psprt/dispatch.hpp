@@ -45,11 +45,19 @@ bool is_import_stub(u32 addr);
 // reached through interpreted calls only (code that returns through a rewritten return address, e.g. a patch hook whose callee runs its caller's
 // epilogue): then the frames in between are unwound and that frame returns, so such a return cannot pile up host stack.
 void interpret(Cpu& c, u32 entry);
-// As interpret(), but the run ends at the first `jr ra` to `ra_entry` (instead of the caller's ra).
-void interpret_until(Cpu& c, u32 entry, u32 ra_entry);
-// A generated function reached its `jr ra` with ra different from the one it was called with (the code returns through a rewritten return address,
-// e.g. a patch hook that makes its caller's epilogue run twice): continue at ra in the interpreter until the code returns to `expected_ra`.
-void interpret_return(Cpu& c, u32 expected_ra);
+// The entry of the generated function that holds `addr` (0 when `addr` is outside the generated code).
+u32 function_start(u32 addr);
+// As interpret(), but the run ends at the first `jr ra` to `ra_entry` (instead of the caller's ra). `host_fn` is the function whose host frame
+// this run stands for (0: none): in generated mode a `jr ra` into the generated code of any other function is a return into a host frame further
+// up the stack; the run ends there with Cpu::xfer set to that address and that frame's owner continues it.
+void interpret_until(Cpu& c, u32 entry, u32 ra_entry, u32 host_fn);
+// A callee of the generated function `fn` returned with Cpu::xfer set (its `jr ra` went to an address other than the one it was called with: a
+// patch hook that makes its caller's epilogue run twice, or that pops more frames than it pushed). When the address is in `fn` (or in no
+// generated function) the code continues there in the interpreter until `fn` returns to `ra0`; otherwise Cpu::xfer stays set and `fn` returns
+// at once, so that the host frames between the callee and the frame that owns the address unwind instead of nesting deeper.
+void xfer_resume(Cpu& c, u32 ra0, u32 fn);
+// call() for the kernel and the thread start: nothing above to continue a pending Cpu::xfer, so it is run to the end here.
+void call_top(Cpu& c, u32 addr);
 extern u64 g_interpreted_instructions;  // how many instructions the interpreter has run (statistics)
 
 }  // namespace psprt

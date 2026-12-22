@@ -227,24 +227,22 @@ struct UnwindTo {
   std::size_t index;
 };
 
-void run(Cpu& c, u32 entry, u32 ra_entry, bool direct);
+void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn);
 
 inline void call_interpreted(Cpu& c, u32 target) {
   target &= 0x1fffffffu;  // as call(): one view of RAM
-  if (!call_native(c, target)) run(c, target, c.r[31], true);
+  if (!call_native(c, target)) run(c, target, c.r[31], true, function_start(target));
 }
 
 }  // namespace
 
-void interpret(Cpu& c, u32 entry) { interpret_until(c, entry, c.r[31]); }
+void interpret(Cpu& c, u32 entry) { interpret_until(c, entry, c.r[31], function_start(entry)); }
 
-void interpret_return(Cpu& c, u32 expected_ra) { interpret_until(c, c.r[31], expected_ra); }
-
-void interpret_until(Cpu& c, u32 entry, u32 ra_entry) { run(c, entry, ra_entry, false); }
+void interpret_until(Cpu& c, u32 entry, u32 ra_entry, u32 host_fn) { run(c, entry, ra_entry, false, host_fn & 0x1fffffffu); }
 
 namespace {
 
-void run(Cpu& c, u32 entry, u32 ra_entry, bool direct) {
+void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
   const FramePush frame(c, ra_entry, direct);
   const std::size_t self = g_frames.size() - 1;
   u32 pc = entry;
@@ -252,6 +250,9 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct) {
   // address). When `t` is where an enclosing frame returns to, the frames up to it are dead and unwound.
   const auto leave = [&](u32 t) {
     if (t == ra_entry) return true;
+    // Generated mode: a return into another generated function is a return into a host frame further up: end here, its owner continues it.
+    if (!c.m.opt.interpret)
+      if (const u32 owner = function_start(t); owner && owner != host_fn) { c.xfer = t; return true; }
     for (std::size_t k = self; k > 0 && g_frames[k].direct && g_frames[k].cpu == &c; --k)
       if (g_frames[k - 1].cpu == &c && g_frames[k - 1].ra_entry == t) throw UnwindTo{k - 1};
     pc = t;
@@ -352,7 +353,14 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct) {
         c.r[31] = pc + 8;
         exec(c, pc + 4, slot);
         c.r[0] = 0;
-        if (taken) call_interpreted(c, target);
+        if (taken) {
+          call_interpreted(c, target);
+          if (PSPRT_UNLIKELY(c.xfer != 0)) {
+            if (const u32 owner = function_start(c.xfer); owner && owner != host_fn) return;
+            pc = c.xfer; c.xfer = 0;
+            break;
+          }
+        }
         pc += 8;
         break;
       }
@@ -362,6 +370,11 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct) {
         exec(c, pc + 4, slot);
         c.r[0] = 0;
         call_interpreted(c, t);
+        if (PSPRT_UNLIKELY(c.xfer != 0)) {
+          if (const u32 owner = function_start(c.xfer); owner && owner != host_fn) return;
+          pc = c.xfer; c.xfer = 0;
+          break;
+        }
         pc += 8;
         break;
       }

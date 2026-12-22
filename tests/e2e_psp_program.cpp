@@ -125,6 +125,8 @@ int main(int argc, char** argv) {
   a.sw(v0, s2, R(2));
   a.li(a0, 5000);
   a.jal(stub(DelayThread)); a.nop();
+  a.move(a0, s2);
+  a.jal("unwloop"); a.nop();
   a.jal("compute"); a.nop();
   a.move(a0, s2);
   a.jal("dbltest"); a.nop();
@@ -221,6 +223,31 @@ int main(int argc, char** argv) {
   a.label("dbl_p");
   a.addiu(sp, sp, -16); a.sw(ra, sp, 12);
   a.lw(ra, sp, 12);
+  a.jr(ra); a.nop();
+  // ---- a callee that returns into the middle of its caller: unw_f's `jr ra` skips one instruction of unwtest, whose epilogue then runs (once) and
+  // returns to its caller. The host frame of unwtest must continue there and return: done 100000 times, a host frame left behind each time
+  // would overflow the host stack.
+  a.label("unwloop");  // a0 = data
+  a.addiu(sp, sp, -16); a.sw(ra, sp, 12); a.sw(s3, sp, 8); a.sw(s4, sp, 4);
+  a.move(s4, a0); a.li(s3, 100000);
+  a.label("unwloop_next");
+  a.move(a0, s4);
+  a.jal("unwtest"); a.nop();
+  a.addiu(s3, s3, -1);
+  a.branch(5, s3, zero, "unwloop_next"); a.nop();
+  a.lw(ra, sp, 12); a.lw(s3, sp, 8); a.lw(s4, sp, 4);
+  a.jr(ra); a.addiu(sp, sp, 16);
+  a.label("unwtest");  // a0 = data
+  a.addiu(sp, sp, -16); a.sw(ra, sp, 12); a.sw(s1, sp, 8);
+  a.move(s1, a0); a.li(t0, 0x77); a.sw(t0, s1, R(30));
+  a.jal("unw_f"); a.nop();
+  a.sw(zero, s1, R(30));
+  a.label("unw_m_epilogue");
+  a.lw(t0, s1, R(31)); a.addiu(t0, t0, 1); a.sw(t0, s1, R(31));  // counts the epilogue runs
+  a.lw(ra, sp, 12); a.lw(s1, sp, 8);
+  a.jr(ra); a.addiu(sp, sp, 16);
+  a.label("unw_f");
+  a.addiu(ra, ra, 4);
   a.jr(ra); a.nop();
   a.finish();
   return a;

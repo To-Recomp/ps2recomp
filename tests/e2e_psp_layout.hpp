@@ -42,6 +42,8 @@ inline const std::vector<Expect>& expectations() {
       {27, 0xaabbccddu, "swr/swl read back through lw at the same address"},
       {28, 0x1234, "double return: the caller's s0 is restored by the epilogue that ran twice"},
       {29, 0, "double return: sp balanced"},
+      {30, 0x77, "callee returning into the middle of its caller: the skipped instruction did not run"},
+      {31, 100000, "callee returning into the middle of its caller, 100000 times: the caller's epilogue ran once each time"},
       {32, 0x40000000u, "vadd.q x"},
       {33, 0x40800000u, "vadd.q y"},
       {34, 0x40c00000u, "vadd.q z"},

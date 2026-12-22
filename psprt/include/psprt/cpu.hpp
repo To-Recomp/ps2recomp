@@ -33,6 +33,7 @@ struct Cpu {
   bool vpfx_on[3] = {false, false, false};  // set by vpfxs/vpfxt/vpfxd, consumed by the next prefixable VFPU instruction
   u32 vcc = 0;             // VFPU condition bits 0-5 (cc[0..5]), bit 4: any, bit 5: all
   u32 vrnd[2] = {1, 1};    // vrnd state is not modelled bit-exactly: a simple LCG
+  u32 xfer = 0;            // a callee returned (`jr ra`) to this guest address instead of the one it was called with: its host caller continues there (dispatch.hpp)
   Machine& m;
   Thread* th = nullptr;
   u64* clock;        // the machine's instruction clock and the time of its next event (shared by all threads' Cpus)

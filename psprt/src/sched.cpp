@@ -105,7 +105,7 @@ void Machine::thread_main(Thread* t) {
     c.r[4] = t->arg_len;
     c.r[5] = argp;
     c.r[31] = 0x08000000u;
-    call(c, t->entry);
+    call_top(c, t->entry);
     status = static_cast<s32>(c.r[2]);
   } catch (const ThreadExit& e) {
     if (t->terminated) {  // killed by another thread: that thread owns the baton, this one only unwinds

@@ -16,6 +16,7 @@ namespace {
 
 const ModuleDesc* g_module = nullptr;
 std::vector<Fn> g_table;  // one slot per word of [text_lo, text_hi)
+std::vector<u32> g_starts;  // the entries of the generated functions, sorted
 
 struct Bound {
   HleFn fn = nullptr;
@@ -48,6 +49,16 @@ void register_module(const ModuleDesc& module) {
     const u32 a = module.functions[i].addr;
     if (a >= module.text_lo && a < module.text_hi) g_table[(a - module.text_lo) >> 2] = module.functions[i].fn;
   }
+  g_starts.clear();
+  for (std::size_t i = 0; i < module.function_count; ++i) g_starts.push_back(module.functions[i].addr & 0x1fffffffu);
+  std::sort(g_starts.begin(), g_starts.end());
+}
+
+u32 function_start(u32 addr) {
+  addr &= 0x1fffffffu;
+  if (!g_module || addr - g_module->text_lo >= g_module->text_hi - g_module->text_lo) return 0;
+  const auto it = std::upper_bound(g_starts.begin(), g_starts.end(), addr);
+  return it == g_starts.begin() ? 0 : *(it - 1);
 }
 
 const ModuleDesc* registered_module() { return g_module; }
@@ -161,6 +172,24 @@ bool call_native(Cpu& c, u32 addr) {
 void call(Cpu& c, u32 addr) {
   addr &= 0x1fffffffu;  // the cached, uncached and kernel views of RAM are one
   if (!call_native(c, addr)) interpret(c, addr);
+}
+
+void xfer_resume(Cpu& c, u32 ra0, u32 fn) {
+  const u32 x = c.xfer;
+  const u32 owner = function_start(x);
+  if (owner && owner != (fn & 0x1fffffffu)) return;
+  c.xfer = 0;
+  interpret_until(c, x, ra0, fn);
+}
+
+void call_top(Cpu& c, u32 addr) {
+  const u32 ra = c.r[31];
+  call(c, addr);
+  while (c.xfer) {
+    const u32 x = c.xfer;
+    c.xfer = 0;
+    interpret_until(c, x, ra, 0);
+  }
 }
 
 }  // namespace psprt
