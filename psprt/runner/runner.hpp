@@ -12,7 +12,7 @@ namespace psprt {
 //   --ms-root DIR             host directory standing for the memory stick (ms0:); save data lives in DIR/PSP/SAVEDATA
 //   --frames N                stop after N video frames (default: run until the game exits)
 //   --shot PATH               write the final picture as PNG
-//   --shot-every N:PREFIX     write PREFIX<frame>.png every N frames
+//   --shot-every N:PREFIX     write PREFIX<frame>.png every N frames (only from frame F on with --shot-from F)
 //   --dump-ram PATH           write the RAM at the end
 //   --press FRAME:BUTTONS:HOLD   hold BUTTONS (names joined by '+': select start up right down left l r triangle circle cross square) for HOLD
 //                             frames from frame FRAME; repeatable
