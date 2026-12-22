@@ -77,9 +77,25 @@ u32 AtracPlayer::decode(s16* out, u32* samples, u32* finish) {
   return 0;
 }
 
+bool AtracPlayer::reset_position(u32 sample) {
+  if (sample > t_.end_sample - t_.first_valid) return false;
+  pos_ = t_.first_valid + sample;
+  next_frame_ = ~0u;
+  return true;
+}
+
+bool atrac_buffer_info(const AtracTrack& t, u32 addr, u32 size, u32 data_offset, u32 block_align, u32 sample, AtracBufferInfo* out) {
+  if (sample > t.end_sample - t.first_valid) return false;
+  const u32 frame = (t.first_valid + sample) / kAtracSamples;
+  const u32 read_pos = data_offset + frame * block_align;
+  *out = {addr, size, std::min(size, read_pos + block_align), read_pos, 0, 0, 0, 0};
+  return true;
+}
+
 namespace {
 
 constexpr u32 kMaxIds = 6;
+constexpr u32 kAtracErrBadSample = 0x80630015;
 constexpr u32 kAtracErrSecondBufferNotNeeded = 0x80630022;
 constexpr u32 kRemainAllInMemory = 0xffffffffu;  // PSP_ATRAC_ALLDATA_IS_ON_MEMORY
 constexpr u64 kSetDataUs = 1500, kDecodeUs = 2000;
@@ -102,6 +118,10 @@ class GuestFrames : public AtracFrameDecoder {
 };
 
 std::unique_ptr<AtracPlayer> g_atrac[kMaxIds];
+// Where the file of each id sits in guest memory.
+struct AtracBuf {
+  u32 addr = 0, size = 0, data_offset = 0, block_align = 0;
+} g_buf[kMaxIds];
 
 AtracPlayer* player(u32 id) { return id < kMaxIds ? g_atrac[id].get() : nullptr; }
 
@@ -121,6 +141,7 @@ void AtracSetDataAndGetID(Cpu& c) {
   auto dec = std::make_unique<GuestFrames>(buf + f.data_offset, f.block_align, f.channels);
   if (!dec->ok()) { RETV(kAtracErrBadCodecParams); return; }
   g_atrac[id] = std::make_unique<AtracPlayer>(AtracTrack::from_file(f), std::move(dec));
+  g_buf[id] = {addr, size, static_cast<u32>(f.data_offset), f.block_align};
   c.m.block(WaitKind::Delay, 0, kSetDataUs, false);
   RETV(id);
 }
@@ -211,6 +232,31 @@ void AtracGetSecondBufferInfo(Cpu& c) {
   RETV(kAtracErrSecondBufferNotNeeded);
 }
 
+// The whole file is resident, so a second buffer is never needed.
+void AtracIsSecondBufferNeeded(Cpu& c) { RETV(player(ARG(0)) ? 0 : kAtracErrBadId); }
+
+// sceAtracResetPlayPosition(id, sample, bytesWrittenFirstBuf, bytesWrittenSecondBuf): the data stays where it is, only the position moves.
+void AtracResetPlayPosition(Cpu& c) {
+  AtracPlayer* a = player(ARG(0));
+  if (!a) { RETV(kAtracErrBadId); return; }
+  RETV(a->reset_position(ARG(1)) ? 0 : kAtracErrBadSample);
+}
+
+// sceAtracGetBufferInfoForResetting(id, sample, &info): the game may rewrite the whole buffer; the frame holding `sample` has to be in it.
+void AtracGetBufferInfoForResetting(Cpu& c) {
+  AtracPlayer* a = player(ARG(0));
+  if (!a) { RETV(kAtracErrBadId); return; }
+  const AtracBuf& b = g_buf[ARG(0)];
+  u8* info = c.m.host_ptr(ARG(2), sizeof(AtracBufferInfo));
+  if (!info) { RETV(kErrIllegalAddr); return; }
+  AtracBufferInfo bi;
+  if (!atrac_buffer_info(a->track(), b.addr, b.size, b.data_offset, b.block_align, ARG(1), &bi)) { RETV(kAtracErrBadSample); return; }
+  std::memcpy(info, &bi, sizeof bi);
+  RETV(0);
+}
+
+void AtracReinit(Cpu& c) { RETV(0); }
+
 void AtracSetSecondBuffer(Cpu& c) { RETV(player(ARG(0)) ? 0 : kAtracErrBadId); }
 
 const HleEntry kTable[] = {
@@ -226,6 +272,10 @@ const HleEntry kTable[] = {
     {"sceAtrac3plus", "sceAtracGetNextDecodePosition", AtracGetNextDecodePosition},
     {"sceAtrac3plus", "sceAtracGetSecondBufferInfo", AtracGetSecondBufferInfo},
     {"sceAtrac3plus", "sceAtracSetSecondBuffer", AtracSetSecondBuffer},
+    {"sceAtrac3plus", "sceAtracIsSecondBufferNeeded", AtracIsSecondBufferNeeded},
+    {"sceAtrac3plus", "sceAtracResetPlayPosition", AtracResetPlayPosition},
+    {"sceAtrac3plus", "sceAtracGetBufferInfoForResetting", AtracGetBufferInfoForResetting},
+    {"sceAtrac3plus", "sceAtracReinit", AtracReinit},
 };
 
 }  // namespace

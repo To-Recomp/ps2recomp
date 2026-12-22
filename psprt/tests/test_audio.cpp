@@ -327,6 +327,48 @@ void test_atrac_loop() {
   CHECK_EQ(fin, 1);
 }
 
+void test_atrac_reset() {
+  std::vector<std::string> log;
+  AtracPlayer p(make_track(6, 0x170, 6 * 2048 - 1), std::make_unique<FakeDecoder>(2, &log));
+  std::vector<s16> out(2048 * 2);
+  u32 n, fin;
+  for (int i = 0; i < 4; ++i) CHECK_EQ(p.decode(out.data(), &n, &fin), 0);
+  // Reset to sample 3000 of the signal: decoding goes on from exactly there, as after a fresh start at that position.
+  CHECK(p.reset_position(3000));
+  CHECK_EQ(p.decode(out.data(), &n, &fin), 0);
+  const u32 pos = 0x170 + 3000;
+  CHECK_EQ(n, 2048 - pos % 2048);
+  CHECK_EQ(out[0], static_cast<s16>(pos));
+  CHECK_EQ(out[1], static_cast<s16>(-static_cast<int>(pos)));
+  AtracPlayer q(make_track(6, 0x170, 6 * 2048 - 1), std::make_unique<FakeDecoder>(2, nullptr));
+  CHECK(q.reset_position(3000));
+  std::vector<s16> out2(2048 * 2);
+  u32 n2;
+  CHECK_EQ(q.decode(out2.data(), &n2, &fin), 0);
+  CHECK_EQ(n2, n);
+  CHECK(std::equal(out.begin(), out.begin() + n * 2, out2.begin()));
+  CHECK_EQ(p.position(), q.position());
+  // The overlap frames before the target were rebuilt after the jump (reset, frame 0, then frame 1 itself).
+  CHECK(log[log.size() - 3] == "reset");
+  CHECK(!p.reset_position(6 * 2048 - 0x170));  // past the end
+  CHECK(p.reset_position(6 * 2048 - 0x170 - 1));
+}
+
+void test_atrac_buffer_info() {
+  // Sample 5000 + first_valid 0x170 lies in frame 2; the file has 100 bytes of header, 376-byte frames, 8 of them.
+  const AtracTrack t = make_track(8, 0x170, 8 * 2048 - 1);
+  AtracBufferInfo bi;
+  CHECK(atrac_buffer_info(t, 0x08900000, 100 + 8 * 376, 100, 376, 5000, &bi));
+  CHECK_EQ(bi.write_pos_first, 0x08900000);
+  CHECK_EQ(bi.writable_first, 100 + 8 * 376);
+  CHECK_EQ(bi.read_pos_first, 100 + 2 * 376);
+  CHECK_EQ(bi.min_write_first, 100 + 3 * 376);
+  CHECK_EQ(bi.write_pos_second + bi.writable_second + bi.min_write_second + bi.read_pos_second, 0);
+  CHECK(atrac_buffer_info(t, 0x08900000, 100 + 8 * 376, 100, 376, 8 * 2048 - 0x170 - 1, &bi));
+  CHECK_EQ(bi.min_write_first, 100 + 8 * 376);  // clamped to the buffer
+  CHECK(!atrac_buffer_info(t, 0x08900000, 100 + 8 * 376, 100, 376, 8 * 2048 - 0x170, &bi));
+}
+
 void test_atrac_real() {
   const char* path = std::getenv("TOE_AT3");
   if (!path) return;
@@ -703,6 +745,8 @@ int main() {
   test_atrac_container();
   test_atrac_stream();
   test_atrac_loop();
+  test_atrac_reset();
+  test_atrac_buffer_info();
   test_atrac_real();
   test_vag_decode();
   test_envelope();
