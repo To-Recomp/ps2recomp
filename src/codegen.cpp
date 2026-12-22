@@ -150,6 +150,8 @@ public:
   // C++ for the function starting at `entry`.
   std::string function(std::uint32_t entry) {
     Reach r = reach(entry);
+    reach_ = &r;
+    struct Reset { const Reach*& p; ~Reset() { p = nullptr; } } reset{reach_};
     std::ostringstream out;
     out << "void " << func_name(entry) << "(Cpu& c) {\n  poll(c);\n  c.pc_hint = " << addr(entry) << ";\n  if (trace_enabled) trace_enter(c, " << addr(entry) << ");\n";
     // Code is emitted in address order. A function whose entry is not its lowest reached address (a loop back above the
@@ -303,11 +305,32 @@ private:
     if (!r.insns.count(next)) out << "  bad_code(c, " << addr(next) << ", \"execution runs off the recompiled code\");\n";
   }
 
+  // True for a backward branch whose loop (the instructions from `target` to the delay slot of `from`) can only wait: no store, no
+  // call to a known function, no trap and no VU0 macro instruction, a handful of instructions. Such a loop with the same register
+  // state at two consecutive passes is a fixed point until something outside it runs, so the runtime may skip the passes of the
+  // rest of the time slice (spin_poll in runtime.hpp).
+  bool pure_wait_loop(std::uint32_t from, std::uint32_t target) const {
+    if (!reach_ || from - target > 4 * 64) return false;
+    static const std::set<std::string> kStores = {"sb", "sh", "sw", "sd", "sq", "swl", "swr", "sdl", "sdr", "swc1", "sqc2", "scd", "sc"};
+    for (std::uint32_t pc = target; pc <= from + 4; pc += 4) {
+      const auto it = reach_->insns.find(pc);
+      if (it == reach_->insns.end()) continue;  // not reached: no path through it
+      const Insn& i = it->second;
+      if (!i.valid()) return false;
+      if (i.flow == Flow::Call || i.flow == Flow::Trap || i.flow == Flow::Eret || i.flow == Flow::JumpReg) return false;
+      const std::string n = i.name;
+      if (kStores.count(n) || n[0] == 'v' || n.find("c2") != std::string::npos || n == "syscall" || n == "break" || n == "cache") return false;
+    }
+    return true;
+  }
+
   // The statements that move control to `target` once the slot has run.
   std::string transfer(std::uint32_t entry, std::uint32_t from, std::uint32_t target) {
     if (local_target(entry, target)) {
       const std::string go = "goto " + label(target) + ";";
-      return target <= from ? "{ c.pc_hint = " + addr(from) + "; poll(c); " + go + " }" : go;
+      if (target > from) return go;
+      if (pure_wait_loop(from, target)) return "{ c.pc_hint = " + addr(from) + "; spin_poll(c, " + addr(from) + "); " + go + " }";
+      return "{ c.pc_hint = " + addr(from) + "; poll(c); " + go + " }";
     }
     if (is_entry(target)) {
       ++stats_.tail_calls;
@@ -375,6 +398,7 @@ private:
     }
   }
 
+  const Reach* reach_ = nullptr;  // the function being generated
   const Elf& elf_;
   const Analysis& an_;
   GenStats& stats_;
