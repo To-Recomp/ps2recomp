@@ -78,13 +78,13 @@ The generated project builds a `game_run` target (when `ps2recomp` is part of th
 
 ```
 game_run <executable.elf> --iso GAME.ISO [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen]
-         [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD]
+         [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--control FIFO]
          [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png]
          [--trace] [--trace-depth N] [--trace-first N] [--watch ADDR] [--watch-mem ADDR] [--profile] [--profile-thread N]
          [--iop-log] [--iop-cpu-log] [--sys-log] [--hw-log] [--peek ADDR WORDS]
 ```
 
-With SDL2 the game opens a window and reads the keyboard and a game controller (arrows, X/C/Z/S for cross/circle/square/triangle, Enter = start, Backspace = select, Q/W/E/R = L1/R1/L2/R2; F11 toggles full screen); without SDL2, or with `--headless`, it runs without one. `--press`, `--screenshot` and `--timeout` script a run (a screenshot also writes the video memory as `FILE.png.vram.png`); the debugging options print what the program does: calls, system calls, IOP and DMA traffic, where each thread spends its time, and the state of every thread when `--timeout` stops it.
+With SDL2 the game opens a window and reads the keyboard and a game controller (arrows, X/C/Z/S for cross/circle/square/triangle, Enter = start, Backspace = select, Q/W/E/R = L1/R1/L2/R2; F11 toggles full screen); without SDL2, or with `--headless`, it runs without one. `--press`, `--screenshot` and `--timeout` script a run (a screenshot also writes the video memory as `FILE.png.vram.png`); `--control FIFO` reads commands while the game runs, one per line (`press BUTTON SECONDS`, `screenshot FILE.png`, `peek ADDR`), so a driver can look at each picture before it chooses the next input (create the FIFO with `mkfifo`, run with `--headless`); the debugging options print what the program does: calls, system calls, IOP and DMA traffic, where each thread spends its time, and the state of every thread when `--timeout` stops it.
 
 ## Limits
 

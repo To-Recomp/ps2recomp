@@ -475,7 +475,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -519,6 +519,7 @@ int main(int argc, char** argv) {
   };
   std::vector<VramDump> vram_dumps;
   struct Press { std::string button; double at, hold; };
+  std::string control_path;  // --control FILE: commands read while the program runs (a FIFO lets a driver react to what it sees)
   std::vector<Press> presses;  // --press BUTTON SECONDS HOLD: scripted pad input
   std::size_t trace_depth = 40;
   std::size_t trace_first = 0;  // --trace-first N: the last N functions met for the first time, in order
@@ -603,6 +604,7 @@ int main(int argc, char** argv) {
       const double at = parse_time(argv[++i]);
       shots.push_back({at, argv[++i]});
     }
+    else if (a == "--control" && i + 1 < argc) control_path = argv[++i];
     else if (a == "--press" && i + 3 < argc) {
       Press p;
       p.button = argv[++i];
@@ -771,13 +773,55 @@ int main(int argc, char** argv) {
         std::_Exit(3);
       });
     }
-    for (const auto& press : presses) {
-      // bit of the pad's 16-bit word, active low: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square
+    // bit of the pad's 16-bit word, active low: select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square
+    const auto button_bit = [](const std::string& name) {
       static const char* const names[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
-      int bit = -1;
       for (int b = 0; b < 16; ++b) {
-        if (press.button == names[b]) bit = b;
+        if (name == names[b]) return b;
       }
+      return -1;
+    };
+    if (!control_path.empty()) {
+      // Commands, one per line, from a file or FIFO: "press BUTTON SECONDS" holds a button for that long (wall clock); "peek ADDR" prints a word of memory;
+      // "screenshot FILE.png" saves the picture on screen. A driver can look at each picture before choosing its next input.
+      std::thread([&, control_path, button_bit] {
+        for (;;) {
+          std::FILE* in = std::fopen(control_path.c_str(), "r");
+          if (!in) return;
+          char line[1024];
+          while (std::fgets(line, sizeof line, in)) {
+            char cmd[32] = {0}, arg[900] = {0};
+            double secs = 0;
+            const int n = std::sscanf(line, "%31s %899s %lf", cmd, arg, &secs);
+            if (n >= 2 && std::strcmp(cmd, "press") == 0) {
+              const int bit = button_bit(arg);
+              if (bit < 0) {
+                std::fprintf(stderr, "control: unknown button %s\n", arg);
+                continue;
+              }
+              iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit));
+              std::this_thread::sleep_for(std::chrono::duration<double>(n >= 3 ? secs : 0.2));
+              iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit);
+            } else if (n >= 2 && std::strcmp(cmd, "screenshot") == 0) {
+              gif.flush();
+              ps2rt::Gs::Frame f;
+              if (gs.read_frame(f) && ps2rt::write_png(arg, f.width, f.height, f.rgba)) std::fprintf(stderr, "screenshot %dx%d written to %s\n", f.width, f.height, arg);
+              else std::fprintf(stderr, "no picture to save\n");
+            } else if (n >= 2 && std::strcmp(cmd, "peek") == 0) {
+              const std::uint32_t addr = static_cast<std::uint32_t>(std::strtoul(arg, nullptr, 0));
+              std::uint32_t v = 0;
+              std::memcpy(&v, mem->ptr(addr, 4), 4);
+              std::fprintf(stderr, "peek 0x%08x = 0x%08x\n", addr, v);
+            } else {
+              std::fprintf(stderr, "control: unknown command %s", line);
+            }
+          }
+          std::fclose(in);
+        }
+      }).detach();
+    }
+    for (const auto& press : presses) {
+      const int bit = button_bit(press.button);
       if (bit < 0) throw std::runtime_error("--press: unknown button " + press.button);
       kernel.at(to_ns(press.at), [&, bit] { iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit)); });
       kernel.at(to_ns(press.at + press.hold), [&, bit] { iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit); });
