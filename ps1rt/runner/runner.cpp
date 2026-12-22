@@ -39,6 +39,7 @@ struct Options {
   struct Hist { u64 first, frames; std::string path; };
   std::vector<Hist> pc_hists;  // --pc-hist FRAME:COUNT:PATH
   std::vector<ShotAt> shots_at;
+  std::vector<ShotAt> ram_at;  // --dump-ram-at FRAME:PATH
 };
 
 int button_bit(const std::string& n) {
@@ -127,6 +128,11 @@ bool parse(int argc, char** argv, Options& o) {
       const auto c = t.find(':');
       if (c == std::string::npos) return false;
       o.shots_at.push_back({std::strtoull(t.substr(0, c).c_str(), nullptr, 10), t.substr(c + 1)});
+    } else if (a == "--dump-ram-at" && (v = next())) {
+      const std::string t = v;
+      const auto c = t.find(':');
+      if (c == std::string::npos) return false;
+      o.ram_at.push_back({std::strtoull(t.substr(0, c).c_str(), nullptr, 10), t.substr(c + 1)});
     } else if (a == "--peek" && (v = next())) {
       const std::string t = v;
       const auto c = t.find(':');
@@ -139,7 +145,7 @@ bool parse(int argc, char** argv, Options& o) {
   }
   if (o.disc.empty()) {
     std::fputs("usage: <game> --disc IMAGE.cue [--exe NAME] [--memcard-a P] [--memcard-b P] [--frames N] [--shot PNG] [--shot-every N:PREFIX]\n"
-               "              [--press FRAME:BUTTONS:HOLD]... [--poke FRAME:ADDR:VALUE[:BYTES]]... [--shot-at FRAME:PNG]... [--realtime]\n", stderr);
+               "              [--press FRAME:BUTTONS:HOLD]... [--poke FRAME:ADDR:VALUE[:BYTES]]... [--shot-at FRAME:PNG]... [--dump-ram-at FRAME:PATH]... [--realtime]\n", stderr);
     return false;
   }
   return true;
@@ -285,6 +291,15 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     }
     for (const ShotAt& s : o.shots_at)
       if (s.frame == f && !m.gpu.save_png(s.path)) std::fprintf(stderr, "cannot write %s\n", s.path.c_str());
+    for (const ShotAt& d : o.ram_at) {
+      if (d.frame != f) continue;
+      if (std::FILE* out = std::fopen(d.path.c_str(), "wb")) {
+        std::fwrite(m.ram.data(), 1, m.ram.size(), out);
+        std::fclose(out);
+      } else {
+        std::fprintf(stderr, "cannot write %s\n", d.path.c_str());
+      }
+    }
     if (!o.presses.empty()) m.sio.set_pad(0, static_cast<u16>(~held), 128, 128, 128, 128, true);  // scripted input; a window feeds the pad itself
 #ifdef PS1RT_SDL
     if (window) window->publish_frame();
