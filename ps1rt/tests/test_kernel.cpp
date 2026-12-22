@@ -885,6 +885,16 @@ void test_card_low_level() {
   CHECK(e.bios(B, 0x0b, sw[IOE]) == 0);
   e.c.cycles += kCyclesPerFrame60 + 10;
   CHECK(e.bios(B, 0x0b, sw[IOE]) == 1);
+  // Formatting (the file API's `format`) signals the hardware events when the card is done, as the retail BIOS's sector writes do: a game
+  // that formats and then waits for them must not hang. The data is there at once, the event comes after the card's time.
+  fired(hw);
+  CHECK(e.bios(B, 0x41, e.str(kData + 0x240, "bu00:")) == 1);
+  CHECK(e.img()[0] == 'M' && e.bios(B, 0x0b, hw[IOE]) == 0);
+  e.c.cycles += 600 * kCyclesPerFrame60;
+  CHECK(e.bios(B, 0x0b, hw[IOE]) == 1 && fired(hw) == -1);
+  CHECK(e.bios(B, 0x41, e.str(kData + 0x240, "bu10:")) == 0);  // no card in slot 2: the TIMOUT event
+  e.c.cycles += 600 * kCyclesPerFrame60;
+  CHECK(e.bios(B, 0x0b, hw[TIMOUT]) == 1);
   // A card that was never written refuses a write with the NEW event unless _new_card was called.
   CardEnv f;
   const u32 nh = f.bios(B, 0x08, 0xf0000011, 0x2000, 0x2000, 0);

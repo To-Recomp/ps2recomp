@@ -53,7 +53,7 @@ using HleFn = void (*)(KernelState&, Cpu&);
 
 struct CardOp {
   u64 due = 0;
-  unsigned kind = 0;  // 1 info, 2 load, 3 read, 4 write
+  unsigned kind = 0;  // 1 info, 2 load, 3 read, 4 write, 5/6 file read/write done, 7 format done (addr: the event spec)
   unsigned slot = 0;
   u32 sector = 0, addr = 0;
 };
