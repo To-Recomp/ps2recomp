@@ -363,7 +363,7 @@ private:
   // The instruction at `pc` as the one executed while the load of `y` is in flight, followed (until the load has retired) by the
   // instructions after it; ends with a jump to the label of the first instruction that runs with nothing pending.
   std::string peel(std::uint32_t pc, unsigned y, int depth) {
-    if (depth > 6) return "bad_code(c, " + addr(pc) + ", \"load delay chain too deep to recompile\");";
+    if (depth > 64) return "bad_code(c, " + addr(pc) + ", \"load delay chain too deep to recompile\");";
     const auto it = r_->insns.find(pc);
     if (it == r_->insns.end() || !it->second.valid()) return commit(y) + " bad_code(c, " + addr(pc) + ", \"execution runs off the recompiled code\");";
     const Insn& i = it->second;
