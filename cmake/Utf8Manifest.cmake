@@ -10,12 +10,15 @@ if(WIN32 AND NOT MSVC)
   endif()
 endif()
 
+# Cache variable: the function is also called from the CMake project the code generator writes, a sibling directory of this one.
+set(PS2RT_UTF8_MANIFEST "${CMAKE_CURRENT_LIST_DIR}/win-utf8.manifest" CACHE INTERNAL "")
+
 function(ps2rt_utf8_manifest target)
   if(MSVC)
-    target_sources(${target} PRIVATE "${PS2RT_CMAKE_DIR}/win-utf8.manifest")
+    target_sources(${target} PRIVATE "${PS2RT_UTF8_MANIFEST}")
   elseif(WIN32 AND CMAKE_RC_COMPILER)
     set(rc "${CMAKE_CURRENT_BINARY_DIR}/win-utf8-${target}.rc")
-    file(WRITE "${rc}" "1 24 \"${PS2RT_CMAKE_DIR}/win-utf8.manifest\"\n")
+    file(WRITE "${rc}" "1 24 \"${PS2RT_UTF8_MANIFEST}\"\n")
     target_sources(${target} PRIVATE "${rc}")
   endif()
 endfunction()
