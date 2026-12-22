@@ -2,6 +2,7 @@
 // Unit tests of the GS and GIF with synthetic data only. Expected values are worked out by hand from the GS manual.
 #include <atomic>
 #include <cstdint>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -61,7 +62,8 @@ constexpr u64 F_IIP = 1 << 3, F_TME = 1 << 4, F_FGE = 1 << 5, F_ABE = 1 << 6, F_
 
 struct Rig {
   Gs gs;
-  Gif gif{gs};
+  Gif gif;
+  explicit Rig(bool pipelined = false) : gif(gs, pipelined) {}
   std::vector<u64> pend;
 
   void ad(u8 reg, u64 v) { pend.push_back(v); pend.push_back(reg); }
@@ -1481,34 +1483,164 @@ void test_csr_and_signals() {
 
 }  // namespace
 
-// With a worker thread the GS gets the same stream later: a mark is reached once everything submitted before it was processed, and the
-// result equals the synchronous one.
-static void test_async_gif() {
-  Gs gs;
-  Gif gif(gs, true);
-  const std::uint64_t before = gif.mark();
-  // A+D packet: SIGNAL then FINISH
-  u64 q[6] = {1ull | (1ull << 15) | (1ull << 60), 0xEull, 0x0000000100000001ull, 0x60ull, 0, 0x61ull};
-  q[0] = 2ull | (1ull << 15) | (1ull << 60);
-  gif.submit(3, reinterpret_cast<const u8*>(q), 3);
-  const std::uint64_t m = gif.mark();
-  CHECK(m == before + 1);
-  gif.flush();
-  CHECK(gif.reached(m));
-  CHECK_EQ(gs.csr_bits() & 3u, 3u);  // SIGNAL and FINISH both seen
-  // the interrupt callback runs on the worker once SIGNAL/FINISH raised the GS interrupt
-  Gs gs2;
-  Gif gif2(gs2, true);
-  std::atomic<int> irqs{0};
-  gif2.set_interrupt_callback([&] { ++irqs; });
-  gs2.priv_write(0x1010, 0);  // unmask
-  gif2.submit(3, reinterpret_cast<const u8*>(q), 3);
-  gif2.flush();
-  CHECK(irqs.load() >= 1);
+// With a worker thread the GS gets the same stream later, but SIGNAL, FINISH and LABEL are seen at once, and the drawing is the
+// synchronous one, bit for bit.
+static u64 pack_v(int x, int y, u32 z) { return static_cast<u64>(x * 16) | (static_cast<u64>(y * 16) << 16) | (static_cast<u64>(z) << 32); }
+
+static void test_pipelined_gif() {
+  {
+    Gs gs;
+    Gif gif(gs, true);
+    gs.priv_write(0x1010, 0);  // unmask
+    // A+D packet: SIGNAL then FINISH, the second submit holds a LABEL. Nothing is flushed: the program sees the events when it
+    // submitted them, not when the worker got to them.
+    u64 q[6] = {2ull | (1ull << 15) | (1ull << 60), 0xEull, 0x0000000100000001ull, 0x60ull, 0, 0x61ull};
+    gif.submit(3, reinterpret_cast<const u8*>(q), 3);
+    CHECK_EQ(gs.csr_bits() & 3u, 3u);
+    CHECK_EQ(gs.priv_read(0x1080) & 0xFFFFFFFFu, 1);
+    CHECK(gs.take_interrupt());
+    CHECK(!gs.take_interrupt());
+    u64 l[4] = {1ull | (1ull << 15) | (1ull << 60), 0xEull, 0xBEEFull | (0xFFFFull << 32), 0x62ull};
+    gif.submit(3, reinterpret_cast<const u8*>(l), 2);
+    CHECK_EQ(gs.priv_read(0x1080) >> 32, 0xBEEF);
+    gif.flush();
+    CHECK_EQ(gs.csr_bits() & 3u, 3u);
+  }
+  // The same scene through both: random sprites and triangles (flat, Gouraud, textured with STQ), blending, a Z test, an upload in
+  // the middle and a read-back at the end. Memory and the bytes read back are equal.
+  for (int round = 0; round < 3; ++round) {
+    std::vector<u8> read[2];
+    std::vector<u8> mem[2];
+    for (int mode = 0; mode < 2; ++mode) {
+      Rig r(mode == 1);
+      r.setup(round == 2 ? kCT16 : kCT32);
+      std::vector<u32> tex(16 * 16);
+      for (std::size_t i = 0; i < tex.size(); ++i) tex[i] = 0xFF000000u | static_cast<u32>(i * 0x010305u);
+      r.upload32(8, 1, 0, 0, 16, 16, tex);
+      u32 seed = 12345u + static_cast<u32>(round);
+      const auto rnd = [&seed](u32 n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+      for (int i = 0; i < 120; ++i) {
+        const bool textured = rnd(3) == 0;
+        if (textured) {
+          r.ad(0x06, 8 | (1ull << 14) | (0ull << 20) | (4ull << 26) | (4ull << 30) | (1ull << 34));  // TBP 8, TBW 1, CT32 16x16, RGBA
+        }
+        r.ad(0x42, rnd(2) ? 0x44ull : 0x48ull);  // blend (Cs-Cd)*As+Cd or the like
+        const u64 flags = (textured ? F_TME : 0) | (rnd(2) ? F_ABE : 0) | (rnd(2) ? F_IIP : 0);
+        if (rnd(4) == 0) {
+          r.ad(0x00, P_SPRITE | flags | F_FST);
+          r.ad(0x01, RGBAQ(rnd(256), rnd(256), rnd(256), rnd(256)));
+          r.ad(0x03, 0);
+          r.ad(0x05, pack_v(static_cast<int>(rnd(40)), static_cast<int>(rnd(20)), rnd(1000)));
+          r.ad(0x03, 16 | (16u << 16));
+          r.ad(0x05, pack_v(static_cast<int>(40 + rnd(24)), static_cast<int>(20 + rnd(12)), rnd(1000)));
+        } else {
+          r.ad(0x00, P_TRI | flags);
+          for (int k = 0; k < 3; ++k) {
+            r.ad(0x01, RGBAQ(rnd(256), rnd(256), rnd(256), rnd(256)));
+            r.ad(0x02, (static_cast<u64>(0x3F000000u + rnd(1u << 22))) | (static_cast<u64>(0x3F000000u + rnd(1u << 22)) << 32));
+            r.ad(0x05, pack_v(static_cast<int>(rnd(64)), static_cast<int>(rnd(32)), rnd(1000)));
+          }
+        }
+        if (i % 40 == 39) {
+          r.ad(0x61, 0);  // FINISH in the middle of the stream
+          r.flush();
+          read[mode] = r.download(kCT32, 0, 1, 0, 0, 8, 8, 8 * 8 * 4);  // a read-back needs everything drawn so far
+        }
+      }
+      // A textured triangle in the packed formats: ST carries Q, and the RGBAQ that follows takes it.
+      r.ad(0x06, 8 | (1ull << 14) | (4ull << 26) | (4ull << 30) | (1ull << 34));
+      r.ad(0x00, P_TRI | F_TME);
+      r.flush();
+      u64 pk[2 + 3 * 6];
+      pk[0] = 3ull | (1ull << 15) | (3ull << 60);  // NLOOP 3, EOP, PACKED, NREG 3
+      pk[1] = 2ull | (1ull << 4) | (5ull << 8);                              // ST, RGBAQ, XYZ2
+      const float qs[3] = {0.5f, 2.0f, 1.0f};
+      const int xs[3] = {2, 30, 5}, ys[3] = {2, 6, 28};
+      for (int k = 0; k < 3; ++k) {
+        u64* d = pk + 2 + k * 6;
+        d[0] = static_cast<u64>(fbits(0.25f * static_cast<float>(k))) | (static_cast<u64>(fbits(0.75f)) << 32);
+        d[1] = fbits(qs[k]);
+        d[2] = 200ull | (50ull << 32);
+        d[3] = 100ull | (128ull << 32);
+        d[4] = static_cast<u64>(xs[k] * 16) | (static_cast<u64>(ys[k] * 16) << 32);
+        d[5] = static_cast<u64>(500 + k) << 4;
+      }
+      r.gif.submit(3, reinterpret_cast<const u8*>(pk), 1 + 3 * 3);
+      r.flush();
+      const u8* v = r.gs.vram();
+      mem[mode].assign(v, v + Gs::kVramSize);
+    }
+    CHECK(read[0] == read[1]);
+    CHECK(mem[0] == mem[1]);
+    bool drew = false;
+    for (std::size_t i = 0; i < 64 * 32 * 4; ++i) drew = drew || mem[0][i] != 0;
+    CHECK(drew);
+  }
+}
+
+// Triangles are collected and drawn in bands of rows on several threads; the memory afterwards is the one of drawing them one by one.
+static void test_triangle_batches() {
+  for (int round = 0; round < 4; ++round) {
+    std::vector<u8> mem[2];
+    for (int mode = 0; mode < 2; ++mode) {
+      Rig r;
+      r.gs.set_raster_threads(mode == 0 ? 0 : -1);
+      const bool z16 = round == 3;
+      // 640x448 frame at page 0 (CT32 or CT16), depth buffer at page 160, texture at block 0x5000 (inside the 4 MiB) or in the frame
+      r.ad(0x4C, 0 | (10ull << 16) | (static_cast<u64>(round == 2 ? kCT16 : kCT32) << 24));
+      r.ad(0x4E, 160 | (static_cast<u64>(z16 ? 2 : 0) << 24));
+      r.ad(0x18, 8 | (8ull << 32));
+      r.ad(0x40, SCISSOR(0, 639, 0, 447));
+      r.ad(0x47, TEST(0, 1, 0, 0, 0, 0, 1, 3));  // depth test GEQUAL
+      r.ad(0x46, 1);
+      r.ad(0x1A, 1);
+      r.flush();
+      std::vector<u32> tex(64 * 64);
+      for (std::size_t i = 0; i < tex.size(); ++i) tex[i] = (static_cast<u32>(i * 2654435761u) & 0x00FFFFFFu) | 0x80000000u;
+      const u32 tex_bp = round == 1 ? 0x1000 : 0x5000;  // round 1: the texture lies inside the frame being drawn
+      r.upload32(tex_bp, 1, 0, 0, 64, 64, tex);
+      u32 seed = 777u + static_cast<u32>(round);
+      const auto rnd = [&seed](u32 n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+      for (int i = 0; i < 160; ++i) {
+        const bool textured = rnd(2) == 0;
+        if (i % 12 == 0) {  // state changes end a batch: keep it for a dozen primitives, so that they queue up
+          r.ad(0x06, static_cast<u64>(tex_bp) | (1ull << 14) | (6ull << 26) | (6ull << 30) | (1ull << 34));
+          r.ad(0x42, rnd(2) ? 0x44ull : 0x48ull);
+        }
+        const u64 flags = (textured ? F_TME : 0) | (rnd(2) ? F_ABE : 0) | (rnd(2) ? F_IIP : 0) | (rnd(3) == 0 ? F_FST : 0);
+        const int kind = static_cast<int>(rnd(8));
+        if (kind == 0) {  // a sprite between the triangles
+          r.ad(0x00, P_SPRITE | flags);
+          r.ad(0x01, RGBAQ(rnd(256), rnd(256), rnd(256), 0x80));
+          r.ad(0x05, pack_v(static_cast<int>(rnd(500)), static_cast<int>(rnd(300)), rnd(5000)));
+          r.ad(0x05, pack_v(static_cast<int>(100 + rnd(500)), static_cast<int>(100 + rnd(340)), rnd(5000)));
+        } else {
+          r.ad(0x00, (kind == 1 ? P_STRIP : P_TRI) | flags);
+          const int nv = kind == 1 ? 5 : 3;
+          const int cx = static_cast<int>(rnd(640)), cy = static_cast<int>(rnd(448)), span = 20 + static_cast<int>(rnd(i % 5 == 0 ? 500 : 80));
+          for (int k = 0; k < nv; ++k) {
+            r.ad(0x01, RGBAQ(rnd(256), rnd(256), rnd(256), rnd(256), 0.5f + static_cast<float>(rnd(100)) / 50.f));
+            r.ad(0x02, static_cast<u64>(fbits(static_cast<float>(rnd(100)) / 100.f)) | (static_cast<u64>(fbits(static_cast<float>(rnd(100)) / 100.f)) << 32));
+            r.ad(0x03, (rnd(64) * 16) | ((rnd(64) * 16) << 16));
+            r.ad(0x05, pack_v(std::max(0, std::min(639, cx + static_cast<int>(rnd(2 * span)) - span)),
+                              std::max(0, std::min(447, cy + static_cast<int>(rnd(2 * span)) - span)), rnd(20000)));
+          }
+        }
+        r.flush();
+      }
+      const u8* v = r.gs.vram();
+      mem[mode].assign(v, v + Gs::kVramSize);
+    }
+    CHECK(mem[0] == mem[1]);
+    std::size_t nonzero = 0;
+    for (std::size_t i = 0; i < 640 * 448 * 2; ++i) nonzero += mem[0][i] != 0;
+    CHECK(nonzero > 100000);  // the scene drew something big
+  }
 }
 
 int main() {
-  test_async_gif();
+  test_triangle_batches();
+  test_pipelined_gif();
   test_addressing();
   test_transfers();
   test_flat_triangle();

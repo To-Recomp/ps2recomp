@@ -29,22 +29,26 @@ inline double in(u32 b) {
   return static_cast<double>(as_float(b));
 }
 
-// Output conversion with truncation toward zero; sets the overflow/underflow flags in `flags`.
+// Output conversion with truncation toward zero; sets the overflow/underflow flags in `flags`. The double is cut to a float by
+// keeping the top 23 bits of its mantissa (truncation is just that), which is what rounding to nearest and stepping back down
+// when that rounded up gives, without the libm call.
 inline u32 out(double d, u32& flags) {
-  const u32 sign = std::signbit(d) ? 0x80000000u : 0;
-  const double a = std::fabs(d);
-  if (a > static_cast<double>(as_float(kFmax))) {
+  u64 db;
+  std::memcpy(&db, &d, 8);
+  const u32 sign = static_cast<u32>(db >> 32) & 0x80000000u;
+  const u64 mag = db & 0x7FFFFFFFFFFFFFFFull;
+  double a;
+  std::memcpy(&a, &mag, 8);
+  if (a > 3.4028234663852886e38) {  // Fmax
     flags |= kO | kSO;
     return sign | kFmax;
   }
-  float f = static_cast<float>(a);
-  if (static_cast<double>(f) > a) f = std::nextafter(f, 0.0f);
-  const u32 bits = as_bits(f);
-  if ((bits & 0x7F800000) == 0) {
-    if (a != 0.0) flags |= kU | kSU;
+  const int e = static_cast<int>(mag >> 52) - 1023 + 127;  // the float's biased exponent; 0 or less: denormal, zero
+  if (e <= 0) {
+    if (mag != 0) flags |= kU | kSU;
     return sign;
   }
-  return sign | bits;
+  return sign | (static_cast<u32>(e) << 23) | static_cast<u32>((mag >> 29) & 0x7FFFFFu);
 }
 
 inline void commit(Cpu& c, unsigned fd, u32 bits, u32 flags) {

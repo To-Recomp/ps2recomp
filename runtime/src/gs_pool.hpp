@@ -20,16 +20,20 @@ public:
     return pool;
   }
 
-  // Calls fn(begin, end) for disjoint contiguous chunks that together cover [lo, hi).
-  void run(std::int64_t lo, std::int64_t hi, const std::function<void(std::int64_t, std::int64_t)>& fn) {
+  // Number of threads that take part in a run (the caller included).
+  std::size_t threads() const { return workers_.size() + 1; }
+
+  // Calls fn(begin, end) for disjoint contiguous chunks that together cover [lo, hi). With `grain` the chunks are that many items
+  // (units of work of very different cost want grain 1); without it the range is split in about two chunks per thread.
+  void run(std::int64_t lo, std::int64_t hi, const std::function<void(std::int64_t, std::int64_t)>& fn, std::int64_t grain = 0) {
     const std::int64_t rows = hi - lo;
     if (rows <= 0) return;
     const std::int64_t parts = static_cast<std::int64_t>(workers_.size()) + 1;
-    if (parts == 1 || rows < 2 * parts) {
+    if (parts == 1 || (grain == 0 && rows < 2 * parts) || (grain > 0 && rows <= grain)) {
       fn(lo, hi);
       return;
     }
-    const std::int64_t chunk = (rows + parts * 2 - 1) / (parts * 2);
+    const std::int64_t chunk = grain > 0 ? grain : (rows + parts * 2 - 1) / (parts * 2);
     std::unique_lock<std::mutex> lk(mu_);
     job_ = &fn;
     lo_ = lo;

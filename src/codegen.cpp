@@ -421,7 +421,9 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -431,6 +433,7 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/gif.hpp"
 #include "ps2rt/gs.hpp"
 #include "ps2rt/hardware.hpp"
+#include "ps2rt/input_script.hpp"
 #include "ps2rt/iop.hpp"
 #include "ps2rt/kernel.hpp"
 #include "ps2rt/png.hpp"
@@ -475,7 +478,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -521,6 +524,7 @@ int main(int argc, char** argv) {
   struct Press { std::string button; double at, hold; };
   std::string control_path;  // --control FILE: commands read while the program runs (a FIFO lets a driver react to what it sees)
   std::vector<Press> presses;  // --press BUTTON SECONDS HOLD: scripted pad input
+  ps2rt::InputScript script;   // --script FILE (repeatable): timed press/stick lines, see ps2rt/input_script.hpp
   std::size_t trace_depth = 40;
   std::size_t trace_first = 0;  // --trace-first N: the last N functions met for the first time, in order
   int profile_thread = 0;  // --profile-thread N: where thread N spends its time
@@ -531,7 +535,7 @@ int main(int argc, char** argv) {
   std::string iso;
   std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
   std::string wav_path;  // headless: the sound the machine produces, 48 kHz 16-bit stereo, kept valid while it grows
-  bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false;
+  bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false, gs_sync = false;
   int scale = 1;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -544,6 +548,7 @@ int main(int argc, char** argv) {
     else if (a == "--iop-log") iop_log = true;
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
+    else if (a == "--gs-sync") gs_sync = true;
     else if (a == "--realtime") realtime = true;
     else if (a == "--watch-store" && i + 2 < argc) {
       wlo = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
@@ -605,6 +610,21 @@ int main(int argc, char** argv) {
       shots.push_back({at, argv[++i]});
     }
     else if (a == "--control" && i + 1 < argc) control_path = argv[++i];
+    else if (a == "--script" && i + 1 < argc) {
+      const std::string path = argv[++i];
+      std::ifstream f(path);
+      if (!f) {
+        std::fprintf(stderr, "--script: cannot read %s\n", path.c_str());
+        return 2;
+      }
+      std::ostringstream text;
+      text << f.rdbuf();
+      std::string error;
+      if (!script.parse(text.str(), error)) {
+        std::fprintf(stderr, "--script %s: %s\n", path.c_str(), error.c_str());
+        return 2;
+      }
+    }
     else if (a == "--press" && i + 3 < argc) {
       Press p;
       p.button = argv[++i];
@@ -661,11 +681,12 @@ int main(int argc, char** argv) {
     iop.set_cpu_enabled(true);  // the program's own IOP modules (sound, streaming) run on the emulated IOP processor
     iop.attach(kernel);
     ps2rt::Gs gs;
-    ps2rt::Gif gif(gs, realtime);  // in real time the GS draws on a thread of its own, behind a bounded queue; on guest time it runs in step
+    // The GS draws on a thread of its own, behind a bounded queue, unless --gs-sync asks for it in step (the program sees the same either
+    // way: the picture and the hashes are identical).
+    ps2rt::Gif gif(gs, !gs_sync && std::thread::hardware_concurrency() > 1);
     ps2rt::Vif1 vif1(*mem, gif);
     ps2rt::EeHardware hardware(*mem, kernel, iop, gs, gif, vif1);
     hardware.log = hw_log;
-    gif.set_interrupt_callback([&kernel] { kernel.raise_intc(0); });
     mem->hardware = &hardware;
     struct StoreWatch {
       ps2rt::Kernel* kernel;
@@ -821,10 +842,27 @@ int main(int argc, char** argv) {
       }).detach();
     }
     for (const auto& press : presses) {
-      const int bit = button_bit(press.button);
-      if (bit < 0) throw std::runtime_error("--press: unknown button " + press.button);
-      kernel.at(to_ns(press.at), [&, bit] { iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit)); });
-      kernel.at(to_ns(press.at + press.hold), [&, bit] { iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit); });
+      if (!script.add_press(press.button, press.at, press.hold)) throw std::runtime_error("--press: unknown button " + press.button);
+    }
+    if (!script.empty()) {
+      // The pad changes at every start and end of an event; only what the script changed is written, so --control and a window keep the rest.
+      const auto held = std::make_shared<ps2rt::InputScript::Pad>();
+      for (const double t : script.times()) {
+        kernel.at(to_ns(t), [&, t, held] {
+          const ps2rt::InputScript::Pad now = script.at(t);
+          ps2rt::PadInput& in = iop.pad_input();
+          const std::uint16_t changed = static_cast<std::uint16_t>(now.buttons ^ held->buttons);
+          if (changed) {
+            in.buttons &= static_cast<std::uint16_t>(~changed | now.buttons);
+            in.buttons |= static_cast<std::uint16_t>(changed & now.buttons);
+          }
+          if (now.left_x != held->left_x) in.left_x = now.left_x;
+          if (now.left_y != held->left_y) in.left_y = now.left_y;
+          if (now.right_x != held->right_x) in.right_x = now.right_x;
+          if (now.right_y != held->right_y) in.right_y = now.right_y;
+          *held = now;
+        });
+      }
     }
     for (const auto& d : vram_dumps) {
       kernel.at(to_ns(d.at), [&, d] {

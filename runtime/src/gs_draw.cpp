@@ -22,6 +22,7 @@
 //  * Fog: Cv = (C*F + FOGCOL*(256-F)) >> 8. Alpha blend: Cv = ((A-B)*C >> 7) + D. FBMSK on 16-bit frames: the 32-bit mask is
 //    interpreted in RGBA8888 and reduced bit-wise to RGBA5551. A frame/Z buffer with ZTE=0 is treated as ZTST=ALWAYS.
 //  * PSMCT24/PSMZ24 destinations read back with alpha 0x80; their top byte is never modified.
+#include <atomic>
 #include <cstdint>
 #include <vector>
 #include <algorithm>
@@ -216,8 +217,8 @@ u32 Impl::tex_sample(const Draw& d, double u, double v, bool linear) const {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Pixel pipeline
 
-void Impl::pixel(const Draw& d, const Frag& f) {
-  ++stat_pixels;
+void Impl::pixel(const Draw& d, const Frag& f, u64& count) {
+  ++count;
   const u32 x = static_cast<u32>(f.x), y = static_cast<u32>(f.y);
   const u32 fidx = gsmem::index_of(*d.ffmt, d.fbp, d.fbw, x, y);
   u8* fp = vram + static_cast<std::size_t>(fidx) * static_cast<std::size_t>(d.fbits / 8);
@@ -401,7 +402,9 @@ void Impl::draw_point(const Draw& d, const Vtx& v) {
   Frag f;
   f.x = x; f.y = y;
   to_frag(d, a, f);
-  pixel(d, f);
+  u64 count = 0;
+  pixel(d, f, count);
+  stat_pixels += count;
 }
 
 void Impl::draw_line(const Draw& d, const Vtx& va, const Vtx& vb) {
@@ -418,6 +421,7 @@ void Impl::draw_line(const Draw& d, const Vtx& va, const Vtx& vb) {
   int n = std::abs(i1 - i0);
   if (n == 0) n = 1;
   if (n > 4096) n = 4096;
+  u64 count = 0;
   for (int k = 0; k < n; ++k) {
     const int i = i0 + step * k;
     double t = p1 == p0 ? 0.0 : ((i + 0.5) - p0) / (p1 - p0);
@@ -429,8 +433,9 @@ void Impl::draw_line(const Draw& d, const Vtx& va, const Vtx& vb) {
     Frag f;
     f.x = x; f.y = y;
     to_frag(d, A, f);
-    pixel(d, f);
+    pixel(d, f, count);
   }
+  stat_pixels += count;
 }
 
 void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb, int mode) {
@@ -465,7 +470,7 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb, int mode) {
   const bool fast = d.tme && d.fst && !d.filt_differs && !d.ate && !d.date && !d.fge && d.ztst >= 1 && d.zmsk && d.fbits == 32 &&
                     (d.tfx == 0 || d.tfx == 1) && (d.tpsm == gsmem::kCT32 || d.tpsm == gsmem::kCT24);
   if (fast && mode == 1 && defer_sprite(d, va, vb, ix0, iy0, ix1, iy1)) return;
-  if (mode == 1) flush_batch();
+  if (mode == 1) flush_batch();  // (sprites already in the batch and triangles in the other)
   if (fast) {
     const int cr = to8(base.r), cg = to8(base.g), cb = to8(base.b), ca = to8(base.a);
     const u32 wmask = d.fbmsk | (d.fpsm == gsmem::kCT24 ? 0xFF000000u : 0u);
@@ -619,6 +624,7 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb, int mode) {
     stat_pixels += static_cast<u64>(ix1 - ix0 + 1) * static_cast<u64>(iy1 - iy0 + 1);
     return;
   }
+  u64 count = 0;
   for (i64 y = iy0; y <= iy1; ++y) {
     const double tv = ((static_cast<double>(y) + 0.5) - Y0) * rh;
     for (i64 x = ix0; x <= ix1; ++x) {
@@ -630,9 +636,10 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb, int mode) {
         f.u = u0 + (u1 - u0) * tu;
         f.v = v0 + (v1 - v0) * tv;
       }
-      pixel(d, f);
+      pixel(d, f, count);
     }
   }
+  stat_pixels += count;
 }
 
 struct Impl::Batch {
@@ -649,8 +656,6 @@ struct Impl::Batch {
   std::vector<Group> groups;
   std::size_t count = 0;
 };
-
-Impl::~Impl() { delete batch; }
 
 bool Impl::defer_sprite(const Draw& d, const Vtx& va, const Vtx& vb, i64 x0, i64 y0, i64 x1, i64 y1) {
   // Reading the texture while another sprite of the batch writes the frame would make the result depend on the order of the
@@ -685,6 +690,11 @@ bool Impl::defer_sprite(const Draw& d, const Vtx& va, const Vtx& vb, i64 x0, i64
 }
 
 void Impl::flush_batch() {
+  flush_tris();
+  flush_sprites();
+}
+
+void Impl::flush_sprites() {
   if (!batch_has) return;
   batch_has = false;
   std::vector<Batch::Group> groups;
@@ -698,6 +708,15 @@ void Impl::flush_batch() {
   if (groups.size() >= 8) RowPool::instance().run(0, static_cast<i64>(groups.size()), run);
   else run(0, static_cast<i64>(groups.size()));
 }
+
+// A triangle after set-up: the integer edge functions of its first pixel and the attribute planes, enough to draw any rows of it.
+struct Impl::TriJob {
+  u32 draw = 0;  // index into TriBatch::draws once queued
+  int ix0 = 0, ix1 = 0, iy0 = 0, iy1 = 0;
+  i64 erow[3] = {}, estepx[3] = {}, estepy[3] = {};
+  double rowv[kNA] = {}, dadx[kNA] = {}, dady[kNA] = {};
+  int na = 0;
+};
 
 void Impl::draw_triangle(const Draw& d, const Vtx& va, const Vtx& vb, const Vtx& vc) {
   const Vtx* v[3] = {&va, &vb, &vc};
@@ -717,17 +736,18 @@ void Impl::draw_triangle(const Draw& d, const Vtx& va, const Vtx& vb, const Vtx&
   const i64 iy0 = std::max<i64>(d.sy0, ceil_div(miny - 8, 16)), iy1 = std::min<i64>(d.sy1, floor_div(maxy - 8, 16));
   if (ix0 > ix1 || iy0 > iy1) return;
 
+  TriJob job;
+  job.ix0 = static_cast<int>(ix0); job.ix1 = static_cast<int>(ix1); job.iy0 = static_cast<int>(iy0); job.iy1 = static_cast<int>(iy1);
   // edge functions (exact, integer): e_k is zero on the edge opposite to vertex k and positive inside
-  struct Edge { i64 row, pix, stepx, stepy; } e[3];
   const int ea[3] = {1, 2, 0}, eb[3] = {2, 0, 1};
   const i64 px0 = ix0 * 16 + 8, py0 = iy0 * 16 + 8;
   for (int k = 0; k < 3; ++k) {
     const int a = ea[k], b = eb[k];
     const i64 dx = X[b] - X[a], dy = Y[b] - Y[a];
     const bool tl = dy < 0 || (dy == 0 && dx > 0);
-    e[k].row = dx * (py0 - Y[a]) - dy * (px0 - X[a]) + (tl ? 0 : -1);
-    e[k].stepx = -dy * 16;
-    e[k].stepy = dx * 16;
+    job.erow[k] = dx * (py0 - Y[a]) - dy * (px0 - X[a]) + (tl ? 0 : -1);
+    job.estepx[k] = -dy * 16;
+    job.estepy[k] = dx * 16;
   }
 
   // attribute planes
@@ -736,36 +756,206 @@ void Impl::draw_triangle(const Draw& d, const Vtx& va, const Vtx& vb, const Vtx&
   vertex_attrs(d, *v[1], vc, av[1]);
   vertex_attrs(d, *v[2], vc, av[2]);
   const int na = d.tme ? (d.fst ? 8 : 9) : 6;
+  job.na = na;
   const double Dd = static_cast<double>(den) / 256.0;
   const double X0 = X[0] / 16.0, Y0 = Y[0] / 16.0, X1 = X[1] / 16.0, Y1 = Y[1] / 16.0, X2 = X[2] / 16.0, Y2 = Y[2] / 16.0;
-  double dadx[kNA], dady[kNA], rowv[kNA], cur[kNA];
   const double cx0 = static_cast<double>(ix0) + 0.5, cy0 = static_cast<double>(iy0) + 0.5;
   for (int k = 0; k < na; ++k) {
     const double d1 = av[1][k] - av[0][k], d2 = av[2][k] - av[0][k];
-    dadx[k] = (d1 * (Y2 - Y0) - d2 * (Y1 - Y0)) / Dd;
-    dady[k] = (d2 * (X1 - X0) - d1 * (X2 - X0)) / Dd;
-    rowv[k] = av[0][k] + dadx[k] * (cx0 - X0) + dady[k] * (cy0 - Y0);
+    job.dadx[k] = (d1 * (Y2 - Y0) - d2 * (Y1 - Y0)) / Dd;
+    job.dady[k] = (d2 * (X1 - X0) - d1 * (X2 - X0)) / Dd;
+    job.rowv[k] = av[0][k] + job.dadx[k] * (cx0 - X0) + job.dady[k] * (cy0 - Y0);
   }
-  for (int k = na; k < kNA; ++k) { dadx[k] = dady[k] = 0; rowv[k] = av[0][k]; }
+  for (int k = na; k < kNA; ++k) { job.dadx[k] = job.dady[k] = 0; job.rowv[k] = av[0][k]; }
 
+  if (defer_tri(d, job)) return;
+  flush_tris();  // what is queued comes first
+  u64 count = 0;
+  raster_tri(d, job, job.iy0, job.iy1, count);
+  stat_pixels += count;
+}
+
+// Draws rows y0..y1 of a triangle. The attributes of a pixel are those of its left neighbour plus one step, from the first pixel of
+// the bounding box on, and the first pixel of a row is the first pixel of the row above plus one step: both are sums that are not
+// the same when taken in another order, so every row is walked from the left end of the box, and the rows above y0 are stepped over.
+void Impl::raster_tri(const Draw& d, const TriJob& t, int y0, int y1, u64& count) {
+  const int na = t.na;
+  double rowv[kNA], cur[kNA];
+  std::memcpy(rowv, t.rowv, sizeof rowv);
+  for (int y = t.iy0; y < y0; ++y)
+    for (int k = 0; k < na; ++k) rowv[k] += t.dady[k];
   Frag f;
-  i64 r0 = e[0].row, r1 = e[1].row, r2 = e[2].row;
-  for (i64 y = iy0; y <= iy1; ++y) {
-    i64 e0 = r0, e1 = r1, e2 = r2;
+  for (int y = y0; y <= y1; ++y) {
+    const i64 rows = y - t.iy0;
+    i64 e0 = t.erow[0] + rows * t.estepy[0], e1 = t.erow[1] + rows * t.estepy[1], e2 = t.erow[2] + rows * t.estepy[2];
     std::memcpy(cur, rowv, sizeof cur);
-    for (i64 x = ix0; x <= ix1; ++x) {
+    for (int x = t.ix0; x <= t.ix1; ++x) {
       if ((e0 | e1 | e2) >= 0) {
-        f.x = static_cast<int>(x);
-        f.y = static_cast<int>(y);
+        f.x = x;
+        f.y = y;
         to_frag(d, cur, f);
-        pixel(d, f);
+        pixel(d, f, count);
       }
-      e0 += e[0].stepx; e1 += e[1].stepx; e2 += e[2].stepx;
-      for (int k = 0; k < na; ++k) cur[k] += dadx[k];
+      e0 += t.estepx[0]; e1 += t.estepx[1]; e2 += t.estepx[2];
+      for (int k = 0; k < na; ++k) cur[k] += t.dadx[k];
     }
-    r0 += e[0].stepy; r1 += e[1].stepy; r2 += e[2].stepy;
-    for (int k = 0; k < na; ++k) rowv[k] += dady[k];
+    for (int k = 0; k < na; ++k) rowv[k] += t.dady[k];
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Triangle batches
+
+struct Impl::TriBatch {
+  struct Region {  // memory the pixels of the batch are written to or read from by position: all jobs map a pixel to the same address
+    const gsmem::Fmt* fmt;
+    u32 bp, bw;
+    i64 lo, hi;
+  };
+  std::vector<Draw> draws;
+  u64 last_key = ~0ull;
+  std::vector<TriJob> jobs;
+  Region regions[4];
+  int nregions = 0;
+  i64 tex_lo = 0, tex_hi = 0;  // union of the textures read (empty when tex_hi <= tex_lo)
+  i64 area = 0;                 // pixels of the bounding boxes, to decide whether threads pay
+  int min_y = 1 << 30, max_y = -1;
+  static constexpr int kBand = 16;  // rows per band, a multiple of every frame format's block height
+  void reset() {
+    draws.clear();
+    jobs.clear();
+    last_key = ~0ull;
+    nregions = 0;
+    tex_lo = tex_hi = 0;
+    area = 0;
+    min_y = 1 << 30;
+    max_y = -1;
+  }
+};
+
+Impl::~Impl() {
+  delete batch;
+  delete tris;
+}
+
+namespace {
+// The bytes a buffer or texture of this format can occupy when rows up to `maxy` are used, to whole pages.
+i64 pages_end(const gsmem::Fmt& f, u32 bp, u32 bw, int maxy) {
+  u32 ppr = f.wide ? ((bw + 1) >> 1) : bw;
+  if (ppr == 0) ppr = 1;
+  const i64 rows = (static_cast<i64>(maxy) >> f.ph_sh) + 1;
+  return static_cast<i64>(bp) * 256 + (rows * ppr + 1) * 8192;
+}
+}  // namespace
+
+bool Impl::defer_tri(const Draw& d, const TriJob& job) {
+  if (raster_threads == 0 || RowPool::instance().threads() < 2) return false;
+  // A job reads its texture and reads/writes its frame and depth buffers by pixel position. Bands run in parallel, so a texel must
+  // never be a pixel of a buffer that the batch writes, and a pixel's address must not be reached by two different positions.
+  using Region = TriBatch::Region;
+  Region need[2];
+  int nneed = 0;
+  need[nneed++] = {d.ffmt, d.fbp, d.fbw, static_cast<i64>(d.fbp) * 256, pages_end(*d.ffmt, d.fbp, d.fbw, job.iy1)};
+  if (d.ztst >= 2 || !d.zmsk) need[nneed++] = {d.zfmt, d.zbp, d.fbw, static_cast<i64>(d.zbp) * 256, pages_end(*d.zfmt, d.zbp, d.fbw, job.iy1)};
+  if (nneed == 2 && need[0].lo < need[1].hi && need[1].lo < need[0].hi) return false;  // a frame that overlaps its own depth buffer
+  i64 tlo = 0, thi = 0;
+  if (d.tme) {
+    const int th = (d.wmt == 3 || d.wms == 3) ? 1024 : d.th;
+    tlo = static_cast<i64>(d.tbp) * 256;
+    thi = pages_end(*d.tfmt, d.tbp, d.tbw, th - 1);
+    for (int i = 0; i < nneed; ++i)
+      if (tlo < need[i].hi && need[i].lo < thi) return false;  // a texture that lies in the buffer being drawn
+  }
+  if (!tris) tris = new TriBatch;
+  TriBatch& b = *tris;
+  // against what the batch holds: the same buffer, or none of it
+  const auto conflicts = [&]() {
+    int added = 0;
+    for (int i = 0; i < nneed; ++i) {
+      bool same = false;
+      for (int r = 0; r < b.nregions; ++r) {
+        const Region& o = b.regions[r];
+        if (o.fmt == need[i].fmt && o.bp == need[i].bp && o.bw == need[i].bw) { same = true; continue; }
+        if (need[i].lo < o.hi && o.lo < need[i].hi) return true;
+      }
+      if (!same) ++added;
+      if (b.tex_hi > b.tex_lo && need[i].lo < b.tex_hi && b.tex_lo < need[i].hi) return true;
+    }
+    if (b.nregions + added > 4) return true;
+    if (d.tme && b.nregions) {
+      for (int r = 0; r < b.nregions; ++r)
+        if (tlo < b.regions[r].hi && b.regions[r].lo < thi) return true;
+    }
+    return false;
+  };
+  if (b.nregions && conflicts()) {
+    flush_tris();
+    return defer_tri(d, job);
+  }
+  for (int i = 0; i < nneed; ++i) {
+    bool same = false;
+    for (int r = 0; r < b.nregions; ++r) {
+      Region& o = b.regions[r];
+      if (o.fmt == need[i].fmt && o.bp == need[i].bp && o.bw == need[i].bw) {
+        o.hi = std::max(o.hi, need[i].hi);
+        same = true;
+      }
+    }
+    if (!same) b.regions[b.nregions++] = need[i];
+  }
+  if (d.tme) {
+    if (b.tex_hi <= b.tex_lo) { b.tex_lo = tlo; b.tex_hi = thi; }
+    else { b.tex_lo = std::min(b.tex_lo, tlo); b.tex_hi = std::max(b.tex_hi, thi); }
+  }
+  if (b.last_key != draw_key || b.draws.empty()) {
+    b.draws.push_back(d);
+    b.last_key = draw_key;
+  }
+  b.jobs.push_back(job);
+  b.jobs.back().draw = static_cast<u32>(b.draws.size() - 1);
+  b.area += static_cast<i64>(job.ix1 - job.ix0 + 1) * (job.iy1 - job.iy0 + 1);
+  b.min_y = std::min(b.min_y, job.iy0);
+  b.max_y = std::max(b.max_y, job.iy1);
+  tris_has = true;
+  return true;
+}
+
+void Impl::flush_tris() {
+  if (!tris_has) return;
+  tris_has = false;
+  TriBatch& b = *tris;
+  const int band = TriBatch::kBand;
+  const int first = b.min_y / band, last = b.max_y / band;
+  const int nb = last - first + 1;
+  // the jobs of each band, in the order they were kicked
+  std::vector<u32> start(static_cast<std::size_t>(nb) + 1, 0), list;
+  for (const TriJob& j : b.jobs)
+    for (int k = j.iy0 / band; k <= j.iy1 / band; ++k) ++start[static_cast<std::size_t>(k - first) + 1];
+  for (int k = 0; k < nb; ++k) start[static_cast<std::size_t>(k) + 1] += start[static_cast<std::size_t>(k)];
+  list.resize(start[static_cast<std::size_t>(nb)]);
+  {
+    std::vector<u32> fill(start.begin(), start.end() - 1);
+    for (std::size_t i = 0; i < b.jobs.size(); ++i) {
+      const TriJob& j = b.jobs[i];
+      for (int k = j.iy0 / band; k <= j.iy1 / band; ++k) list[fill[static_cast<std::size_t>(k - first)]++] = static_cast<u32>(i);
+    }
+  }
+  std::atomic<u64> total{0};
+  const auto run = [&](i64 lo, i64 hi) {
+    u64 count = 0;
+    for (i64 k = lo; k < hi; ++k) {
+      const int y0 = static_cast<int>(first + k) * band, y1 = y0 + band - 1;
+      for (u32 i = start[static_cast<std::size_t>(k)]; i < start[static_cast<std::size_t>(k) + 1]; ++i) {
+        const TriJob& j = b.jobs[list[i]];
+        raster_tri(b.draws[j.draw], j, std::max(y0, j.iy0), std::min(y1, j.iy1), count);
+      }
+    }
+    total += count;
+  };
+  if (b.area >= 16384 && nb > 1 && raster_threads != 0) RowPool::instance().run(0, nb, run, 1);
+  else run(0, nb);
+  stat_pixels += total.load();
+  b.reset();
 }
 
 void Impl::kick(u64 v, bool has_f, bool do_kick) {
@@ -804,7 +994,11 @@ void Impl::kick(u64 v, bool has_f, bool do_kick) {
 
 void Impl::draw_primitive() {
   ++stat_prims;
-  if ((prim & 7) != 6) flush_batch();
+  switch (prim & 7) {
+    case 6: flush_tris(); break;
+    case 3: case 4: case 5: flush_sprites(); break;
+    default: flush_batch(); break;
+  }
   Draw d;
   const u64 attr = (prmodecont & 1) ? prim : prmode;
   d.type = static_cast<int>(prim & 7);
@@ -895,8 +1089,13 @@ void Impl::draw_primitive() {
     d.ta0 = static_cast<u32>(texa & 0xFF);
     d.ta1 = static_cast<u32>((texa >> 32) & 0xFF);
     d.aem = (texa >> 15) & 1;
-    if (clut_dirty) rebuild_clut();
+    if (clut_dirty) {
+      flush_batch();  // queued primitives read the CLUT being replaced
+      ++state_ver;
+      rebuild_clut();
+    }
   }
+  draw_key = (state_ver << 8) | ((attr >> 3) & 0x7F);
 
   const Vtx* q = vq;
   switch (d.type) {

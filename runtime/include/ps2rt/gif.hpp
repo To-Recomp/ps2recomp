@@ -2,10 +2,8 @@
 // The GIF: turns the packet streams of its three paths into register writes and image data for the GS.
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 
 #include "ps2rt/gs.hpp"
 
@@ -13,9 +11,13 @@ namespace ps2rt {
 
 class Gif {
 public:
-  // With `async` a worker thread feeds the GS, so the thread that kicks a packet (the EE, or the VU1 it runs) goes on at once, as the
-  // hardware does; the queue is bounded and the producer waits when the GS falls behind.
-  explicit Gif(Gs& gs, bool async = false);
+  // With `pipelined` the GIF parses the stream itself, on the thread that submits it, and hands the register writes and image data to
+  // a worker thread that does the drawing, so the EE (and the VU1 it runs) goes on while the GS draws, as on the hardware. What the
+  // program can see of the GS does not depend on how far the worker has got: SIGNAL, FINISH and LABEL take effect when the stream
+  // reaches them (as they do when the GS draws in step), a DMA transfer into the GIF is over after its modelled time, and anything
+  // that reads the drawing's results (local memory, a RESET) waits for the worker first. The same program therefore runs the same on
+  // either setting. The queue is bounded: the producer waits when the GS falls far behind.
+  explicit Gif(Gs& gs, bool pipelined = false);
   ~Gif();
   Gif(const Gif&) = delete;
   Gif& operator=(const Gif&) = delete;
@@ -26,22 +28,16 @@ public:
   // formats (PRIM, RGBAQ, ST, UV, XYZF2, XYZ2, TEX0, CLAMP, FOG, XYZF3, XYZ3, A+D, NOP).
   void submit(int path, const std::uint8_t* data, std::size_t qwords);
 
-  // A mark on the stream: reached(mark()) turns true once everything submitted before the call has been processed by the GS. A DMA
-  // transfer is over when the GIF has taken its data, so the EE side asks for a mark when it starts one.
-  std::uint64_t mark() const;
-  bool reached(std::uint64_t mark) const;
-  // Waits until everything submitted so far has reached the GS.
+  // Waits until everything submitted so far has been drawn.
   void flush();
-  // Called from the worker when a SIGNAL or FINISH raised the GS interrupt.
-  void set_interrupt_callback(std::function<void()> fn);
 
 private:
   struct Impl;
   struct Worker;
+  void hand_over();
   Impl* impl_;
   Gs* gs_;
   Worker* worker_ = nullptr;
-  std::atomic<std::uint64_t> submitted_{0}, completed_{0};
 };
 
 }  // namespace ps2rt

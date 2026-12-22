@@ -79,6 +79,7 @@ struct Gs::Impl {
 
   // ---- drawing (gs_draw.cpp) ----
   void write_reg(u8 reg, u64 value);
+  void event(u8 reg, u64 value);  // SIGNAL, FINISH, LABEL: the interrupt state only
   void kick(u64 xyz, bool has_f, bool do_kick);
   void load_clut(const Context& c);
   void rebuild_clut();
@@ -103,10 +104,25 @@ struct Gs::Impl {
   Batch* batch = nullptr;
   bool batch_has = false;
   bool defer_sprite(const Draw& d, const Vtx& a, const Vtx& b, i64 x0, i64 y0, i64 x1, i64 y1);
-  void flush_batch();
+  // Triangles are collected the same way and drawn in bands of rows, one thread per band, each band drawing its triangles in the
+  // order they were kicked (every pixel is owned by one band, so the result does not depend on the number of threads). The rules
+  // that keep a batch equal to drawing one by one are in defer_tri().
+  struct TriJob;
+  struct TriBatch;
+  TriBatch* tris = nullptr;
+  bool tris_has = false;
+  u64 state_ver = 0;   // counts writes to registers a primitive captures; equal versions and PRIM attributes give equal Draws
+  u64 draw_key = 0;    // the key of the Draw being built by draw_primitive()
+  bool defer_tri(const Draw& d, const TriJob& job);
+  void raster_tri(const Draw& d, const TriJob& job, int y0, int y1, u64& count);
+  void flush_tris();
+  void flush_sprites();
+  void flush_batch();  // both of the above
+  bool pending() const { return batch_has || tris_has; }
+  int raster_threads = -1;  // -1: the host's pool, 0: no extra threads (tests compare the two)
   void draw_point(const Draw& d, const Vtx& a);
   struct Frag;
-  void pixel(const Draw& d, const Frag& f);
+  void pixel(const Draw& d, const Frag& f, u64& count);
   u32 tex_fetch(const Draw& d, int u, int v) const;
   u32 tex_sample(const Draw& d, double u, double v, bool linear) const;
 };

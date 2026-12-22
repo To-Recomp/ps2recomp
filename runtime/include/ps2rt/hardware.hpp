@@ -51,7 +51,6 @@ private:
     u64 due_ns;
     unsigned channel;
     u32 base;
-    std::uint64_t gif_mark;  // the transfer is not over before the GIF has taken its data
     // Channels 3 and 4 are not over before the IPU has delivered / taken everything queued up to this transfer (cumulative
     // quadword counts, compared with ipu_out_delivered_ / ipu_in_taken_).
     std::uint64_t ipu_out_mark = 0, ipu_in_mark = 0;
