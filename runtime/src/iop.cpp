@@ -351,6 +351,17 @@ void Iop::rpc_call(const u8* pkt) {
   if (s && s->cpu && rt_) {  // the module's own thread runs the server function; the answer comes through finish_rpc
     pending_[call.token] = pr;
     log("rpc call (module): server 0x%08x fno %u ssize %u rsize %u rmode %u", s->sid, call.fno, ssize, rsize, rmode);
+    if (log_enabled()) {
+      if (const u8* in = ram(s->buf, std::min<u32>(ssize, 64))) {
+        std::string hex;
+        char b[4];
+        for (u32 i = 0; i < std::min<u32>(ssize, 64); ++i) {
+          std::snprintf(b, sizeof b, "%02x", in[i]);
+          hex += b;
+        }
+        log("  sent: %s", hex.c_str());
+      }
+    }
     IopRuntime::RpcRequest req;
     req.sid = s->sid;
     req.fno = call.fno;
@@ -411,6 +422,15 @@ void Iop::finish_rpc(u64 token, std::vector<u8> reply, u64 delay_ns) {
     deferred_delay_.erase(d);
   }
   reply.resize(pr.rsize, 0);
+  if (log_enabled()) {
+    std::string hex;
+    char b[4];
+    for (std::size_t i = 0; i < std::min<std::size_t>(reply.size(), 64); ++i) {
+      std::snprintf(b, sizeof b, "%02x", reply[i]);
+      hex += b;
+    }
+    log("  reply: %s", hex.c_str());
+  }
   complete_rpc(pr, std::move(reply), delay_ns);
 }
 
