@@ -4,7 +4,10 @@
 #include <algorithm>
 #include <cstring>
 
+#include <cstdlib>
+
 #include "gs_impl.hpp"
+#include "ps2rt/replay.hpp"
 
 namespace ps2rt {
 
@@ -12,8 +15,28 @@ using Impl = Gs::Impl;
 
 Impl::Impl(u8* vram_ptr) : vram(vram_ptr) {}
 
-Gs::Gs() : vram_(kVramSize, 0), impl_(new Impl(vram_.data())) {}
-Gs::~Gs() { delete impl_; }
+struct Gs::Capture {
+  replay::CaptureSpec spec;
+  replay::GsWriter writer;
+  std::uint64_t seen = 0, written = 0;
+  bool started = false;
+  explicit Capture(const replay::CaptureSpec& s) : spec(s), writer(s.path) {}
+};
+
+Gs::Gs() : vram_(kVramSize, 0), impl_(new Impl(vram_.data())) {
+  replay::CaptureSpec spec;
+  if (spec.parse(std::getenv("PS2RT_CAPTURE_GS"))) {
+    cap_ = new Capture(spec);
+    if (!cap_->writer.ok()) {
+      delete cap_;
+      cap_ = nullptr;
+    }
+  }
+}
+Gs::~Gs() {
+  delete cap_;
+  delete impl_;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Drawing registers
@@ -128,6 +151,22 @@ void Gs::write_event(u8 reg, u64 value) {
 }
 void Gs::execute(const Op* ops, std::size_t count) {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  if (cap_) {
+    Capture& c = *cap_;
+    const bool in_window = c.seen >= c.spec.skip && (!c.spec.count || c.written < c.spec.count);
+    if (in_window) {
+      if (!c.started) {
+        impl_->flush_batch();
+        std::vector<u8> st;
+        save_state(st);
+        c.writer.snapshot(vram_.data(), vram_.size(), st);
+        c.started = true;
+      }
+      c.writer.ops(ops, count);
+      c.written += count;
+    }
+    c.seen += count;
+  }
   u8 run[4096];  // consecutive image quadwords reach the transfer as one write
   std::size_t run_bytes = 0;
   const auto put_run = [&] {
@@ -480,6 +519,69 @@ bool Impl::frame_compose(Frame& out) {
     }
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// State save / load (replay.hpp): every field that decides what later ops do, except local memory and the privileged registers.
+
+namespace {
+constexpr std::uint32_t kStateMagic = 0x47535331;  // "GSS1"
+struct StateOut {
+  std::vector<std::uint8_t>& o;
+  template <class T> void put(const T& v) {
+    const std::uint8_t* p = reinterpret_cast<const std::uint8_t*>(&v);
+    o.insert(o.end(), p, p + sizeof v);
+  }
+};
+struct StateIn {
+  const std::uint8_t* p;
+  std::size_t left;
+  bool bad = false;
+  template <class T> void get(T& v) {
+    if (left < sizeof v) { bad = true; return; }
+    std::memcpy(&v, p, sizeof v);
+    p += sizeof v;
+    left -= sizeof v;
+  }
+};
+// One list for both directions.
+template <class IO, class I> void state_fields(IO& io, I& m) {
+  for (auto& c : m.ctx) {
+    io(c.tex0); io(c.tex1); io(c.clamp); io(c.xyoffset); io(c.scissor); io(c.alpha); io(c.test); io(c.fba); io(c.frame); io(c.zbuf);
+    io(c.miptbp1); io(c.miptbp2);
+  }
+  io(m.prim); io(m.prmodecont); io(m.prmode); io(m.rgba); io(m.q_bits); io(m.s_bits); io(m.t_bits);
+  io(m.uv); io(m.fog); io(m.texclut); io(m.scanmsk); io(m.texa); io(m.fogcol); io(m.dimx); io(m.dthe); io(m.colclamp); io(m.pabe);
+  io(m.bitbltbuf); io(m.trxpos); io(m.trxreg); io(m.trxdir);
+  for (auto& v : m.vq) io(v);
+  io(m.vn);
+  io(m.clut_raw); io(m.clut_is16); io(m.clut_rgba); io(m.clut_dirty); io(m.cbp0); io(m.cbp1);
+  io(m.xfer_active); io(m.xfer_dir); io(m.xpsm); io(m.xbp); io(m.xbw); io(m.xsax); io(m.xsay); io(m.xw); io(m.xh); io(m.xorder);
+  io(m.xtotal); io(m.xdone); io(m.carry); io(m.ncarry); io(m.rbuf); io(m.rpos); io(m.rlen);
+}
+}  // namespace
+
+void Gs::save_state(std::vector<u8>& out) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  out.clear();
+  StateOut so{out};
+  so.put(kStateMagic);
+  auto io = [&](const auto& v) { so.put(v); };
+  state_fields(io, *impl_);
+}
+
+bool Gs::load_state(const u8* data, std::size_t bytes) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  StateIn si{data, bytes};
+  std::uint32_t magic = 0;
+  si.get(magic);
+  if (si.bad || magic != kStateMagic) return false;
+  auto io = [&](auto& v) { si.get(v); };
+  state_fields(io, *impl_);
+  ++impl_->state_ver;
+  return !si.bad;
 }
 
 Gs::u8* Gs::vram() {

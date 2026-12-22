@@ -12,6 +12,30 @@ Core::Core() {
   vf[0].f[3] = 1.0f;
 }
 
+void Core::save_regs(replay::Vu1Regs& o) const {
+  std::memset(&o, 0, sizeof o);
+  std::memcpy(o.vf, vf, sizeof vf);
+  std::memcpy(o.vi, vi, sizeof vi);
+  std::memcpy(o.acc, acc, sizeof acc);
+  o.q = q; o.p = p; o.i = i;
+  o.r = r; o.status = status; o.mac = mac; o.clip = clip; o.tpc = tpc; o.top = top; o.itop = itop;
+}
+
+void Core::load_regs(const replay::Vu1Regs& o) {
+  std::memcpy(vf, o.vf, sizeof vf);
+  std::memcpy(vi, o.vi, sizeof vi);
+  std::memcpy(acc, o.acc, sizeof acc);
+  q = o.q; p = o.p; i = o.i;
+  r = o.r; status = o.status; mac = o.mac; clip = o.clip; tpc = o.tpc; top = o.top; itop = o.itop;
+}
+
+u64 Core::state_hash() const {
+  replay::Vu1Regs rg;
+  save_regs(rg);
+  u64 h = replay::fnv(replay::kFnvBasis, data, kDataBytes);
+  return replay::fnv(h, &rg, sizeof rg);
+}
+
 void Core::settle_q() {
   q = q_new;
   q_pend = false;

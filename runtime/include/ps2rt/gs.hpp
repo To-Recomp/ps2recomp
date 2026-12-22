@@ -84,6 +84,12 @@ public:
   // What the program sent so far (diagnostics): bytes of image data and writes per drawing register (decimal register addresses).
   std::string stats() const;
 
+  // The drawing state that is not in local memory (registers, vertex queue, CLUT buffer, transfer in progress), as bytes. With vram()
+  // this is everything a replay needs to continue from this point (see replay.hpp). load_state returns false for bytes that are not
+  // a state of this version.
+  void save_state(std::vector<u8>& out);
+  bool load_state(const u8* data, std::size_t bytes);
+
   // Local memory. Sprites drawn in bulk are queued and run in parallel; asking for the memory finishes them first.
   u8* vram();
   static constexpr std::size_t kVramSize = 4u << 20;
@@ -98,6 +104,8 @@ private:
   std::vector<u8> vram_;
   std::function<void()> drain_;
   Impl* impl_;
+  struct Capture;
+  Capture* cap_ = nullptr;  // PS2RT_CAPTURE_GS
 public:
   ~Gs();
   Gs(const Gs&) = delete;

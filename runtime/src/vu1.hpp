@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "ps2rt/cpu.hpp"
+#include "ps2rt/replay.hpp"
 #include "ps2rt/vif.hpp"
 
 namespace ps2rt {
@@ -42,6 +43,11 @@ public:
   Core();
   // Runs from instruction index `start` until the E bit (plus its delay slot). Throws Fault after kMaxInstructions pairs.
   void run(u32 start);
+
+  // The state that survives between runs (see replay.hpp), for capture and replay, and its hash with the data memory.
+  void save_regs(replay::Vu1Regs& out) const;
+  void load_regs(const replay::Vu1Regs& in);
+  u64 state_hash() const;
 
   // Used by the instruction files.
   u64 cycle = 0;
