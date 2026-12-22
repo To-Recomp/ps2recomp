@@ -530,6 +530,7 @@ const HleEntry kTable[] = {
     {"StdioForUser", "sceKernelStdout", sceKernelStdout},
     {"StdioForUser", "sceKernelStderr", sceKernelStderr},
     {"sceUmdUser", "sceUmdGetDriveStat", sceUmdGetDriveStat},
+    {"sceUmdUser", "sceUmdWaitDriveStat", sceUmdWaitDriveStat},
     {"sceUmdUser", "sceUmdWaitDriveStatCB", sceUmdWaitDriveStat},
     {"sceUmdUser", "sceUmdWaitDriveStatWithTimer", sceUmdWaitDriveStat},
     {"sceUmdUser", "sceUmdCancelWaitDriveStat", zero},

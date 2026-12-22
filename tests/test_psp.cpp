@@ -214,6 +214,32 @@ static void test_prx_loader() {
   CHECK_THROWS(load_psp_module(hi_only));
 }
 
+// A section table with the import stubs split into one ".sceStub.text.<library>" section per library (a build of the Narikiri Dungeon X
+// prototype): the stub area is their union, not the last one.
+static void test_split_stub_sections() {
+  Bytes b = make_prx();
+  const std::size_t names = b.size();
+  const char strtab[] = "\0.text\0.sceStub.text.A\0.sceStub.text.B\0.shstrtab";
+  b.insert(b.end(), strtab, strtab + sizeof strtab);
+  while (b.size() % 4) b.push_back(0);
+  const std::size_t sh = b.size();
+  b.resize(sh + 5 * 40, 0);
+  auto section = [&](unsigned i, std::uint32_t name, std::uint32_t type, std::uint32_t addr, std::uint32_t off, std::uint32_t size) {
+    put32(b, sh + 40 * i, name); put32(b, sh + 40 * i + 4, type); put32(b, sh + 40 * i + 12, addr); put32(b, sh + 40 * i + 16, off); put32(b, sh + 40 * i + 20, size);
+  };
+  section(1, 1, 1, 0x00, kSeg, 0x20);
+  section(2, 7, 1, 0x2b0, kSeg + 0x2b0, 8);
+  section(3, 23, 1, 0x2b8, kSeg + 0x2b8, 8);
+  section(4, 39, 3, 0, static_cast<std::uint32_t>(names), sizeof strtab);
+  put32(b, 32, static_cast<std::uint32_t>(sh));
+  put16(b, 46, 40);
+  put16(b, 48, 5);
+  put16(b, 50, 4);
+  const PspModule m = load_psp_module(b, 0x08804000);
+  CHECK(m.text_lo == 0x08804000u && m.text_hi == 0x08804020u);
+  CHECK(m.stub_lo == 0x088042b0u && m.stub_hi == 0x088042c0u);
+}
+
 static void test_nids() {
   CHECK(psp_nid_of("sceIoOpen") == 0x109f50bcu);
   CHECK(psp_nid_of("sceKernelCreateThread") == 0x446d8de6u);
@@ -237,6 +263,7 @@ int main() {
   test_fpu();
   test_vfpu();
   test_prx_loader();
+  test_split_stub_sections();
   test_nids();
   test_analysis_on_module();
   if (g_failures) {

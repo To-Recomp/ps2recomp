@@ -109,7 +109,12 @@ void import_call(Cpu& c, u32 index) {
     std::fprintf(stderr, "[hle] f%llu %s:%s(%08x, %08x, %08x, %08x) ra=%08x thread %s\n", static_cast<unsigned long long>(c.m.frames_shown), b.library.c_str(), b.name.c_str(), c.r[4], c.r[5], c.r[6], c.r[7], c.r[31],
                  c.th ? c.th->name.c_str() : "?");
   if (b.fn) {
+    const u32 before = PSPRT_UNLIKELY(g_watch_hi != 0) ? c.m.rd32g(g_watch_lo | 0x08000000u) : 0;  // PSPRT_WATCH: HLE writes bypass the store hook
     b.fn(c);
+    if (PSPRT_UNLIKELY(g_watch_hi != 0)) {
+      const u32 after = c.m.rd32g(g_watch_lo | 0x08000000u);
+      if (after != before) std::fprintf(stderr, "psprt: watch: %s:%s changed 0x%08x from 0x%x to 0x%x (thread %s, frame %llu, args %08x %08x %08x %08x)\n", b.library.c_str(), b.name.c_str(), g_watch_lo, before, after, c.th ? c.th->name.c_str() : "?", static_cast<unsigned long long>(c.m.frames_shown), c.r[4], c.r[5], c.r[6], c.r[7]);
+    }
   } else {
     c.m.unimplemented("import " + b.library + ":" + (b.name.empty() ? "nid" : b.name));
     c.r[2] = 0;
