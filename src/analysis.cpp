@@ -74,13 +74,16 @@ struct Ctx {
     return a >= lo + 8 && elf.word(a - 4, prev) && elf.word(a - 8, ret) && (prev == 0 || ends_function(ret));
   }
 
+  // Leaf routines of the math and graphics libraries run to a few hundred instructions (vector and matrix code unrolled).
+  static constexpr std::uint32_t kLeafWindow = 1024;
+
   bool looks_like_leaf(std::uint32_t a) {
     if (!in_code(a) || a < lo + 8) return false;
     std::uint32_t first, prev, ret;
     if (!elf.word(a, first) || first == 0 || !elf.word(a - 4, prev) || !elf.word(a - 8, ret)) return false;
     if (prev != 0 && !ends_function(ret)) return false;  // after alignment padding, or right after a return and its delay slot
     // Straight ahead, nothing but valid instructions that no function owns until a `jr ra`: data seldom does that.
-    for (std::uint32_t p = a; p < a + 4 * 256 && in_code(p); p += 4) {
+    for (std::uint32_t p = a; p < a + 4 * kLeafWindow && in_code(p); p += 4) {
       Insn i;
       if (own(p) != 0 || !fetch(p, i) || !i.valid()) return false;
       const std::string n = i.name;

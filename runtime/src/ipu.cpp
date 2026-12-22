@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // IPU registers, FIFOs and command sequencing. The decoding itself lives in ipu_decode.cpp and ipu_csc.cpp.
+#include <cstdio>
 #include "ps2rt/ipu.hpp"
 
 #include <algorithm>
@@ -323,7 +324,11 @@ std::string Ipu::describe() const {
   return "IPU: " + std::to_string(total) + " commands (" + cmds + "), " + std::to_string(stats_.bytes_consumed) + " bytes consumed, " +
          std::to_string(stats_.stalls) + " stalls, " + std::to_string(stats_.out_qwords) + " quadwords produced, " +
          std::to_string(stats_.dropped_commands) + " commands dropped while busy, " + std::to_string(stats_.decode_errors) +
-         " decode errors";
+         " decode errors" +
+         (pending_ ? ", busy with command 0x" + [&] { char b[16]; std::snprintf(b, sizeof b, "%08x", pend_cmd_); return std::string(b); }() + " (" +
+                         std::to_string(pend_mb_left_) + " macroblocks left), " + std::to_string(fifo_count_) + " quadwords in the input FIFO, " +
+                         std::to_string(window_bits()) + " bits in the window at bit " + std::to_string(bitpos_)
+                   : std::string(", idle"));
 }
 
 }  // namespace ps2rt

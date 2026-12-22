@@ -43,7 +43,11 @@ std::string EeHardware::stats() {
     const Ipu::Stats& is = ipu_.stats();
     u64 ipu_cmds = 0;
     for (u64 c : is.commands) ipu_cmds += c;
-    if (ipu_cmds || is.dropped_commands) ipu_line = ipu_.describe() + "\n";
+    if (ipu_cmds || is.dropped_commands) {
+      ipu_line = ipu_.describe();
+      ipu_line += ", DMA 4 holds " + std::to_string(ipu_to_.size()) + " segments (" + std::to_string(ipu_spill_.size() / 16) + " spilled quadwords), DMA 3 expects " +
+                  std::to_string(ipu_from_.size()) + " segments\n";
+    }
   }
   std::lock_guard<std::mutex> g(mu_);
   std::string out;

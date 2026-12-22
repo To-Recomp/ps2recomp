@@ -254,6 +254,7 @@ void IopRuntime::thread_exit_current(bool delete_it) {
 u64 IopRuntime::schedule_event(u64 delay_cycles, std::function<void()> fn) {
   const u64 id = next_event_id_++;
   events_.emplace(cpu_.cycles + std::max<u64>(delay_cycles, 1), std::make_pair(id, std::move(fn)));
+  cpu_.stop();  // the running slice was sized without this event: end it so run() looks at the event queue again
   return id;
 }
 
@@ -279,6 +280,7 @@ void IopRuntime::process_events() {
 
 u32 IopRuntime::call_guest(const Callback& cb, u32 a0, u32 a1, u32 a2) {
   const IopCpu::Snapshot snap = cpu_.snapshot();
+  cpu_.discard_load();  // a load in flight belongs to the interrupted code: it lands when the snapshot is restored, not in the handler
   const u32 sr0 = cpu_.sr;
   const bool switched0 = switched_;
   const u32 sp = nest_ == 0 ? kIntrStackTop : (cpu_.r[29] - 128) & ~7u;
@@ -763,8 +765,12 @@ u64 IopRuntime::next_wake_ns() const {
 void IopRuntime::run(u64 ns) {
   total_ns_ += ns;
   const u64 target = iop_cycles_from_ns(total_ns_);
+  // Timed events (sleeps, alarms) are interrupts in the real kernel: they do not reach a thread that has interrupts off (CpuSuspendIntr),
+  // which is how modules protect their lists from the timer callbacks and from the threads those wake. Deferred, they run one
+  // instruction after the section ends.
+  const auto events_allowed = [this] { return !cur_ || (cpu_.sr & 1u); };
   while (cpu_.cycles < target) {
-    process_events();
+    if (events_allowed()) process_events();
     if (!cur_) {
       if (Thread* t = pick_next()) switch_to(t);
     }
@@ -781,7 +787,7 @@ void IopRuntime::run(u64 ns) {
       if (resched_) reschedule();
     }
   }
-  process_events();
+  if (events_allowed()) process_events();
 }
 
 // ---- diagnostics --------------------------------------------------------------------------------------------------------
