@@ -84,6 +84,8 @@ extern std::vector<PcSnapshot>* g_pc_trace;     // every instruction (and regist
 // The addresses of the last 4096 instructions the interpreter ran (runner option --pc-ring): where a spinning game spins.
 struct PcRing { u32 pcs[4096] = {}; u32 head = 0; };
 extern PcRing* g_pc_ring;
+// How often the interpreter ran each word of main RAM (runner option --pc-hist), indexed by (address & 0x1fffff) >> 2.
+extern std::vector<u32>* g_pc_hist;
 inline void trace_block(const Cpu& c, u32 pc) {
   if (PS1RT_UNLIKELY(g_block_trace != nullptr)) {
     PcSnapshot s;

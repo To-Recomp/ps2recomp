@@ -36,6 +36,8 @@ struct Options {
   std::vector<std::pair<u32, u32>> peeks;  // --peek ADDR[:WORDS]
   std::vector<Poke> pokes;
   std::vector<u64> pc_rings;  // --pc-ring FRAME
+  struct Hist { u64 first, frames; std::string path; };
+  std::vector<Hist> pc_hists;  // --pc-hist FRAME:COUNT:PATH
   std::vector<ShotAt> shots_at;
 };
 
@@ -98,6 +100,12 @@ bool parse(int argc, char** argv, Options& o) {
     else if (a == "--title" && (v = next())) o.title = v;
     else if (a == "--cpi" && (v = next())) o.cpi = static_cast<u32>(std::strtoul(v, nullptr, 10));
     else if (a == "--pc-ring" && (v = next())) o.pc_rings.push_back(std::strtoull(v, nullptr, 10));
+    else if (a == "--pc-hist" && (v = next())) {
+      const std::string t = v;
+      const auto c1 = t.find(':'), c2 = t.find(':', c1 == std::string::npos ? 0 : c1 + 1);
+      if (c1 == std::string::npos || c2 == std::string::npos) return false;
+      o.pc_hists.push_back({std::strtoull(t.substr(0, c1).c_str(), nullptr, 10), std::strtoull(t.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 10), t.substr(c2 + 1)});
+    }
     else if (a == "--poke" && (v = next())) {
       // FRAME:ADDR:VALUE[:BYTES]: write VALUE (1, 2 or 4 bytes, default 4) to main RAM at the start of frame FRAME, a cheat for reaching a state.
       std::vector<std::string> f;
@@ -216,6 +224,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   }
 #endif
   PcRing ring;
+  std::vector<u32> pc_hist;
   if (!o.pc_rings.empty()) g_pc_ring = &ring;
   std::FILE* hash_file = o.hash_log.empty() ? nullptr : std::fopen(o.hash_log.c_str(), "w");
   if (!o.hash_log.empty() && !hash_file) {
@@ -235,6 +244,21 @@ int run_game(int argc, char** argv, void (*register_game)()) {
       std::fprintf(stderr, "[frame %llu] %08x:", static_cast<unsigned long long>(f), pk.first);
       for (u32 k = 0; k < pk.second; ++k) std::fprintf(stderr, " %08x", rd32(m.cpu, pk.first + 4 * k));
       std::fputc('\n', stderr);
+    }
+    for (const Options::Hist& h : o.pc_hists) {
+      if (f == h.first) {
+        pc_hist.assign(0x80000, 0);
+        g_pc_hist = &pc_hist;
+      } else if (f == h.first + h.frames && g_pc_hist == &pc_hist) {
+        g_pc_hist = nullptr;
+        if (std::FILE* out = std::fopen(h.path.c_str(), "w")) {
+          for (std::size_t k = 0; k < pc_hist.size(); ++k)
+            if (pc_hist[k]) std::fprintf(out, "%08x %u\n", 0x80000000u + static_cast<u32>(k) * 4, pc_hist[k]);
+          std::fclose(out);
+        } else {
+          std::fprintf(stderr, "cannot write %s\n", h.path.c_str());
+        }
+      }
     }
     for (const u64 pf : o.pc_rings) {
       if (pf != f) continue;

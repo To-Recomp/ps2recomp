@@ -18,6 +18,7 @@ namespace ps1rt {
 
 std::vector<PcSnapshot>* g_pc_trace = nullptr;  // every instruction the interpreter runs (PS1RT_DIFF_FUNC)
 PcRing* g_pc_ring = nullptr;
+std::vector<u32>* g_pc_hist = nullptr;
 
 void bad_code(Cpu&, u32 pc, const char* what) {
   std::fprintf(stderr, "ps1rt: %s at 0x%08x\n", what, pc);
@@ -171,6 +172,7 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
   for (;;) {
     tick(c, 1);
     if (PS1RT_UNLIKELY(g_pc_ring != nullptr)) g_pc_ring->pcs[g_pc_ring->head++ & 4095] = pc;
+    if (PS1RT_UNLIKELY(g_pc_hist != nullptr)) ++(*g_pc_hist)[(pc & 0x1fffffu) >> 2];
     if (PS1RT_UNLIKELY(g_pc_trace != nullptr)) { PcSnapshot s; s.pc = pc; std::memcpy(s.r, c.r, sizeof s.r); g_pc_trace->push_back(s); }
     const u32 w = rd32(c, pc);
     const u32 op = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31, rd = (w >> 11) & 31;

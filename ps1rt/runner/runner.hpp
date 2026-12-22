@@ -21,6 +21,8 @@ namespace ps1rt {
 //                             reach a state)
 //   --pc-ring FRAME           at frame FRAME print the addresses (with counts) of the last 4096 interpreted instructions and the registers; only
 //                             code that runs in the interpreter is seen (use with --interpret); repeatable
+//   --pc-hist FRAME:COUNT:PATH   count how often the interpreter ran each address during COUNT frames from FRAME and write "address count"
+//                             lines to PATH (interpreted code only; PS1RT_INTERP_RANGE=0xLO-0xHI makes a range of the generated code interpreted)
 //   --shot-at FRAME:PATH      write the picture of frame FRAME as PNG; repeatable
 //   --realtime                pace to 60 frames per second (always on with a window)
 //   --trace                   print the interrupt controller and CPU state once per frame to stderr
