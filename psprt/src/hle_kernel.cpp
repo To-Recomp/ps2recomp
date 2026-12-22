@@ -52,6 +52,7 @@ void sceKernelDeleteThread(Cpu& c) {
   if (!t) { RETV(kErrUnknownThid); return; }
   if (t->state != Thread::State::Dormant) { RETV(kErrNotDormant); return; }
   if (t->host.joinable()) t->host.join();
+  m.free_block(t->stack_block);
   m.threads.erase(t->id);
   RETV(0);
 }

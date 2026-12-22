@@ -75,6 +75,7 @@ struct Thread {
   u64 ready_seq = 0;     // ordering among threads of equal priority
   s32 exit_status = 0;
   bool kill = false, terminated = false;
+  bool saved_intr_disabled = false;  // CpuSuspendIntr state of this thread while it is not the running one (each thread has its own)
   // Event flag / semaphore request.
   u32 need = 0, mode = 0, out_ptr = 0;
   std::unique_ptr<Cpu> cpu;

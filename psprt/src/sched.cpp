@@ -56,6 +56,7 @@ void Machine::start_thread(Thread* t, u32 arg_len, const u8* arg) {
   t->arg.assign(arg, arg + arg_len);
   t->arg_len = arg_len;
   t->kill = false;
+  t->saved_intr_disabled = false;
   t->go = false;
   t->exit_status = 0;
   t->prio = t->init_prio;
@@ -126,8 +127,7 @@ void Machine::finish_thread(Thread* t, s32 status) {
   for (auto& [id, w] : threads) {
     if (w->state == Thread::State::Waiting && w->wait == WaitKind::ThreadEnd && w->wait_object == t->id) wake(w.get(), status);
   }
-  free_block(t->stack_block);
-  t->stack_block = 0;
+  // The stack stays with the thread (sceKernelStartThread runs a dormant thread again on it); sceKernelDeleteThread frees it.
   // pass the baton on; this host thread then ends
   Thread* next = idle_until_ready(nullptr);
   if (!next) {
@@ -136,6 +136,7 @@ void Machine::finish_thread(Thread* t, s32 status) {
   }
   std::unique_lock<std::mutex> lk(baton);
   cur = next;
+  intr_disabled = next->saved_intr_disabled;
   next->state = Thread::State::Running;
   next->go = true;
   next->cv.notify_one();
@@ -150,6 +151,9 @@ void Machine::yield_to(Thread* next) {
   }
   std::unique_lock<std::mutex> lk(baton);
   cur = next;
+  // The interrupt mask belongs to the thread: one that blocks inside a CpuSuspendIntr section leaves the others running with interrupts enabled.
+  self->saved_intr_disabled = intr_disabled;
+  intr_disabled = next->saved_intr_disabled;
   next->state = Thread::State::Running;
   next->go = true;
   next->cv.notify_one();
@@ -238,8 +242,8 @@ void Machine::wake(Thread* t, s32 result) {
 }
 
 void Machine::preempt_check() {
+  if (intr_disabled || in_interrupt || !cur) return;  // the request stays pending until interrupts are enabled again / the handler has returned
   need_resched = false;
-  if (intr_disabled || in_interrupt || !cur) return;
   Thread* best = pick_next();
   if (best && best->prio < cur->prio) {
     cur->state = Thread::State::Ready;
@@ -267,8 +271,6 @@ void Machine::terminate(Thread* t) {
     // wait for it to unwind: it throws ThreadExit in thread_main's caller chain and ends without touching the baton
   }
   if (t->host.joinable()) t->host.join();
-  free_block(t->stack_block);
-  t->stack_block = 0;
   t->state = Thread::State::Dormant;
   (void)self;
 }
