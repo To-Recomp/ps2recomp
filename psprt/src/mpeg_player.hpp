@@ -24,6 +24,8 @@ class MpegPlayer {
   // Bytes of ring buffer packets in order of arrival. The PSMF header (when the data starts with one) is recognised and skipped.
   void feed(const u8* data, size_t len);
   void end_of_data();
+  // The ring buffer ran dry for good (its callback delivered nothing): units that are not available now never will be.
+  bool ended() const { return ended_; }
   // Which streams the game has registered (decides when ring buffer packets count as consumed).
   void select(bool video, bool audio) {
     video_ = video;
@@ -47,7 +49,7 @@ class MpegPlayer {
 
  private:
   Psmf demux_;
-  bool started_ = false;
+  bool started_ = false, ended_ = false;
   std::vector<u8> first_;     // bytes before the header was recognised
   std::vector<u8> cached_header_;
   size_t header_bytes_ = 0;

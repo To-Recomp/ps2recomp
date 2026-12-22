@@ -15,7 +15,9 @@ namespace psprt {
 
 namespace {
 
-constexpr u32 kErrNoData = 0x80610087, kErrInvalidValue = 0x806101fe, kErrNoMemory = 0x80618001, kErrAlreadyInit = 0x80618005;
+// kErrNoData: nothing complete yet, more may come with the next RingbufferPut; kErrEndOfStream: the movie is over (the ring callback has
+// returned no packets and the demuxer holds no further unit), which is what a game polling for the end of the movie tests.
+constexpr u32 kErrNoData = 0x80610087, kErrEndOfStream = 0x80618001, kErrInvalidValue = 0x806101fe, kErrNoMemory = 0x80618001, kErrAlreadyInit = 0x80618005;
 constexpr u32 kMpegMemSize = 0x10000;
 constexpr u32 kAtracEsSize = 2112, kAvcEsBufSize = 0x10000;
 
@@ -258,7 +260,7 @@ void GetAvcAu(Cpu& c) {
   Psmf::AccessUnit a;
   if (!g.player.next_video(a)) {
     refresh_ring(c);
-    return ret(c, kErrNoData);
+    return ret(c, g.player.ended() ? kErrEndOfStream : kErrNoData);
   }
   wr64(c, au + kAuPts, a.pts);
   wr64(c, au + kAuDts, a.dts);
@@ -274,7 +276,7 @@ void GetAtracAu(Cpu& c) {
   Psmf::AudioUnit a;
   if (!g.player.next_audio(a)) {
     refresh_ring(c);
-    return ret(c, kErrNoData);
+    return ret(c, g.player.ended() ? kErrEndOfStream : kErrNoData);
   }
   wr64(c, au + kAuPts, a.pts);
   wr64(c, au + kAuDts, -1);

@@ -11,6 +11,7 @@ inline u32 be32(const u8* p) { return (u32(p[0]) << 24) | (u32(p[1]) << 16) | (u
 }  // namespace
 
 void MpegPlayer::reset() {
+  ended_ = false;
   started_ = false;
   first_.clear();
   header_bytes_ = 0;
@@ -27,6 +28,7 @@ void MpegPlayer::remember_header(const u8* data, size_t len) {
 
 void MpegPlayer::feed(const u8* data, size_t len) {
   if (!len) return;
+  ended_ = false;
   const size_t before = fed_;
   fed_ += len;
   (void)before;
@@ -57,6 +59,7 @@ void MpegPlayer::feed(const u8* data, size_t len) {
 }
 
 void MpegPlayer::end_of_data() {
+  ended_ = true;
   if (started_) demux_.end_of_data();
 }
 
