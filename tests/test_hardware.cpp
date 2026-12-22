@@ -103,8 +103,9 @@ void test_gif_stat_fqc() {
   });
 }
 
-// A scratchpad transfer is over when its data has moved, not when the GS has drawn what the GIF holds: a movie player polls channel 9's
-// STR bit and used to wait for a whole frame of drawing.
+// A scratchpad transfer is over when its data has moved (the copy is synchronous), not at the next timer tick and not when the GS has
+// drawn what the GIF holds: a movie player polls channel 9's STR bit for every block it moves, and a completion that needed the
+// kernel's next device tick (one per 4096 backward branches) halved its speed.
 void test_spr_dma_does_not_wait_for_gs() {
   Memory mem;
   VirtualClock clock;
@@ -117,10 +118,7 @@ void test_spr_dma_does_not_wait_for_gs() {
   Vif1 vif1(mem, gif);
   EeHardware hw(mem, kernel, iop, gs, gif, vif1);
   mem.hardware = &hw;
-  static s32 main_id;
-  FuncEntry fns[] = {{0x100210, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}};
-  register_functions(fns, 1);
-  kernel.run([&](Cpu& c) {
+  kernel.run([&](Cpu&) {
     // a 1024x1024 RGBA32 upload keeps the GS busy for a while after the producer is done
     const auto put = [&](std::vector<std::uint64_t>& v, std::uint64_t lo, std::uint64_t hi) { v.push_back(lo); v.push_back(hi); };
     std::vector<std::uint64_t> q;
@@ -134,14 +132,12 @@ void test_spr_dma_does_not_wait_for_gs() {
       q.resize(q.size() + 32767 * 2, 0x00112233445566ull);
     }
     gif.submit(3, reinterpret_cast<const std::uint8_t*>(q.data()), q.size() / 2);
-    const std::uint64_t mark = gif.mark();
     hw.write(0x1000D480, 4, 0);       // SADR
     hw.write(0x1000D410, 4, 0x100000);  // MADR
     hw.write(0x1000D420, 4, 4);       // QWC
     hw.write(0x1000D400, 4, 0x101);   // from memory, STR
-    sys(c, 24, 200, 0x100210, 0);
-    sys(c, 50);
-    if (!gif.reached(mark)) CHECK_EQ(hw.read(0x1000D400, 4) & 0x100, 0);
+    CHECK_EQ(hw.read(0x1000D400, 4) & 0x100, 0);  // at once, with the GS still busy
+    CHECK_EQ(hw.read(0x1000E010, 4) & 0x200, 0x200);  // D_STAT.CIS9
   });
 }
 

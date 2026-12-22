@@ -608,6 +608,15 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
     dma_stat_ |= 1u << channel;
     return;
   }
+  if (channel == 8 || channel == 9) {  // the copy is done: programs poll STR in tight loops (Sofdec does it for every block it moves)
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      regs_[base] &= ~0x100u;
+      dma_stat_ |= 1u << channel;
+    }
+    kernel_.raise_dmac(channel);
+    return;
+  }
   const u64 now = kernel_.now_ns();
   std::lock_guard<std::mutex> g(mu_);
   // Only the channels that feed the GIF (VIF1, GIF) are over when the GS has taken their data: a scratchpad or IPU transfer does not
