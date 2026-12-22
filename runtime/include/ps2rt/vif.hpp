@@ -49,6 +49,10 @@ public:
   std::uint32_t reg_read(std::uint32_t offset);
   void reg_write(std::uint32_t offset, std::uint32_t value);
 
+  // Writes the next `max_runs` microprogram runs (0: all) with the machine they started from and the hashes of what they left behind to
+  // `path`, for replay checks (replay.hpp). False when the file cannot be created.
+  bool start_capture(const std::string& path, std::uint64_t max_runs);
+
   // VU1 control registers and memory as the EE sees them (0x11008000 micro memory 16 KiB, 0x1100C000 data memory 16 KiB).
   std::uint8_t* vu1_micro();
   std::uint8_t* vu1_data();

@@ -27,6 +27,7 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -73,46 +74,6 @@ inline u32 decode24(u32 v, u32 ta0, bool aem) {
 }
 }  // namespace
 
-struct Impl::Draw {
-  int type = 0;
-  bool iip = false, tme = false, fge = false, abe = false, fst = false;
-  int sx0 = 0, sx1 = 0, sy0 = 0, sy1 = 0;
-  i32 ofx = 0, ofy = 0;
-  // frame
-  int fpsm = 0, fbits = 32;
-  const gsmem::Fmt* ffmt = nullptr;
-  u32 fbp = 0, fbw = 0, fbmsk = 0, fba = 0;
-  // z
-  int zpsm = 0, zbits = 32, ztst = 1;
-  const gsmem::Fmt* zfmt = nullptr;
-  u32 zbp = 0, zmax = 0;
-  bool zmsk = false;
-  // tests
-  bool ate = false, date = false, datm = false;
-  int atst = 0, afail = 0;
-  u32 aref = 0;
-  // blend
-  int ba = 0, bb = 0, bc = 0, bd = 0;
-  int fix = 0;
-  bool pabe = false, colclamp = true, dthe = false;
-  int fogr = 0, fogg = 0, fogb = 0;
-  int dither[16] = {};
-  // texture
-  int tpsm = 0;
-  const gsmem::Fmt* tfmt = nullptr;
-  u32 tbp = 0, tbw = 0, csa = 0;
-  int tw = 1, th = 1;
-  bool tcc = false;
-  int tfx = 0;
-  int wms = 0, wmt = 0;
-  int minu = 0, maxu = 0, minv = 0, maxv = 0;
-  bool mag_lin = false, min_lin = false, filt_differs = false, lcm = false;
-  int lod_l = 0;
-  double lod_k = 0;
-  u32 ta0 = 0, ta1 = 0;
-  bool aem = false;
-};
-
 struct Impl::Frag {
   int x = 0, y = 0;
   u32 z = 0;
@@ -128,6 +89,7 @@ void Impl::rebuild_clut() {
   const bool aem = (texa >> 15) & 1;
   for (int i = 0; i < 512; ++i) clut_rgba[i] = clut_is16[i] ? decode16(clut_raw[i], ta0, ta1, aem) : clut_raw[i];
   clut_dirty = false;
+  ++clut_gen;
 }
 
 void Impl::load_clut(const Context& c) {
@@ -992,6 +954,25 @@ void Impl::kick(u64 v, bool has_f, bool do_kick) {
   }
 }
 
+void Impl::note_features(const Draw& d) {
+  char b[512];
+  static const char* kType[8] = {"point", "line", "linestrip", "tri", "tristrip", "trifan", "sprite", "?"};
+  int n = std::snprintf(b, sizeof b, "%s fb=%02x z=%02x%s ztst=%d", kType[d.type & 7], d.fpsm, d.zpsm, d.zmsk ? "(mask)" : "", d.ztst);
+  if (d.abe) n += std::snprintf(b + n, sizeof b - n, " blend=%d%d%d%d fix=%d", d.ba, d.bb, d.bc, d.bd, d.fix);
+  if (d.tme) n += std::snprintf(b + n, sizeof b - n, " tex=%02x tfx=%d tcc=%d mag=%d min=%d wrap=%d,%d%s", d.tpsm, d.tfx, d.tcc, d.mag_lin, d.min_lin, d.wms, d.wmt, d.fst ? " fst" : " stq");
+  if (d.ate) n += std::snprintf(b + n, sizeof b - n, " atest=%d,%d fail=%d", d.atst, d.aref, d.afail);
+  if (d.date) n += std::snprintf(b + n, sizeof b - n, " date=%d", d.datm);
+  if (d.fge) n += std::snprintf(b + n, sizeof b - n, " fog");
+  if (d.fbmsk) n += std::snprintf(b + n, sizeof b - n, " fbmsk=%08x", d.fbmsk);
+  if (d.pabe) n += std::snprintf(b + n, sizeof b - n, " pabe");
+  if (!d.colclamp) n += std::snprintf(b + n, sizeof b - n, " noclamp");
+  if (d.dthe) n += std::snprintf(b + n, sizeof b - n, " dither");
+  if (d.fba) n += std::snprintf(b + n, sizeof b - n, " fba");
+  if (!d.iip) n += std::snprintf(b + n, sizeof b - n, " flat");
+  ++features[b];
+  (void)n;
+}
+
 void Impl::draw_primitive() {
   ++stat_prims;
   switch (prim & 7) {
@@ -1096,7 +1077,24 @@ void Impl::draw_primitive() {
     }
   }
   draw_key = (state_ver << 8) | ((attr >> 3) & 0x7F);
+  if (feature_stats) note_features(d);
 
+  if (track_buffers) note_buffer(d);
+  d.clut = clut_rgba;
+  d.clut_gen = clut_gen;
+  d.key = draw_key;
+  if (backend) dispatch_backend(d);
+  else draw_software(d);
+}
+
+void Impl::note_buffer(const Draw& d) {
+  const int maxy = std::min(std::max(d.sy1, 0), 2047);
+  for (auto& b : buffers)
+    if (b.psm == d.fpsm && b.bp == d.fbp && b.bw == d.fbw) { b.maxy = std::max(b.maxy, maxy); return; }
+  buffers.push_back({d.fpsm, d.fbp, d.fbw, maxy});
+}
+
+void Impl::draw_software(const Draw& d) {
   const Vtx* q = vq;
   switch (d.type) {
     case 0: draw_point(d, q[vn - 1]); break;
@@ -1105,6 +1103,40 @@ void Impl::draw_primitive() {
     case 6: draw_sprite(d, q[vn - 2], q[vn - 1], 1); break;
     default: break;
   }
+}
+
+namespace {
+// The bytes of local memory of a buffer or texture whose rows 0..maxy are used (whole pages, one more than needed at most).
+void buffer_range(const gsmem::Fmt& f, u32 bp, u32 bw, int maxy, u64& lo, u64& hi) {
+  lo = static_cast<u64>(bp) * 256;
+  hi = static_cast<u64>(pages_end(f, bp, bw, maxy));
+}
+}  // namespace
+
+void Impl::dispatch_backend(const Draw& d) {
+  const int n = d.type == 0 ? 1 : (d.type <= 2 || d.type == 6 ? 2 : 3);
+  if (backend->draw(d, vq + (vn - n), n)) return;
+  // Not drawn by the backend: the software rasterizer draws into local memory, with everything it touches current there.
+  ++stat_fallbacks;
+  u64 lo, hi;
+  const int maxy = std::min(std::max(d.sy1, 0), 2047);
+  buffer_range(*d.ffmt, d.fbp, d.fbw, maxy, lo, hi);
+  mem_read(lo, hi);
+  const bool uses_z = d.ztst >= 2 || !d.zmsk;
+  u64 zlo = 0, zhi = 0;
+  if (uses_z) {
+    buffer_range(*d.zfmt, d.zbp, d.fbw, maxy, zlo, zhi);
+    mem_read(zlo, zhi);
+  }
+  if (d.tme) {
+    u64 tlo, thi;
+    buffer_range(*d.tfmt, d.tbp, d.tbw, (d.wmt == 3 || d.wms == 3) ? 1023 : d.th - 1, tlo, thi);
+    mem_read(tlo, thi);
+  }
+  draw_software(d);
+  flush_batch();
+  mem_write(lo, hi);
+  if (uses_z && !d.zmsk) mem_write(zlo, zhi);
 }
 
 }  // namespace ps2rt

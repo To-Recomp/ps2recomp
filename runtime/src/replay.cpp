@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/replay.hpp"
 
-#include <cstdlib>
 #include <cstring>
 
 namespace ps2rt {
@@ -15,20 +14,6 @@ constexpr std::size_t kMem = 16384;
 bool put(std::FILE* f, const void* p, std::size_t n) { return std::fwrite(p, 1, n, f) == n; }
 bool get(std::FILE* f, void* p, std::size_t n) { return std::fread(p, 1, n, f) == n; }
 }  // namespace
-
-bool CaptureSpec::parse(const char* env) {
-  if (!env || !*env) return false;
-  std::string s = env;
-  std::size_t c1 = s.find(':');
-  path = s.substr(0, c1);
-  skip = count = 0;
-  if (c1 != std::string::npos) {
-    skip = std::strtoull(s.c_str() + c1 + 1, nullptr, 0);
-    const std::size_t c2 = s.find(':', c1 + 1);
-    if (c2 != std::string::npos) count = std::strtoull(s.c_str() + c2 + 1, nullptr, 0);
-  }
-  return !path.empty();
-}
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // VU1

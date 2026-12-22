@@ -10,12 +10,14 @@
 
 namespace ps2rt {
 
-Vif1::Impl::Impl(Memory& m, GifSink* s, std::unique_ptr<GifSink> own) : mem(m), owned(std::move(own)), sink(s) {
-  vu.sink = s;
-  if (cap_spec.parse(std::getenv("PS2RT_CAPTURE_VU1"))) {
-    cap.reset(new replay::Vu1Writer(cap_spec.path));
-    if (!cap->ok()) cap.reset();
-  }
+Vif1::Impl::Impl(Memory& m, GifSink* s, std::unique_ptr<GifSink> own) : mem(m), owned(std::move(own)), sink(s) { vu.sink = s; }
+
+bool Vif1::start_capture(const std::string& path, std::uint64_t max_runs) {
+  impl_->cap.reset(new replay::Vu1Writer(path));
+  if (!impl_->cap->ok()) impl_->cap.reset();
+  impl_->cap_max = max_runs;
+  impl_->cap_done = 0;
+  return impl_->cap != nullptr;
 }
 
 Vif1::Vif1(Memory& mem, GifSink& sink) : impl_(new Impl(mem, &sink, nullptr)) {}
@@ -68,11 +70,6 @@ void Vif1::Impl::run_vu(u32 addr) {
     vu.run(addr);
     return;
   }
-  const std::uint64_t seen = cap_seen++;
-  if (seen < cap_spec.skip || (cap_spec.count && seen >= cap_spec.skip + cap_spec.count)) {
-    vu.run(addr);
-    return;
-  }
   replay::Vu1Record rec;
   rec.start = addr & 0x7FF;
   vu.save_regs(rec.regs);
@@ -91,6 +88,7 @@ void Vif1::Impl::run_vu(u32 addr) {
   rec.packet_hash = hs.h;
   rec.packets = hs.n;
   cap->write(rec);
+  if (cap_max && ++cap_done >= cap_max) cap.reset();
 }
 
 void Vif1::Impl::start_vu(u32 addr) {

@@ -479,7 +479,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -537,6 +537,11 @@ int main(int argc, char** argv) {
   std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
   std::string wav_path;  // headless: the sound the machine produces, 48 kHz 16-bit stereo, kept valid while it grows
   bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false, gs_sync = false;
+  std::string gs_kind = "software";                    // --gs software|gl: what draws (the software rasterizer is the reference)
+  bool gs_compare = false;                             // --gs-compare: the OpenGL backend draws beside the software one and the two are compared
+  std::vector<double> compare_at;                      // --gs-compare-at SECONDS (repeatable; also at the end of the run)
+  struct CaptureReq { double at; std::uint64_t count; std::string path; };
+  std::vector<CaptureReq> gs_captures, vu1_captures;   // --capture-gs / --capture-vu1 SECONDS COUNT FILE (see ps2rt/replay.hpp)
   int scale = 1;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -550,6 +555,11 @@ int main(int argc, char** argv) {
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
     else if (a == "--gs-sync") gs_sync = true;
+    else if (a == "--gs" && i + 1 < argc) gs_kind = argv[++i];
+    else if (a == "--gs-compare") gs_compare = true;
+    else if (a == "--gs-compare-at" && i + 1 < argc) { compare_at.push_back(parse_time(argv[++i])); gs_compare = true; }
+    else if (a == "--capture-gs" && i + 3 < argc) { gs_captures.push_back({parse_time(argv[i + 1]), std::strtoull(argv[i + 2], nullptr, 0), argv[i + 3]}); i += 3; }
+    else if (a == "--capture-vu1" && i + 3 < argc) { vu1_captures.push_back({parse_time(argv[i + 1]), std::strtoull(argv[i + 2], nullptr, 0), argv[i + 3]}); i += 3; }
     else if (a == "--realtime") realtime = true;
     else if (a == "--watch-store" && i + 2 < argc) {
       wlo = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
@@ -682,6 +692,23 @@ int main(int argc, char** argv) {
     iop.set_cpu_enabled(true);  // the program's own IOP modules (sound, streaming) run on the emulated IOP processor
     iop.attach(kernel);
     ps2rt::Gs gs;
+    std::unique_ptr<ps2rt::Gs> shadow_gs;
+    if (gs_kind != "software" && gs_kind != "gl") throw std::runtime_error("--gs is software or gl");
+    if (gs_kind == "gl" || gs_compare) {
+      std::string why;
+      if (gs_kind == "gl") {
+        auto be = ps2rt::make_gl_backend(gs.vram(), &why);
+        if (!be) throw std::runtime_error("--gs gl: " + why);
+        gs.set_backend(std::move(be));
+      }
+      if (gs_compare) {
+        shadow_gs.reset(new ps2rt::Gs);
+        auto be = ps2rt::make_gl_backend(shadow_gs->vram(), &why);
+        if (!be) throw std::runtime_error("--gs-compare: " + why);
+        shadow_gs->set_backend(std::move(be));
+        gs.set_shadow(shadow_gs.get());
+      }
+    }
     // The GS draws on a thread of its own, behind a bounded queue, unless --gs-sync asks for it in step (the program sees the same either
     // way: the picture and the hashes are identical).
     ps2rt::Gif gif(gs, !gs_sync && std::thread::hardware_concurrency() > 1);
@@ -900,7 +927,7 @@ int main(int argc, char** argv) {
                      static_cast<unsigned long long>(gs.priv_read(0xA0)), static_cast<unsigned long long>(gs.priv_read(0xE0)));
         {
           std::size_t nz = 0;
-          const std::uint8_t* v = gs.vram();
+          const std::uint8_t* v = gs.vram_view();
           for (std::size_t i = 0; i < ps2rt::Gs::kVramSize; ++i) nz += v[i] != 0;
           std::fprintf(stderr, "GS: %zu of %zu bytes of VRAM are not zero\n%s", nz, ps2rt::Gs::kVramSize, gs.stats().c_str());
           std::vector<std::uint32_t> raw(1024 * 1024);
@@ -913,12 +940,25 @@ int main(int argc, char** argv) {
         else std::fprintf(stderr, "no picture to save at %.1f s\n", shot_at);
       });
     }
+    for (const auto& cp : gs_captures) kernel.at(to_ns(cp.at), [&, cp] {
+      gif.flush();
+      std::fprintf(stderr, "[capture] GS ops from %.3f s to %s: %s\n", cp.at, cp.path.c_str(), gs.start_capture(cp.path, cp.count) ? "started" : "cannot create the file");
+    });
+    for (const auto& cp : vu1_captures) kernel.at(to_ns(cp.at), [&, cp] {
+      std::fprintf(stderr, "[capture] VU1 runs from %.3f s to %s: %s\n", cp.at, cp.path.c_str(), vif1.start_capture(cp.path, cp.count) ? "started" : "cannot create the file");
+    });
+    for (const double at : compare_at) {
+      kernel.at(to_ns(at), [&, at] {
+        gif.flush();
+        std::fprintf(stderr, "[gs-compare] %.3f s:\n%s", at, gs.compare_shadow().c_str());
+      });
+    }
     for (const double at : hashes) {
       kernel.at(to_ns(at), [&, at] {
         gif.flush();
         std::uint64_t ram = 14695981039346656037ull, vram = ram;
         ram = fnv(ram, mem->ram(), ps2rt::Memory::kRamSize);
-        vram = fnv(vram, gs.vram(), ps2rt::Gs::kVramSize);
+        vram = fnv(vram, gs.vram_view(), ps2rt::Gs::kVramSize);
         std::fprintf(stderr, "[hash] %.3f s (guest clock %.6f s): ram %016llx gs %016llx\n", at, static_cast<double>(kernel.now_ns()) * 1e-9,
                      static_cast<unsigned long long>(ram), static_cast<unsigned long long>(vram));
       });
@@ -926,6 +966,9 @@ int main(int argc, char** argv) {
     if (stop_at > 0) {
       kernel.at(to_ns(stop_at), [&] {
         std::fprintf(stderr, "stopped at %.3f s of the program's time:\n%s", stop_at, kernel.describe_threads().c_str());
+        gif.flush();
+        std::fputs(gs.stats().c_str(), stderr);
+        if (gs_compare) std::fprintf(stderr, "[gs-compare] at the end:\n%s", gs.compare_shadow().c_str());
         dump_trace();
         stats();
         std::fputs(hardware.stats().c_str(), stderr);

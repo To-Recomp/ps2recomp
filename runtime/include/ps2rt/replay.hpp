@@ -4,9 +4,9 @@
 // input (the interpreter and a translator, the software rasterizer and a host backend) by hash, quickly and without the game: a replay
 // is the unit alone. The files contain what the program computed (microcode, geometry, textures): keep them out of any repository.
 //
-// A run captures by environment variable: PS2RT_CAPTURE_VU1=FILE[:SKIP[:COUNT]] writes COUNT microprogram runs after the first SKIP,
-// PS2RT_CAPTURE_GS=FILE[:SKIP[:COUNT]] writes COUNT ops of the GS stream after the first SKIP (the snapshot is taken at the start of the
-// batch that reaches SKIP). The `ps2-replay` tool reads them.
+// A run captures with `game_run --capture-vu1 SECONDS RUNS FILE` and `--capture-gs SECONDS OPS FILE` (Vif1::start_capture and
+// Gs::start_capture): from that moment of the program's time, that many microprogram runs or GS ops are written (the GS snapshot is
+// taken at the start of the first batch after it). The `ps2-replay` tool reads them.
 #pragma once
 
 #include <cstdint>
@@ -101,13 +101,6 @@ public:
 
 private:
   std::FILE* f_ = nullptr;
-};
-
-// Parses "FILE[:SKIP[:COUNT]]" (COUNT 0 or absent: no limit).
-struct CaptureSpec {
-  std::string path;
-  std::uint64_t skip = 0, count = 0;
-  bool parse(const char* env);
 };
 
 }  // namespace replay

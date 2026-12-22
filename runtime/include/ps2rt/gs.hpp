@@ -9,6 +9,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <memory>
+
+#include "ps2rt/gs_backend.hpp"
 
 namespace ps2rt {
 
@@ -45,6 +48,9 @@ public:
   // that queues the rest of the stream for another thread applies these at once, in stream order, so what the EE sees does not
   // depend on how far the drawing has got. Does not take the drawing lock.
   void write_event(u8 reg, u64 value);
+  // Writes the ops from the next batch on (at most `max_ops`, 0: until the end) with a snapshot of the GS before them to `path`, for
+  // replay checks (replay.hpp). False when the file cannot be created.
+  bool start_capture(const std::string& path, std::uint64_t max_ops);
   // How many threads draw the triangles of a batch: -1 the host's share (default), 0 none: every primitive is drawn the moment it
   // is kicked, on the calling thread. The picture is the same either way (tests draw random scenes both ways and compare memory).
   void set_raster_threads(int n);
@@ -56,6 +62,18 @@ public:
   // reads and writes it through these (addition to the interface).
   u32 q() const;
   void set_q(u32 bits);
+
+  // The backend that draws (see gs_backend.hpp); null selects the software rasterizer. Set before anything is drawn.
+  void set_backend(std::unique_ptr<GsBackend> backend);
+  GsBackend* backend() const;
+  // Primitives the backend refused and the software rasterizer drew instead.
+  std::uint64_t backend_fallbacks() const;
+  // Sends everything this Gs is given to `other` as well (which has a backend of its own and local memory of its own, `compare` then
+  // measures how far the two pictures are apart): the host backend as a shadow of the reference. Not owned; set before any drawing.
+  void set_shadow(Gs* other);
+  // Compares the frame and depth buffers the primitives so far drew into against the shadow's (both brought up to date first) and
+  // returns a report: per buffer, how many bytes are equal, within 2, within 8, further off.
+  std::string compare_shadow();
 
   // Privileged registers; `offset` is the address minus 0x12000000 (PMODE 0x0000, SMODE1 0x0010, SMODE2 0x0020, SRFSH 0x0030, SYNCH1
   // 0x0040, SYNCH2 0x0050, SYNCV 0x0060, DISPFB1 0x0070, DISPLAY1 0x0080, DISPFB2 0x0090, DISPLAY2 0x00A0, EXTBUF 0x00B0, EXTDATA
@@ -90,8 +108,10 @@ public:
   void save_state(std::vector<u8>& out);
   bool load_state(const u8* data, std::size_t bytes);
 
-  // Local memory. Sprites drawn in bulk are queued and run in parallel; asking for the memory finishes them first.
+  // Local memory. Sprites drawn in bulk are queued and run in parallel; asking for the memory finishes them first. vram() is for code
+  // that may write it (tests): a backend that keeps pictures elsewhere writes them back and forgets them. vram_view() only reads.
   u8* vram();
+  const u8* vram_view();
   static constexpr std::size_t kVramSize = 4u << 20;
 
   struct Impl;
@@ -106,6 +126,7 @@ private:
   Impl* impl_;
   struct Capture;
   Capture* cap_ = nullptr;  // PS2RT_CAPTURE_GS
+  Gs* shadow_ = nullptr;
 public:
   ~Gs();
   Gs(const Gs&) = delete;
