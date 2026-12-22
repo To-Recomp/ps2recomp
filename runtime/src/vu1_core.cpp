@@ -122,9 +122,7 @@ void Core::commit(const Pending& pd) {
 // The lower instructions that make up most of a program (loads, stores, the loop counter and its branches), written as lower() has
 // them, without its set-up for the rest. Everything else goes to lower().
 inline void Core::lower_fast(u32 raw) {
-  static const bool old_lower = std::getenv("PS2RT_VU1_OLD_LOWER") != nullptr;
   const u32 op = raw >> 25;
-  if (old_lower && op != 0 && op != 1 && op != 8 && op != 0x28 && op != 0x29) { lower(raw); return; }
   const unsigned ft = (raw >> 16) & 31, fs = (raw >> 11) & 31, it = ft & 15, is = fs & 15;
   const s32 imm11 = static_cast<s32>(raw << 21) >> 21;
   switch (op) {

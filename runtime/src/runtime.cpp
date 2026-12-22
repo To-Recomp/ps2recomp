@@ -150,8 +150,10 @@ thread_local u64 slice_serial = 0;
 std::atomic<unsigned long long> spin_skipped_polls{0};
 
 void spin_check(Cpu& c, u32 site) {
-  static const bool off = std::getenv("PS2RT_NO_SPIN") != nullptr;
-  if (off) return;
+  // Off unless PS2RT_SPIN is set: in the US scripted run it leaves the picture and every hash up to 392 s as they were but changes the
+  // hash of main memory at 400 s (cause not found), so it is not the default.
+  static const bool on = std::getenv("PS2RT_SPIN") != nullptr;
+  if (!on) return;
   SpinState& s = spin_tl;
   const unsigned char* base = reinterpret_cast<const unsigned char*>(&c.r);
   const std::size_t n = static_cast<std::size_t>(reinterpret_cast<const unsigned char*>(&c.vu) - base);

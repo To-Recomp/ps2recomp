@@ -1,5 +1,6 @@
 // spin_poll: a loop that can only wait is charged for the rest of its time slice in one step, exactly as if every pass had run.
 #include <cstdio>
+#include <cstdlib>
 
 #include "ps2rt/runtime.hpp"
 
@@ -32,6 +33,11 @@ long wait_loop(Cpu& c, bool fast, int device_cost) {
 void nop_fn(Cpu&) {}
 
 int main() {
+#ifdef _WIN32
+  _putenv("PS2RT_SPIN=1");
+#else
+  setenv("PS2RT_SPIN", "1", 1);
+#endif
   hooks().preempt = on_preempt;
   static const FuncEntry table[] = {{0x100000, nop_fn}};
   register_functions(table, 1);
