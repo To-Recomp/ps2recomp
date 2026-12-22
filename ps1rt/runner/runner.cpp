@@ -26,7 +26,7 @@ struct Press { u64 frame; u16 mask; u64 hold; };
 
 struct Options {
   std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram, hash_log, title = "PlayStation";
-  u64 frames = 0, shot_every = 0;
+  u64 frames = 0, shot_every = 0, shot_from = 0;
   bool realtime = false, window = true, trace = false, interpret = false;
   u32 cpi = 0;
   std::vector<Press> presses;
@@ -77,6 +77,8 @@ bool parse(int argc, char** argv, Options& o) {
       if (c == std::string::npos) return false;
       o.shot_every = std::strtoull(s.substr(0, c).c_str(), nullptr, 10);
       o.shot_prefix = s.substr(c + 1);
+    } else if (a == "--shot-from" && i + 1 < argc) {
+      o.shot_from = std::strtoull(argv[++i], nullptr, 10);
     } else if (a == "--press" && (v = next())) {
       Press p;
       if (!parse_press(v, p)) {
@@ -223,7 +225,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
       std::fprintf(hash_file, "%llu video=%016llx audio=%016llx cycles=%llu pc_ra=%08x\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(vh),
                    static_cast<unsigned long long>(fnv1a(reinterpret_cast<const u8*>(audio.data()), audio.size() * 2)), static_cast<unsigned long long>(m.cpu.cycles), m.cpu.r[31]);
     }
-    if (o.shot_every && f % o.shot_every == 0) m.gpu.save_png(o.shot_prefix + std::to_string(f) + ".png");
+    if (o.shot_every && f >= o.shot_from && f % o.shot_every == 0) m.gpu.save_png(o.shot_prefix + std::to_string(f) + ".png");
     if (o.realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(f * 1000000 / 60));
     if (o.frames && f >= o.frames) {
       if (!o.shot.empty() && !m.gpu.save_png(o.shot)) std::fprintf(stderr, "cannot write %s\n", o.shot.c_str());
