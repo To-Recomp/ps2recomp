@@ -119,6 +119,7 @@ void SdlFrontend::run(const std::atomic<bool>& stop) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
       if (e.type == SDL_QUIT || (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE)) return;
+      if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F9) swap_requested = true;
     }
     // Pad state: held keys and controller buttons (active low).
     u16 pad = 0xffff;

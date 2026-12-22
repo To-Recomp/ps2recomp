@@ -24,6 +24,9 @@ public:
   // Shows pictures and handles input until the window is closed or `stop` is set. Main thread only.
   void run(const std::atomic<bool>& stop);
 
+  // Set by the F9 key (a disc swap request); the game thread takes it with exchange(false).
+  std::atomic<bool> swap_requested{false};
+
   // The pad bit (0 = select ... 15 = square, as Sio::set_pad) of a key name or controller button name; -1 when unmapped.
   static int pad_bit_for_name(const std::string& name);
 

@@ -95,7 +95,9 @@ struct Cdrom::Impl {
   u64 drop_gen = 0;
 
   // ---- drive ----
-  bool motor = false, seek_err = false, id_err = false, shell = false;
+  bool motor = false, seek_err = false, id_err = false, shell = false, disc_absent = false;
+  u64 spin_done = 0;  // a disc just inserted: until this cycle the motor is still spinning up (status without the motor bit, disc commands fail)
+  bool spinning() const { return now < spin_done; }
   bool seeking = false;
   Act act = Act::Idle;
   u8 mode = 0, filter_file = 0, filter_chan = 0;
@@ -137,7 +139,7 @@ struct Cdrom::Impl {
 
   u8 stat() const {
     u8 s = 0;
-    if (motor) s |= kStatMotor;
+    if (motor && !spinning()) s |= kStatMotor;
     if (seek_err) s |= kStatSeekErr;
     if (id_err) s |= kStatIdErr;
     if (shell) s |= kStatShell;
@@ -527,12 +529,12 @@ struct Cdrom::Impl {
     const bool needs_disc = (cmd >= 0x02 && cmd <= 0x09) || (cmd >= 0x0b && cmd <= 0x0d) || (cmd >= 0x10 && cmd <= 0x16) || cmd == 0x1b ||
                             cmd == 0x1d;
     if (cmd <= 0x1e && cmd != 0x00 && cmd != 0x17 && cmd != 0x18 && !params_ok(cmd, np)) return first(err(0x20));
-    if (needs_disc && !disc.opened()) return first(err(0x80));
+    if (needs_disc && (!disc.opened() || spinning())) return first(err(0x80));
 
     switch (cmd) {
       case 0x01:  // Getstat / Nop
         first(mk(3, {stat()}));
-        shell = false;
+        if (!disc_absent) shell = false;  // the bit stays set while the lid is open
         return;
 
       case 0x02: {  // Setloc
@@ -988,6 +990,35 @@ bool Cdrom::open(const std::string& path, std::string* error) {
   if (!d.disc.open(path, error)) return false;
   d.reset_state();
   d.motor = true;  // the boot ROM has spun the disc up and read its table of contents before a game runs
+  d.pos = d.last_pos = d.disc.tracks().front().index1;
+  d.detect_region();
+  return true;
+}
+
+void Cdrom::open_lid() {
+  Impl& d = *impl_;
+  d.reset_state();
+  d.spin_done = 0;
+  d.disc.close();
+  d.motor = false;
+  d.shell = true;
+  d.disc_absent = true;
+  d.region = 0;
+}
+
+bool Cdrom::close_lid(const std::string& path, std::string* error) {
+  Impl& d = *impl_;
+  d.reset_state();
+  d.disc_absent = false;
+  if (!d.disc.open(path, error)) {
+    d.motor = false;
+    d.shell = true;
+    d.disc_absent = true;
+    return false;
+  }
+  d.motor = true;
+  d.shell = true;  // cleared by the next Getstat
+  d.spin_done = d.now + 60000000;  // about 1.8 s: a game that waits for the motor to stop and start again (Tales of Eternia) sees it
   d.pos = d.last_pos = d.disc.tracks().front().index1;
   d.detect_region();
   return true;

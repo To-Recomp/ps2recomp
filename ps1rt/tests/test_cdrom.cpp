@@ -551,6 +551,55 @@ void test_iso() {
 
 }  // namespace
 
+// A disc change: with the lid open commands that need a disc fail and Getstat reports the shell bit; closing it with an image reads that
+// image and reports the shell bit once (the bit the games test to notice a swap).
+void test_disc_swap() {
+  Machine m;
+  g_m = &m;
+  g_cyc = 100000;
+  CHECK(m.cdrom.open(g_dir + "/t.cue"));
+  u8 sec[2048];
+  CHECK(m.cdrom.read_user_sectors(7, 1, sec) && sec[0] == static_cast<u8>(49));
+
+  m.cdrom.open_lid();
+  CHECK(!m.cdrom.has_disc());
+  command(0x01);  // Getstat with the lid open: shell bit, motor stopped
+  wait_int(0x20000);
+  Got g = take();
+  CHECK(g.irq == 3 && g.r == std::vector<u8>({0x10}));
+  command(0x01);  // still open: the bit stays
+  wait_int(0x20000);
+  CHECK(take().r == std::vector<u8>({0x10}));
+  command(0x13);  // GetTN needs a disc
+  wait_int(0x20000);
+  g = take();
+  CHECK(g.irq == 5 && g.r.size() == 2 && (g.r[0] & 0x01) && g.r[1] == 0x80);
+
+  CHECK(!m.cdrom.close_lid(g_dir + "/missing.cue"));
+  CHECK(m.cdrom.close_lid(g_dir + "/t.cue"));
+  CHECK(m.cdrom.has_disc() && m.cdrom.disc_region() == 'I');
+  command(0x01);
+  wait_int(0x20000);
+  g = take();
+  CHECK(g.irq == 3 && g.r == std::vector<u8>({0x10}));  // spinning up: no motor bit yet, shell opened since the last Getstat
+  command(0x01);
+  wait_int(0x20000);
+  CHECK(take().r == std::vector<u8>({0x00}));  // reported once
+  command(0x13);  // not ready while the disc spins up
+  wait_int(0x20000);
+  g = take();
+  CHECK(g.irq == 5 && g.r.size() == 2 && g.r[1] == 0x80);
+  advance(70000000, 100000);
+  command(0x01);
+  wait_int(0x20000);
+  CHECK(take().r == std::vector<u8>({0x02}));
+  command(0x13);
+  wait_int(0x20000);
+  g = take();
+  CHECK(g.irq == 3 && g.r == std::vector<u8>({0x02, 0x01, 0x02}));
+  CHECK(m.cdrom.read_user_sectors(7, 1, sec) && sec[5] == static_cast<u8>(54));
+}
+
 int main() {
   namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() / ("ps1rt_cdrom_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -564,6 +613,7 @@ int main() {
   test_xa();
   test_cdda();
   test_iso();
+  test_disc_swap();
   fs::remove_all(dir, ec);
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

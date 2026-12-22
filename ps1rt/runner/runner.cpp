@@ -40,6 +40,8 @@ struct Options {
   std::vector<Hist> pc_hists;  // --pc-hist FRAME:COUNT:PATH
   std::vector<ShotAt> shots_at;
   std::vector<ShotAt> ram_at;  // --dump-ram-at FRAME:PATH
+  std::vector<ShotAt> swaps;   // --swap-disc FRAME:IMAGE: open the lid at FRAME, close it with IMAGE 3 seconds later
+  std::vector<std::string> next_discs;  // --next-disc IMAGE: the discs F9 puts in, in order
 };
 
 int button_bit(const std::string& n) {
@@ -88,6 +90,13 @@ bool parse(int argc, char** argv, Options& o) {
       o.shot_prefix = s.substr(c + 1);
     } else if (a == "--shot-from" && i + 1 < argc) {
       o.shot_from = std::strtoull(argv[++i], nullptr, 10);
+    } else if (a == "--swap-disc" && (v = next())) {
+      const std::string t = v;
+      const auto c = t.find(':');
+      if (c == std::string::npos) return false;
+      o.swaps.push_back({std::strtoull(t.substr(0, c).c_str(), nullptr, 10), t.substr(c + 1)});
+    } else if (a == "--next-disc" && (v = next())) {
+      o.next_discs.push_back(v);
     } else if (a == "--press" && (v = next())) {
       Press p;
       if (!parse_press(v, p)) {
@@ -144,7 +153,7 @@ bool parse(int argc, char** argv, Options& o) {
     }
   }
   if (o.disc.empty()) {
-    std::fputs("usage: <game> --disc IMAGE.cue [--exe NAME] [--memcard-a P] [--memcard-b P] [--frames N] [--shot PNG] [--shot-every N:PREFIX]\n"
+    std::fputs("usage: <game> --disc IMAGE.cue [--exe NAME] [--memcard-a P] [--memcard-b P] [--frames N] [--shot PNG] [--shot-every N:PREFIX] [--swap-disc FRAME:IMAGE] [--next-disc IMAGE]\n"
                "              [--press FRAME:BUTTONS:HOLD]... [--poke FRAME:ADDR:VALUE[:BYTES]]... [--shot-at FRAME:PNG]... [--dump-ram-at FRAME:PATH]... [--realtime]\n", stderr);
     return false;
   }
@@ -239,10 +248,30 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     std::fprintf(stderr, "cannot write %s\n", o.hash_log.c_str());
     return 1;
   }
+  // Disc changes: the lid opens, and closes with the new image 180 frames later (the player takes a few seconds as well).
+  u64 lid_closes_at = 0;
+  std::string lid_path;
+  std::size_t next_disc = 0;
+  auto change_disc = [&](u64 f, const std::string& path) {
+    std::fprintf(stderr, "[frame %llu] disc change: lid open, then %s\n", static_cast<unsigned long long>(f), path.c_str());
+    m.cdrom.open_lid();
+    lid_closes_at = f + 180;
+    lid_path = path;
+  };
   m.on_event = [&] {
     const u64 f = m.gpu.frames();
     if (f == last_frame) return;
     last_frame = f;
+    for (const ShotAt& sw : o.swaps)
+      if (sw.frame == f && !lid_closes_at) change_disc(f, sw.path);
+#ifdef PS1RT_SDL
+    if (window && window->swap_requested.exchange(false) && !lid_closes_at && next_disc < o.next_discs.size()) change_disc(f, o.next_discs[next_disc++]);
+#endif
+    if (lid_closes_at && f >= lid_closes_at) {
+      lid_closes_at = 0;
+      std::string e2;
+      if (!m.cdrom.close_lid(lid_path, &e2)) std::fprintf(stderr, "[frame %llu] disc change failed: %s\n", static_cast<unsigned long long>(f), e2.c_str());
+    }
     u16 held = 0;
     for (const Press& p : o.presses) if (f >= p.frame && f < p.frame + p.hold) held |= p.mask;
     if (o.trace)
