@@ -301,7 +301,8 @@ private:
   void destroy(Surf* s);
   void upload_pages(Surf& s, int px0, int py0, int px1, int py1);
   void writeback_range(Surf& s, u64 lo, u64 hi);
-  void acquire(Surf& s);
+  void acquire(Surf& s, int px0, int py0, int px1, int py1);
+  void acquire_all(Surf& s) { acquire(s, 0, 0, s.ppr - 1, s.prows - 1); }
   GLuint texture(const GsDraw& d, bool* feedback);
   void decode_texture(const GsDraw& d, std::vector<u32>& out);
   void flush_batch();
@@ -330,6 +331,7 @@ private:
   Surf* cur_z_ = nullptr;
   GLuint cur_tex_ = 0;
   std::vector<HVtx> verts_;
+  std::vector<Surf*> others_;
   std::vector<u32> scratch_pix_;
   std::vector<float> scratch_z_;
 
@@ -512,32 +514,40 @@ static inline int surf_page(const Surf& s, u32 mp) {
   return static_cast<int>(rel);
 }
 
-// Brings the surface's pages that local memory has newer data for up to date, after the other surfaces' newer pages over the same
-// memory have been written back.
-void GlBackend::acquire(Surf& s) {
+// Brings pages (px0..px1, py0..py1) of the surface up to date for use: pages another surface over the same memory holds newer data
+// for are written back and become stale here, stale pages are read from local memory.
+void GlBackend::acquire(Surf& s, int px0, int py0, int px1, int py1) {
+  px0 = std::max(px0, 0); py0 = std::max(py0, 0);
+  px1 = std::min(px1, s.ppr - 1); py1 = std::min(py1, s.prows - 1);
+  if (px1 < px0 || py1 < py0) return;
+  std::vector<Surf*>& others = others_;
+  others.clear();
   for (auto& up : surfs_) {
     Surf* o = up.get();
-    if (o == &s || o->ndirty == 0 || !(o->lo < s.hi && s.lo < o->hi)) continue;
-    const int before = o->ndirty;
-    wb_why_ = "another surface over some of the same memory";
-    writeback_range(*o, s.lo, s.hi);
-    if (o->ndirty != before) {  // memory changed under pages of this surface that overlap: they are stale here
-      for (int p = 0; p < s.ppr * s.prows; ++p) {
-        const u64 b = static_cast<u64>(s.page0 + static_cast<u32>(p)) * 8192;
-        if (b < o->hi && o->lo < b + 8192 && !(s.st[static_cast<std::size_t>(p)] & 2)) {
-          if (s.st[static_cast<std::size_t>(p)] & 1) continue;  // newer here: this surface is the one that counts for the page
-          s.st[static_cast<std::size_t>(p)] |= 2;
-          ++s.nstale;
+    if (o != &s && o->ndirty && o->lo < s.hi && s.lo < o->hi) others.push_back(o);
+  }
+  if (!others.empty()) {
+    for (int py = py0; py <= py1; ++py)
+      for (int px = px0; px <= px1; ++px) {
+        const int pi = py * s.ppr + px;
+        const u32 mp = s.page0 + static_cast<u32>(pi);
+        for (Surf* o : others) {
+          if (o->ndirty == 0) continue;
+          const int op = surf_page(*o, mp);
+          if (op < 0 || !(o->st[static_cast<std::size_t>(op)] & 1)) continue;
+          wb_why_ = "another surface over some of the same memory";
+          writeback_range(*o, static_cast<u64>(mp) * 8192, static_cast<u64>(mp) * 8192 + 8192);
+          u8& b = s.st[static_cast<std::size_t>(pi)];
+          if (!(b & 1) && !(b & 2)) { b |= 2; ++s.nstale; }
         }
       }
-    }
   }
   if (s.nstale == 0) return;
-  for (int py = 0; py < s.prows; ++py)
-    for (int px = 0; px < s.ppr;) {
+  for (int py = py0; py <= py1; ++py)
+    for (int px = px0; px <= px1;) {
       if (!(s.st[static_cast<std::size_t>(py * s.ppr + px)] & 2)) { ++px; continue; }
       int e = px;
-      while (e + 1 < s.ppr && (s.st[static_cast<std::size_t>(py * s.ppr + e + 1)] & 2)) ++e;
+      while (e + 1 <= px1 && (s.st[static_cast<std::size_t>(py * s.ppr + e + 1)] & 2)) ++e;
       upload_pages(s, px, py, e, py);
       for (int k = px; k <= e; ++k) {
         s.st[static_cast<std::size_t>(py * s.ppr + k)] &= static_cast<u8>(~2);
@@ -590,24 +600,42 @@ void GlBackend::writeback_range(Surf& s, u64 lo, u64 hi) {
         if (!s.depth) {
           scratch_pix_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
           gl_->ReadPixels(x0, y0, w, h, RGBA, UNSIGNED_BYTE, scratch_pix_.data());
+          const gsmem::Fmt& fm = gsmem::fmt_of(s.psm);
           for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
               const u32 p = scratch_pix_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
-              u32 raw;
-              if (s.psm == gsmem::kCT32) raw = p;
-              else if (s.psm == gsmem::kCT24) raw = p & 0xFFFFFFu;
-              else raw = ((p & 0xFF) >> 3) | ((((p >> 8) & 0xFF) >> 3) << 5) | ((((p >> 16) & 0xFF) >> 3) << 10) | ((p >> 31) << 15);
-              gsmem::write_pixel(vram_, s.psm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y), raw);
+              const u32 idx = gsmem::index_of(fm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y));
+              if (s.psm == gsmem::kCT32) {
+                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &p, 4);
+              } else if (s.psm == gsmem::kCT24) {  // the top byte of the word stays
+                u32 old = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
+                old = (old & 0xFF000000u) | (p & 0xFFFFFFu);
+                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &old, 4);
+              } else {
+                const std::uint16_t raw = static_cast<std::uint16_t>(((p & 0xFF) >> 3) | ((((p >> 8) & 0xFF) >> 3) << 5) | ((((p >> 16) & 0xFF) >> 3) << 10) | ((p >> 31) << 15));
+                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 2, &raw, 2);
+              }
             }
         } else {
           scratch_z_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
           gl_->ReadPixels(x0, y0, w, h, DEPTH_COMPONENT, FLOAT, scratch_z_.data());
+          const gsmem::Fmt& fm = gsmem::fmt_of(s.psm);
           for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) {
               const double zf = scratch_z_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
               const double zz = std::floor(zf * zscale + 0.5);
               const u32 raw = zz <= 0 ? 0u : (zz >= zscale ? static_cast<u32>(zscale) : static_cast<u32>(zz));
-              gsmem::write_pixel(vram_, s.psm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y), raw);
+              const u32 idx = gsmem::index_of(fm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y));
+              if (z16) {
+                const std::uint16_t r16 = static_cast<std::uint16_t>(raw);
+                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 2, &r16, 2);
+              } else if (s.psm == gsmem::kZ24) {
+                u32 old = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
+                old = (old & 0xFF000000u) | (raw & 0xFFFFFFu);
+                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &old, 4);
+              } else {
+                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &raw, 4);
+              }
             }
         }
       }
@@ -700,7 +728,7 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
       Surf* s = up.get();
       if (!s->depth && s->psm == gsmem::kCT32 && s->bp == d.tbp && s->bw == d.tbw && max_col < s->w && max_row < s->h) {
         if (s == cur_c_) { *feedback = true; return 0; }
-        acquire(*s);
+        acquire_all(*s);
         ++n_tex_surf_;
         return s->tex;
       }
@@ -709,6 +737,15 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
   u64 lo, hi;
   gs_page_range(*d.tfmt, d.tbp, d.tbw, 0, th - 1, lo, hi);
   wb_why_ = "texture decoded from memory";
+  if (std::getenv("PS2RT_GL_DEBUG")) {
+    static int shown = 0;
+    for (auto& up : surfs_)
+      if (up->ndirty && up->lo < hi && lo < up->hi && shown < 14) {
+        ++shown;
+        std::fprintf(stderr, "[gs-gl] texture psm %02x bp %u bw %u %dx%d wrap %d,%d region %d-%d,%d-%d overlaps dirty surface %s psm %02x bp %u bw %u %dx%d\n", d.tpsm, d.tbp, d.tbw, d.tw, d.th, d.wms, d.wmt, d.minu, d.maxu, d.minv, d.maxv,
+                     up->depth ? "depth" : "colour", up->psm, up->bp, up->bw, up->w, up->h);
+      }
+  }
   sync_dirty(lo, hi);
   const bool indexed = d.tpsm == gsmem::kT8 || d.tpsm == gsmem::kT4 || d.tpsm == gsmem::kT8H || d.tpsm == gsmem::kT4HL || d.tpsm == gsmem::kT4HH;
   TexKey key;
@@ -883,8 +920,6 @@ bool GlBackend::draw(const GsDraw& d, const GsVtx* v, int n) {
     // the depth buffer may have replaced the colour surface when they overlap (a frame that aliases its own depth buffer)
     cur_c_ = find_surface(false, d.fpsm, d.fbp, d.fbw);
     if (!cur_c_) return refuse("frame and depth buffer overlap");
-    acquire(*cur_c_);
-    if (cur_z_) acquire(*cur_z_);
     cur_tex_ = 0;
     if (d.tme) {
       bool feedback = false;
@@ -919,33 +954,25 @@ bool GlBackend::draw(const GsDraw& d, const GsVtx* v, int n) {
   };
   auto px = [&](const GsVtx& a) { return static_cast<float>(static_cast<double>(static_cast<std::int64_t>(a.x) - d.ofx) / 16.0); };
   auto py = [&](const GsVtx& a) { return static_cast<float>(static_cast<double>(static_cast<std::int64_t>(a.y) - d.ofy) / 16.0); };
+  // The pixels the primitive can change: its box inside the scissor. The surfaces are brought up to date for them before it is queued.
   float xmin, xmax, ymin, ymax;
   if (n == 3) {
-    for (int i = 0; i < 3; ++i) {
-      float t0, t1, t2;
-      tc(tmp[i], t0, t1, t2, false);
-      verts_.push_back(mk(tmp[i], tmp[2], px(tmp[i]), py(tmp[i]), t0, t1, t2));
-    }
-    xmin = std::min({verts_[verts_.size() - 1].x, verts_[verts_.size() - 2].x, verts_[verts_.size() - 3].x});
-    xmax = std::max({verts_[verts_.size() - 1].x, verts_[verts_.size() - 2].x, verts_[verts_.size() - 3].x});
-    ymin = std::min({verts_[verts_.size() - 1].y, verts_[verts_.size() - 2].y, verts_[verts_.size() - 3].y});
-    ymax = std::max({verts_[verts_.size() - 1].y, verts_[verts_.size() - 2].y, verts_[verts_.size() - 3].y});
-  } else {  // sprite: corners of the box, colour, fog and depth from the second vertex
-    const GsVtx &a = tmp[0], &b = tmp[1];
-    const float x0 = px(a), y0 = py(a), x1 = px(b), y1 = py(b);
-    float ua, va, wa, ub, vb, wb;
-    tc(a, ua, va, wa, true);
-    tc(b, ub, vb, wb, true);
-    const HVtx c00 = mk(b, b, x0, y0, ua, va, wa), c10 = mk(b, b, x1, y0, ub, va, wa), c01 = mk(b, b, x0, y1, ua, vb, wa), c11 = mk(b, b, x1, y1, ub, vb, wb);
-    verts_.push_back(c00); verts_.push_back(c10); verts_.push_back(c01);
-    verts_.push_back(c10); verts_.push_back(c11); verts_.push_back(c01);
-    xmin = std::min(x0, x1); xmax = std::max(x0, x1); ymin = std::min(y0, y1); ymax = std::max(y0, y1);
+    xmin = std::min({px(tmp[0]), px(tmp[1]), px(tmp[2])}); xmax = std::max({px(tmp[0]), px(tmp[1]), px(tmp[2])});
+    ymin = std::min({py(tmp[0]), py(tmp[1]), py(tmp[2])}); ymax = std::max({py(tmp[0]), py(tmp[1]), py(tmp[2])});
+  } else {
+    xmin = std::min(px(tmp[0]), px(tmp[1])); xmax = std::max(px(tmp[0]), px(tmp[1]));
+    ymin = std::min(py(tmp[0]), py(tmp[1])); ymax = std::max(py(tmp[0]), py(tmp[1]));
   }
-  // What the draw may change: rows of the primitive inside the scissor.
   const int ya = std::max(d.sy0, static_cast<int>(std::floor(ymin))), yb = std::min(d.sy1, static_cast<int>(std::ceil(ymax)));
   const int xa = std::max(d.sx0, static_cast<int>(std::floor(xmin))), xb = std::min(d.sx1, static_cast<int>(std::ceil(xmax)));
   if (yb >= ya && xb >= xa) {
     Surf* targets[2] = {cur_c_, cur_z_};
+    for (Surf* s : targets) {
+      if (!s) continue;
+      acquire(*s, std::max(0, xa) >> s->pw_sh, std::max(0, ya) >> s->ph_sh, std::min(s->w - 1, xb) >> s->pw_sh, std::min(s->h - 1, yb) >> s->ph_sh);
+    }
+    have_cur_ = true;  // a write-back flushed the batch: the state of the next vertices is the same
+    cur_ = d;
     for (Surf* s : targets) {
       if (!s) continue;
       const int px0 = std::max(0, xa) >> s->pw_sh, px1 = std::min(s->w - 1, xb) >> s->pw_sh;
@@ -958,6 +985,24 @@ bool GlBackend::draw(const GsDraw& d, const GsVtx* v, int n) {
           page_ver_[(s->page0 + static_cast<u32>(py * s->ppr + px)) % kPages] = epoch_;
         }
     }
+  } else {
+    return true;  // nothing of it is inside the scissor
+  }
+  if (n == 3) {
+    for (int i = 0; i < 3; ++i) {
+      float t0, t1, t2;
+      tc(tmp[i], t0, t1, t2, false);
+      verts_.push_back(mk(tmp[i], tmp[2], px(tmp[i]), py(tmp[i]), t0, t1, t2));
+    }
+  } else {  // sprite: corners of the box, colour, fog and depth from the second vertex
+    const GsVtx &a = tmp[0], &b = tmp[1];
+    const float x0 = px(a), y0 = py(a), x1 = px(b), y1 = py(b);
+    float ua, va, wa, ub, vb, wb;
+    tc(a, ua, va, wa, true);
+    tc(b, ub, vb, wb, true);
+    const HVtx c00 = mk(b, b, x0, y0, ua, va, wa), c10 = mk(b, b, x1, y0, ub, va, wa), c01 = mk(b, b, x0, y1, ua, vb, wa), c11 = mk(b, b, x1, y1, ub, vb, wb);
+    verts_.push_back(c00); verts_.push_back(c10); verts_.push_back(c01);
+    verts_.push_back(c10); verts_.push_back(c11); verts_.push_back(c01);
   }
   if (verts_.size() > 3 * 4096 || shader_blend(d)) flush_batch();
   return true;

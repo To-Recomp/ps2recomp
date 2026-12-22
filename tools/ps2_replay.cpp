@@ -83,8 +83,9 @@ int run_vu1(const std::string& file, std::uint64_t limit, int times) {
       all = replay::fnv(all, &sink.h, 8);
       ++runs;
     }
-    std::printf("vu1: %llu runs, %llu differ from the record, results %016llx, %.3f s in the VU1\n", static_cast<unsigned long long>(runs),
-                static_cast<unsigned long long>(bad), static_cast<unsigned long long>(all), busy);
+    std::printf("vu1: %llu runs, %llu differ from the record, results %016llx, %.3f s in the VU1, %llu VU cycles (%.2f ns each)\n", static_cast<unsigned long long>(runs),
+                static_cast<unsigned long long>(bad), static_cast<unsigned long long>(all), busy, static_cast<unsigned long long>(core->cycle),
+                core->cycle ? busy * 1e9 / static_cast<double>(core->cycle) : 0.0);
     bad_total += static_cast<int>(bad);
   }
   return bad_total ? 1 : 0;
