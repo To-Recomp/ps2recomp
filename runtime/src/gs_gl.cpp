@@ -44,7 +44,7 @@ const char kVertexShader[] = R"(#version 330 core
 layout(location = 0) in vec4 a0;   // x, y (pixels), z (0..1), fog
 layout(location = 1) in vec4 a1;   // r, g, b, a (0..255)
 layout(location = 2) in vec3 a2;   // u, v, 1 (texels) or s, t, q
-layout(std140) uniform Params { ivec4 p0, p1, p2, p3, p4, p5, p6; vec4 f0, f1; };
+layout(std140) uniform Params { ivec4 p0, p1, p2, p3, p4, p5, p6, p7, p8; vec4 f0, f1; };
 out vec4 v_col; flat out vec4 v_colf; out vec3 v_tc; out float v_fog; flat out float v_fogf; out float v_z;
 void main() {
   gl_Position = vec4(a0.x / f0.x * 2.0 - 1.0, a0.y / f0.y * 2.0 - 1.0, 0.0, 1.0);
@@ -60,11 +60,14 @@ layout(std140) uniform Params {
   ivec4 p3;  // tw, th, wms, wmt
   ivec4 p4;  // minu, maxu, minv, maxv
   ivec4 p5;  // mag_lin, min_lin, filt_differs, lcm
-  ivec4 p6;  // lod_l, fmode (0 CT32, 1 CT24, 2 CT16), iip, depth written
+  ivec4 p6;  // lod_l, fmode (0 CT32, 1 CT24, 2 CT16), iip, blend in the shader
+  ivec4 p7;  // ba, bb, bc, bd
+  ivec4 p8;  // fix, pabe, colclamp, 0
   vec4 f0;   // target width, height, 0, lod_k
   vec4 f1;
 };
 uniform sampler2D u_tex;
+uniform sampler2D u_dst;
 in vec4 v_col; flat in vec4 v_colf; in vec3 v_tc; in float v_fog; flat in float v_fogf; in float v_z;
 layout(location = 0, index = 0) out vec4 o_col;
 layout(location = 0, index = 1) out vec4 o_src1;
@@ -145,6 +148,20 @@ void main() {
   }
   float src_a = float(a) / 128.0;
   int ao = a | (p2.w << 7);
+  if (p6.w == 2) {  // the GS's blend equation on the colour already in the frame (a copy of it is bound to u_dst)
+    ivec4 cd = ivec4(texelFetch(u_dst, ivec2(gl_FragCoord.xy), 0) * 255.0 + 0.5);
+    int ad = p6.y == 0 ? cd.a : (p6.y == 1 ? 128 : (cd.a >= 128 ? 128 : 0));
+    if (!(p8.y != 0 && (a & 0x80) == 0)) {
+      ivec3 cs = ivec3(r, g, b), cdv = cd.rgb;
+      int C = p7.z == 0 ? a : (p7.z == 1 ? ad : p8.x);
+      ivec3 A = p7.x == 0 ? cs : (p7.x == 1 ? cdv : ivec3(0));
+      ivec3 B = p7.y == 0 ? cs : (p7.y == 1 ? cdv : ivec3(0));
+      ivec3 D = p7.w == 0 ? cs : (p7.w == 1 ? cdv : ivec3(0));
+      ivec3 res = (((A - B) * C) >> 7) + D;
+      res = p8.z != 0 ? clamp(res, 0, 255) : (res & 255);
+      r = res.r; g = res.g; b = res.b;
+    }
+  }
   if (p6.y == 1) ao = 128;
   else if (p6.y == 2) { r = (r >> 3) << 3; g = (g >> 3) << 3; b = (b >> 3) << 3; ao = ((a >> 7) | p2.w) * 128; }
   o_col = vec4(float(r), float(g), float(b), float(min(ao, 255))) / 255.0;
@@ -153,6 +170,16 @@ void main() {
 }
 )";
 
+bool blend_supported(const GsDraw& d);
+// The blend the fixed-function path cannot do exactly: it is computed in the shader against a copy of the frame.
+inline bool shader_blend(const GsDraw& d) {
+  if (!d.abe) return false;
+  if (d.pabe || !d.colclamp) return true;
+  if (d.bc == 1 && d.fpsm != gsmem::kCT24) return true;
+  if (d.bc == 2 && d.fix > 128) return true;
+  return !blend_supported(d);
+}
+
 struct HVtx {
   float x, y, z, fog, r, g, b, a, t0, t1, t2;
 };
@@ -160,7 +187,7 @@ static_assert(sizeof(HVtx) == 44);
 
 // std140 block, see the shaders.
 struct Params {
-  std::int32_t p[7][4];
+  std::int32_t p[9][4];
   float f0[4], f1[4];
 };
 
@@ -187,9 +214,13 @@ struct Surf {
   u32 bp = 0, bw = 0;
   int w = 0, h = 0;
   GLuint tex = 0;
-  bool dirty = false;
-  int dx0 = 0, dy0 = 0, dx1 = -1, dy1 = -1;
-  u64 lo = 0, hi = 0;
+  u64 lo = 0, hi = 0;  // the bytes of local memory the rows 0..h-1 occupy
+  // Per page (8 KiB: pw x ph pixels, `ppr` pages to a row of pages): bit 0 the host picture is newer than local memory, bit 1 local
+  // memory is newer than the host picture.
+  int pw_sh = 5, ph_sh = 5, ppr = 1, prows = 1;
+  u32 page0 = 0;  // bp / 32: the memory page of page (0, 0)
+  std::vector<u8> st;
+  int ndirty = 0, nstale = 0;
 };
 
 class GlBackend final : public GsBackend {
@@ -268,8 +299,9 @@ private:
     return nullptr;
   }
   void destroy(Surf* s);
-  void upload(Surf& s);
-  void writeback(Surf& s);
+  void upload_pages(Surf& s, int px0, int py0, int px1, int py1);
+  void writeback_range(Surf& s, u64 lo, u64 hi);
+  void acquire(Surf& s);
   GLuint texture(const GsDraw& d, bool* feedback);
   void decode_texture(const GsDraw& d, std::vector<u32>& out);
   void flush_batch();
@@ -298,14 +330,22 @@ private:
   Surf* cur_z_ = nullptr;
   GLuint cur_tex_ = 0;
   std::vector<HVtx> verts_;
+  std::vector<u32> scratch_pix_;
+  std::vector<float> scratch_z_;
 
   // CLUT hash cache.
   u64 clut_gen_seen_ = ~0ull;
   u64 clut_hash_ = 0;
 
   // statistics
+  GLuint scratch_ = 0;
+  int scratch_w_ = 0, scratch_h_ = 0;
+  u64 n_shader_blends_ = 0;
   u64 n_draws_ = 0, n_batches_ = 0, n_tex_up_ = 0, n_tex_hit_ = 0, n_surf_new_ = 0, n_writebacks_ = 0, n_lost_ = 0, n_tex_surf_ = 0;
   std::map<std::string, u64> refused_;
+  std::map<std::string, u64> wb_cause_;
+  u64 wb_pixels_ = 0;
+  const char* wb_why_ = "?";
 };
 
 bool GlBackend::build_program(std::string* why) {
@@ -346,6 +386,7 @@ bool GlBackend::build_program(std::string* why) {
   gl_->DeleteShader(fs);
   gl_->UseProgram(prog_);
   gl_->Uniform1i(gl_->GetUniformLocation(prog_, "u_tex"), 0);
+  gl_->Uniform1i(gl_->GetUniformLocation(prog_, "u_dst"), 1);
   gl_->UniformBlockBinding(prog_, gl_->GetUniformBlockIndex(prog_, "Params"), 0);
   return true;
 }
@@ -364,22 +405,26 @@ void GlBackend::bump(u64 lo, u64 hi) {
 // Surfaces
 
 void GlBackend::destroy(Surf* s) {
-  if (s->dirty) ++n_lost_;
+  n_lost_ += static_cast<u64>(s->ndirty);
   gl_->DeleteTextures(1, &s->tex);
   for (auto it = surfs_.begin(); it != surfs_.end(); ++it)
     if (it->get() == s) { surfs_.erase(it); break; }
 }
 
-void GlBackend::upload(Surf& s) {
+// The pixels of page (px, py) of the surface, read from local memory (rows or columns beyond the surface are left out).
+void GlBackend::upload_pages(Surf& s, int px0, int py0, int px1, int py1) {
   const gsmem::Fmt& f = gsmem::fmt_of(s.psm);
-  const int w = s.w, h = s.h;
+  const int x0 = px0 << s.pw_sh, y0 = py0 << s.ph_sh;
+  const int x1 = std::min(s.w, (px1 + 1) << s.pw_sh), y1 = std::min(s.h, (py1 + 1) << s.ph_sh);
+  const int w = x1 - x0, h = y1 - y0;
+  if (w <= 0 || h <= 0) return;
   gl_->BindTexture(TEXTURE_2D, s.tex);
   if (!s.depth) {
-    std::vector<u32> buf(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+    scratch_pix_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
     for (int y = 0; y < h; ++y) {
-      u32* row = &buf[static_cast<std::size_t>(y) * static_cast<std::size_t>(w)];
+      u32* row = &scratch_pix_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w)];
       for (int x = 0; x < w; ++x) {
-        const u32 idx = gsmem::index_of(f, s.bp, s.bw, static_cast<u32>(x), static_cast<u32>(y));
+        const u32 idx = gsmem::index_of(f, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y));
         if (s.psm == gsmem::kCT32) row[x] = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
         else if (s.psm == gsmem::kCT24) row[x] = (rd32(vram_ + static_cast<std::size_t>(idx) * 4) & 0xFFFFFFu) | 0x80000000u;
         else {
@@ -388,19 +433,19 @@ void GlBackend::upload(Surf& s) {
         }
       }
     }
-    gl_->TexSubImage2D(TEXTURE_2D, 0, 0, 0, w, h, RGBA, UNSIGNED_BYTE, buf.data());
+    gl_->TexSubImage2D(TEXTURE_2D, 0, x0, y0, w, h, RGBA, UNSIGNED_BYTE, scratch_pix_.data());
   } else {
-    std::vector<float> buf(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+    scratch_z_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
     const bool z16 = s.psm == gsmem::kZ16 || s.psm == gsmem::kZ16S;
     const double scale = z16 ? 1.0 / 65535.0 : (s.psm == gsmem::kZ24 ? 1.0 / 16777215.0 : 1.0 / 4294967295.0);
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
-        const u32 idx = gsmem::index_of(f, s.bp, s.bw, static_cast<u32>(x), static_cast<u32>(y));
+        const u32 idx = gsmem::index_of(f, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y));
         u32 raw = z16 ? rd16(vram_ + static_cast<std::size_t>(idx) * 2) : rd32(vram_ + static_cast<std::size_t>(idx) * 4);
         if (s.psm == gsmem::kZ24) raw &= 0xFFFFFFu;
-        buf[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] = static_cast<float>(static_cast<double>(raw) * scale);
+        scratch_z_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] = static_cast<float>(static_cast<double>(raw) * scale);
       }
-    gl_->TexSubImage2D(TEXTURE_2D, 0, 0, 0, w, h, DEPTH_COMPONENT, FLOAT, buf.data());
+    gl_->TexSubImage2D(TEXTURE_2D, 0, x0, y0, w, h, DEPTH_COMPONENT, FLOAT, scratch_z_.data());
   }
 }
 
@@ -410,7 +455,8 @@ Surf* GlBackend::surface(bool depth, int psm, u32 bp, u32 bw, int rows) {
     if (s->depth == depth && s->psm == psm && s->bp == bp && s->bw == bw) {
       if (s->h >= rows) return s;
       // taller than it was: written back and made again from memory (rare once the scissor settles)
-      if (s->dirty) writeback(*s);
+      wb_why_ = "surface grown";
+      writeback_range(*s, 0, kVram);
       destroy(s);
       break;
     }
@@ -418,10 +464,13 @@ Surf* GlBackend::surface(bool depth, int psm, u32 bp, u32 bw, int rows) {
   const gsmem::Fmt& f = gsmem::fmt_of(psm);
   u64 lo, hi;
   gs_page_range(f, bp, bw, 0, rows - 1, lo, hi);
+  // A surface of another shape over the same memory (a whole page or more) is written back and forgotten; partial aliasing is
+  // handled page by page (acquire).
   for (std::size_t i = 0; i < surfs_.size();) {
     Surf* o = surfs_[i].get();
-    if (o->lo < hi && lo < o->hi) {
-      if (o->dirty) writeback(*o);
+    if (o->lo < hi && lo < o->hi && o->bp == bp && (o->psm != psm || o->depth != depth || o->bw != bw)) {
+      wb_why_ = "another surface over the same memory";
+      writeback_range(*o, 0, kVram);
       destroy(o);
       i = 0;
     } else {
@@ -437,6 +486,12 @@ Surf* GlBackend::surface(bool depth, int psm, u32 bp, u32 bw, int rows) {
   s->h = rows;
   s->lo = lo;
   s->hi = hi;
+  s->pw_sh = f.pw_sh;
+  s->ph_sh = f.ph_sh;
+  s->ppr = static_cast<int>(bw);
+  s->prows = (rows + (1 << f.ph_sh) - 1) >> f.ph_sh;
+  s->page0 = bp / 32;
+  s->st.assign(static_cast<std::size_t>(s->ppr) * static_cast<std::size_t>(s->prows), 0);
   gl_->GenTextures(1, &s->tex);
   gl_->BindTexture(TEXTURE_2D, s->tex);
   gl_->TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST);
@@ -444,56 +499,125 @@ Surf* GlBackend::surface(bool depth, int psm, u32 bp, u32 bw, int rows) {
   gl_->TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE);
   gl_->TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE);
   gl_->TexImage2D(TEXTURE_2D, 0, depth ? DEPTH_COMPONENT32F : RGBA8, s->w, s->h, 0, depth ? DEPTH_COMPONENT : RGBA, depth ? FLOAT : UNSIGNED_BYTE, nullptr);
-  upload(*s);
+  upload_pages(*s, 0, 0, s->ppr - 1, s->prows - 1);
   ++n_surf_new_;
   surfs_.push_back(std::move(s));
   return surfs_.back().get();
 }
 
-void GlBackend::writeback(Surf& s) {
-  if (!s.dirty) return;
+// The page of local memory page number `mp` (8 KiB) as a page of the surface, or -1.
+static inline int surf_page(const Surf& s, u32 mp) {
+  const u32 rel = mp - s.page0;
+  if (mp < s.page0 || rel >= static_cast<u32>(s.ppr) * static_cast<u32>(s.prows)) return -1;
+  return static_cast<int>(rel);
+}
+
+// Brings the surface's pages that local memory has newer data for up to date, after the other surfaces' newer pages over the same
+// memory have been written back.
+void GlBackend::acquire(Surf& s) {
+  for (auto& up : surfs_) {
+    Surf* o = up.get();
+    if (o == &s || o->ndirty == 0 || !(o->lo < s.hi && s.lo < o->hi)) continue;
+    const int before = o->ndirty;
+    wb_why_ = "another surface over some of the same memory";
+    writeback_range(*o, s.lo, s.hi);
+    if (o->ndirty != before) {  // memory changed under pages of this surface that overlap: they are stale here
+      for (int p = 0; p < s.ppr * s.prows; ++p) {
+        const u64 b = static_cast<u64>(s.page0 + static_cast<u32>(p)) * 8192;
+        if (b < o->hi && o->lo < b + 8192 && !(s.st[static_cast<std::size_t>(p)] & 2)) {
+          if (s.st[static_cast<std::size_t>(p)] & 1) continue;  // newer here: this surface is the one that counts for the page
+          s.st[static_cast<std::size_t>(p)] |= 2;
+          ++s.nstale;
+        }
+      }
+    }
+  }
+  if (s.nstale == 0) return;
+  for (int py = 0; py < s.prows; ++py)
+    for (int px = 0; px < s.ppr;) {
+      if (!(s.st[static_cast<std::size_t>(py * s.ppr + px)] & 2)) { ++px; continue; }
+      int e = px;
+      while (e + 1 < s.ppr && (s.st[static_cast<std::size_t>(py * s.ppr + e + 1)] & 2)) ++e;
+      upload_pages(s, px, py, e, py);
+      for (int k = px; k <= e; ++k) {
+        s.st[static_cast<std::size_t>(py * s.ppr + k)] &= static_cast<u8>(~2);
+        --s.nstale;
+      }
+      px = e + 1;
+    }
+}
+
+// Writes the dirty pages of the surface that touch bytes [lo, hi) of local memory back to it.
+void GlBackend::writeback_range(Surf& s, u64 lo, u64 hi) {
+  if (s.ndirty == 0) return;
   flush_batch();
-  s.dirty = false;
-  const int x0 = std::max(s.dx0, 0), y0 = std::max(s.dy0, 0), x1 = std::min(s.dx1, s.w - 1), y1 = std::min(s.dy1, s.h - 1);
-  if (x1 < x0 || y1 < y0) return;
-  ++n_writebacks_;
-  const int w = x1 - x0 + 1, h = y1 - y0 + 1;
-  const gsmem::Fmt& f = gsmem::fmt_of(s.psm);
-  (void)f;
+  ++wb_cause_[wb_why_];
   gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
   gl_->Disable(SCISSOR_TEST);
   if (!s.depth) {
     gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, 0, 0);
     gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, s.tex, 0);
     gl_->ReadBuffer(COLOR_ATTACHMENT0);
-    std::vector<u32> buf(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
-    gl_->ReadPixels(x0, y0, w, h, RGBA, UNSIGNED_BYTE, buf.data());
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        const u32 p = buf[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
-        u32 raw;
-        if (s.psm == gsmem::kCT32) raw = p;
-        else if (s.psm == gsmem::kCT24) raw = p & 0xFFFFFFu;
-        else raw = ((p & 0xFF) >> 3) | ((((p >> 8) & 0xFF) >> 3) << 5) | ((((p >> 16) & 0xFF) >> 3) << 10) | ((p >> 31) << 15);
-        gsmem::write_pixel(vram_, s.psm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y), raw);
-      }
   } else {
     const GLenum none = NONE_;
     gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0);
     gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, s.tex, 0);
     gl_->DrawBuffers(1, &none);
     gl_->ReadBuffer(NONE_);
-    std::vector<float> buf(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
-    gl_->ReadPixels(x0, y0, w, h, DEPTH_COMPONENT, FLOAT, buf.data());
-    const bool z16 = s.psm == gsmem::kZ16 || s.psm == gsmem::kZ16S;
-    const double scale = z16 ? 65535.0 : (s.psm == gsmem::kZ24 ? 16777215.0 : 4294967295.0);
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        const double zf = buf[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
-        const double zz = std::floor(zf * scale + 0.5);
-        const u32 raw = zz <= 0 ? 0u : (zz >= scale ? static_cast<u32>(scale) : static_cast<u32>(zz));
-        gsmem::write_pixel(vram_, s.psm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y), raw);
+  }
+  const bool z16 = s.psm == gsmem::kZ16 || s.psm == gsmem::kZ16S;
+  const double zscale = z16 ? 65535.0 : (s.psm == gsmem::kZ24 ? 16777215.0 : 4294967295.0);
+  for (int py = 0; py < s.prows; ++py)
+    for (int px = 0; px < s.ppr;) {
+      const int pi = py * s.ppr + px;
+      const u64 mb = static_cast<u64>(s.page0 + static_cast<u32>(pi)) * 8192;
+      const bool want = (s.st[static_cast<std::size_t>(pi)] & 1) && mb < hi && lo < mb + 8192;
+      if (!want) { ++px; continue; }
+      int e = px;  // a run of such pages in this row of pages: one read
+      for (;;) {
+        if (e + 1 >= s.ppr) break;
+        const int qi = pi + (e + 1 - px);
+        const u64 qb = static_cast<u64>(s.page0 + static_cast<u32>(qi)) * 8192;
+        if (!((s.st[static_cast<std::size_t>(qi)] & 1) && qb < hi && lo < qb + 8192)) break;
+        ++e;
       }
+      const int x0 = px << s.pw_sh, y0 = py << s.ph_sh;
+      const int x1 = std::min(s.w, (e + 1) << s.pw_sh), y1 = std::min(s.h, (py + 1) << s.ph_sh);
+      const int w = x1 - x0, h = y1 - y0;
+      if (w > 0 && h > 0) {
+        ++n_writebacks_;
+        wb_pixels_ += static_cast<u64>(w) * static_cast<u64>(h);
+        if (!s.depth) {
+          scratch_pix_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+          gl_->ReadPixels(x0, y0, w, h, RGBA, UNSIGNED_BYTE, scratch_pix_.data());
+          for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+              const u32 p = scratch_pix_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
+              u32 raw;
+              if (s.psm == gsmem::kCT32) raw = p;
+              else if (s.psm == gsmem::kCT24) raw = p & 0xFFFFFFu;
+              else raw = ((p & 0xFF) >> 3) | ((((p >> 8) & 0xFF) >> 3) << 5) | ((((p >> 16) & 0xFF) >> 3) << 10) | ((p >> 31) << 15);
+              gsmem::write_pixel(vram_, s.psm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y), raw);
+            }
+        } else {
+          scratch_z_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+          gl_->ReadPixels(x0, y0, w, h, DEPTH_COMPONENT, FLOAT, scratch_z_.data());
+          for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+              const double zf = scratch_z_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
+              const double zz = std::floor(zf * zscale + 0.5);
+              const u32 raw = zz <= 0 ? 0u : (zz >= zscale ? static_cast<u32>(zscale) : static_cast<u32>(zz));
+              gsmem::write_pixel(vram_, s.psm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y), raw);
+            }
+        }
+      }
+      for (int k = px; k <= e; ++k) {
+        s.st[static_cast<std::size_t>(py * s.ppr + k)] &= static_cast<u8>(~1);
+        --s.ndirty;
+      }
+      px = e + 1;
+    }
+  if (s.depth) {
     const GLenum back = COLOR_ATTACHMENT0;
     gl_->DrawBuffers(1, &back);
   }
@@ -502,24 +626,30 @@ void GlBackend::writeback(Surf& s) {
 
 void GlBackend::sync_dirty(u64 lo, u64 hi) {
   for (auto& up : surfs_)
-    if (up->dirty && up->lo < hi && lo < up->hi) writeback(*up);
+    if (up->ndirty && up->lo < hi && lo < up->hi) writeback_range(*up, lo, hi);
 }
 
 void GlBackend::read_memory(u32 lo, u32 hi) {
   flush_batch();
+  wb_why_ = "read by the software rasterizer, a transfer or the display";
   sync_dirty(lo, hi);
 }
 
+// Local memory [lo, hi) changed: the surfaces' pages over it are out of date (and any newer data they held there is gone).
 void GlBackend::write_memory(u32 lo, u32 hi) {
   flush_batch();
   bump(lo, hi);
-  for (std::size_t i = 0; i < surfs_.size();) {
-    Surf* o = surfs_[i].get();
-    if (o->lo < hi && lo < o->hi) {
-      destroy(o);
-      i = 0;
-    } else {
-      ++i;
+  for (auto& up : surfs_) {
+    Surf& s = *up;
+    if (!(s.lo < hi && lo < s.hi)) continue;
+    const u32 m0 = lo / 8192, m1 = (hi + 8191) / 8192;
+    for (u32 mp = std::max(m0, s.page0); mp < m1; ++mp) {
+      const int pi = surf_page(s, mp);
+      if (pi < 0) { if (mp >= s.page0 + static_cast<u32>(s.ppr * s.prows)) break; continue; }
+      u8& b = s.st[static_cast<std::size_t>(pi)];
+      if (b & 1) { --s.ndirty; ++n_lost_; }
+      if (!(b & 2)) ++s.nstale;
+      b = 2;
     }
   }
 }
@@ -563,12 +693,14 @@ void GlBackend::decode_texture(const GsDraw& d, std::vector<u32>& out) {
 GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
   *feedback = false;
   const int th = (d.wmt == 3 || d.wms == 3) ? 1024 : d.th;
-  // A host surface of the same geometry is the texture itself.
+  // A host surface of the same geometry is the texture itself (the texels the wrap modes can reach must lie inside it).
+  const int max_col = d.wms == 2 ? d.maxu : (d.wms <= 1 ? d.tw - 1 : 1023), max_row = d.wmt == 2 ? d.maxv : (d.wmt <= 1 ? d.th - 1 : 1023);
   if (d.tpsm == gsmem::kCT32) {
     for (auto& up : surfs_) {
       Surf* s = up.get();
-      if (!s->depth && s->psm == gsmem::kCT32 && s->bp == d.tbp && s->bw == d.tbw && d.tw <= s->w && d.th <= s->h) {
+      if (!s->depth && s->psm == gsmem::kCT32 && s->bp == d.tbp && s->bw == d.tbw && max_col < s->w && max_row < s->h) {
         if (s == cur_c_) { *feedback = true; return 0; }
+        acquire(*s);
         ++n_tex_surf_;
         return s->tex;
       }
@@ -576,6 +708,7 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
   }
   u64 lo, hi;
   gs_page_range(*d.tfmt, d.tbp, d.tbw, 0, th - 1, lo, hi);
+  wb_why_ = "texture decoded from memory";
   sync_dirty(lo, hi);
   const bool indexed = d.tpsm == gsmem::kT8 || d.tpsm == gsmem::kT4 || d.tpsm == gsmem::kT8H || d.tpsm == gsmem::kT4HL || d.tpsm == gsmem::kT4HH;
   TexKey key;
@@ -635,7 +768,7 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
 // Drawing
 
 void GlBackend::apply_blend(const GsDraw& d, bool abe) {
-  if (!abe) {
+  if (!abe || shader_blend(d)) {
     gl_->Disable(BLEND);
     return;
   }
@@ -681,14 +814,37 @@ bool blend_supported(const GsDraw& d) {
   return in_set(ks, ms) && in_set(kd, md);
 }
 
+// Two draws that need the same host state (the primitive type and the key, which counts register writes, do not matter: games rewrite
+// registers with the values they already hold). The CLUT counts only for indexed textures, by contents.
+bool same_state(const GsDraw& a, const GsDraw& b) {
+#define SAME(f) (a.f == b.f)
+  if (!(SAME(iip) && SAME(tme) && SAME(fge) && SAME(abe) && SAME(fst) && SAME(sx0) && SAME(sx1) && SAME(sy0) && SAME(sy1) && SAME(ofx) && SAME(ofy) &&
+        SAME(fpsm) && SAME(fbp) && SAME(fbw) && SAME(fbmsk) && SAME(fba) && SAME(zpsm) && SAME(ztst) && SAME(zbp) && SAME(zmsk) && SAME(ate) && SAME(atst) &&
+        SAME(afail) && SAME(aref) && SAME(date) && SAME(ba) && SAME(bb) && SAME(bc) && SAME(bd) && SAME(fix) && SAME(pabe) && SAME(colclamp) && SAME(fogr) &&
+        SAME(fogg) && SAME(fogb) && SAME(dthe)))
+    return false;
+  if (!a.tme) return true;
+  if (!(SAME(tpsm) && SAME(tbp) && SAME(tbw) && SAME(csa) && SAME(tw) && SAME(th) && SAME(tcc) && SAME(tfx) && SAME(wms) && SAME(wmt) && SAME(minu) &&
+        SAME(maxu) && SAME(minv) && SAME(maxv) && SAME(mag_lin) && SAME(min_lin) && SAME(lcm) && SAME(lod_l) && SAME(lod_k) && SAME(ta0) && SAME(ta1) && SAME(aem)))
+    return false;
+#undef SAME
+  const bool indexed = a.tpsm == gsmem::kT8 || a.tpsm == gsmem::kT4 || a.tpsm == gsmem::kT8H || a.tpsm == gsmem::kT4HL || a.tpsm == gsmem::kT4HH;
+  if (!indexed || a.clut_gen == b.clut_gen) return true;
+  return std::memcmp(a.clut, b.clut, 512 * sizeof(u32)) == 0;
+}
+
 bool GlBackend::draw(const GsDraw& d, const GsVtx* v, int n) {
   ++n_draws_;
   if (d.type < 3 && d.type != 6) return refuse("point or line");
   if (d.date) return refuse("destination alpha test");
-  if (d.pabe && d.abe) return refuse("PABE");
-  if (!d.colclamp) return refuse("wrapping colour clamp");
   if (d.dthe) return refuse("dithering");
-  if (d.ate && d.afail != 0 && d.atst != 1) return refuse("alpha test fail mode");
+  if (d.ate && d.afail != 0 && d.atst != 1) {
+    // FB_ONLY with a blend whose result a failing pixel (alpha 0) leaves unchanged: the pixel is dropped. Only its alpha channel (FBA)
+    // would differ.
+    const bool fails_only_at_zero = (d.atst == 5 && d.aref == 1) || (d.atst == 6 && d.aref == 0) || (d.atst == 7 && d.aref == 0);
+    const bool neutral = d.abe && d.bc == 0 && d.bd == 1 && d.ba != 1 && d.bb != 0;
+    if (!(d.afail == 1 && fails_only_at_zero && neutral && !d.pabe)) return refuse("alpha test fail mode");
+  }
   if (d.fbw == 0 || d.fbw > 32) return refuse("frame width");
   const bool f16 = d.fbits == 16;
   const u32 m = d.fbmsk;
@@ -697,36 +853,43 @@ bool GlBackend::draw(const GsDraw& d, const GsVtx* v, int n) {
     const u32 byte = (m >> (8 * c)) & 0xFF;
     if (byte != 0 && byte != 0xFF) return refuse("partial frame mask");
   }
-  if (d.abe) {
-    if (!blend_supported(d)) return refuse("blend equation");
-    if (d.bc == 1 && d.fpsm != gsmem::kCT24) return refuse("blend with destination alpha");
-    if (d.bc == 2 && d.fix > 128) return refuse("fixed alpha above 128");
-  }
   if (d.tme) {
     if (d.tw > 1024 || d.th > 1024) return refuse("texture size");
     if (d.tbw == 0) return refuse("texture width");
   }
   const bool use_z = d.ztst >= 2 || d.ztst == 0 || !d.zmsk;
-  const int maxy = std::min(std::max(d.sy1, 0), 2047) + 1;
-  const int rows_c = std::min(2048, (maxy + 63) & ~63);
+  // Rows of the frame this primitive reaches (inside the scissor), in steps of 64: a surface is made as tall as what is drawn, not as
+  // the scissor allows (games leave it at the largest value).
+  int ymax_i = -1;
+  for (int i = 0; i < n; ++i) ymax_i = std::max(ymax_i, static_cast<int>(((static_cast<std::int64_t>(v[i].y) - d.ofy) >> 4) + 1));
+  const int need = std::min(std::min(std::max(d.sy1, 0), 2047) + 1, std::max(ymax_i + 1, 1));
+  const int rows_c = std::min(2048, (need + 31) & ~31);
 
-  if (have_cur_ && d.key == cur_key_) {
+  if (have_cur_ && (d.key == cur_key_ || same_state(d, cur_)) && cur_c_->h >= rows_c && (!cur_z_ || cur_z_->h >= rows_c)) {
     // same state: surfaces and texture are as they were
+    cur_key_ = d.key;
   } else {
     flush_batch();
     cur_ = d;
     cur_key_ = d.key;
-    cur_c_ = surface(false, d.fpsm, d.fbp, d.fbw, rows_c);
-    cur_z_ = use_z ? surface(true, d.zpsm, d.zbp, d.fbw, rows_c) : nullptr;
-    // the depth buffer may have destroyed the colour surface when they overlap (a frame that aliases its own depth buffer)
+    // never shorter than before: a taller surface replaces a shorter one once
+    int rc = rows_c;
+    if (Surf* old = find_surface(false, d.fpsm, d.fbp, d.fbw)) rc = std::max(rc, old->h);
+    int rz = rows_c;
+    if (use_z) if (Surf* old = find_surface(true, d.zpsm, d.zbp, d.fbw)) rz = std::max(rz, old->h);
+    const int rows = std::max(rc, rz);
+    cur_c_ = surface(false, d.fpsm, d.fbp, d.fbw, rows);
+    cur_z_ = use_z ? surface(true, d.zpsm, d.zbp, d.fbw, rows) : nullptr;
+    // the depth buffer may have replaced the colour surface when they overlap (a frame that aliases its own depth buffer)
     cur_c_ = find_surface(false, d.fpsm, d.fbp, d.fbw);
     if (!cur_c_) return refuse("frame and depth buffer overlap");
+    acquire(*cur_c_);
+    if (cur_z_) acquire(*cur_z_);
     cur_tex_ = 0;
     if (d.tme) {
       bool feedback = false;
       cur_tex_ = texture(d, &feedback);
       if (feedback) return refuse("texture is the frame being drawn");
-      // texture() may have written back surfaces but never destroys the targets
     }
     have_cur_ = true;
   }
@@ -785,14 +948,18 @@ bool GlBackend::draw(const GsDraw& d, const GsVtx* v, int n) {
     Surf* targets[2] = {cur_c_, cur_z_};
     for (Surf* s : targets) {
       if (!s) continue;
-      if (!s->dirty) { s->dx0 = xa; s->dy0 = ya; s->dx1 = xb; s->dy1 = yb; s->dirty = true; }
-      else { s->dx0 = std::min(s->dx0, xa); s->dy0 = std::min(s->dy0, ya); s->dx1 = std::max(s->dx1, xb); s->dy1 = std::max(s->dy1, yb); }
-      u64 lo, hi;
-      gs_page_range(gsmem::fmt_of(s->psm), s->bp, s->bw, ya, yb, lo, hi);
-      bump(lo, hi);
+      const int px0 = std::max(0, xa) >> s->pw_sh, px1 = std::min(s->w - 1, xb) >> s->pw_sh;
+      const int py0 = std::max(0, ya) >> s->ph_sh, py1 = std::min(s->h - 1, yb) >> s->ph_sh;
+      ++epoch_;
+      for (int py = py0; py <= py1; ++py)
+        for (int px = px0; px <= px1; ++px) {
+          u8& b = s->st[static_cast<std::size_t>(py * s->ppr + px)];
+          if (!(b & 1)) { b |= 1; ++s->ndirty; }
+          page_ver_[(s->page0 + static_cast<u32>(py * s->ppr + px)) % kPages] = epoch_;
+        }
     }
   }
-  if (verts_.size() > 3 * 4096) flush_batch();
+  if (verts_.size() > 3 * 4096 || shader_blend(d)) flush_batch();
   return true;
 }
 
@@ -839,13 +1006,15 @@ void GlBackend::flush_batch() {
   Params p;
   std::memset(&p, 0, sizeof p);
   const int fmode = d.fpsm == gsmem::kCT32 ? 0 : (d.fpsm == gsmem::kCT24 ? 1 : 2);
-  const std::int32_t pv[7][4] = {{d.tme, d.fst, d.tfx, d.tcc},
+  const std::int32_t pv[9][4] = {{d.tme, d.fst, d.tfx, d.tcc},
                                  {d.fge, d.ate, d.atst, static_cast<std::int32_t>(d.aref)},
                                  {d.fogr, d.fogg, d.fogb, static_cast<std::int32_t>(d.fba)},
                                  {d.tw, d.th, d.wms, d.wmt},
                                  {d.minu, d.maxu, d.minv, d.maxv},
                                  {d.mag_lin, d.min_lin, d.filt_differs, d.lcm},
-                                 {d.lod_l, fmode, d.iip, z != nullptr}};
+                                 {d.lod_l, fmode, d.iip, shader_blend(d) ? 2 : 0},
+                                 {d.ba, d.bb, d.bc, d.bd},
+                                 {d.fix, d.pabe, d.colclamp, 0}};
   std::memcpy(p.p, pv, sizeof pv);
   p.f0[0] = static_cast<float>(c->w);
   p.f0[1] = static_cast<float>(c->h);
@@ -855,6 +1024,31 @@ void GlBackend::flush_batch() {
   if (d.tme) {
     gl_->ActiveTexture(TEXTURE0);
     gl_->BindTexture(TEXTURE_2D, cur_tex_);
+  }
+  if (shader_blend(d)) {
+    // the pixels the batch (one primitive) can touch, copied before it draws
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (const HVtx& hv : verts_) { x0 = std::min(x0, hv.x); y0 = std::min(y0, hv.y); x1 = std::max(x1, hv.x); y1 = std::max(y1, hv.y); }
+    const int bx0 = std::max(sx, static_cast<int>(std::floor(x0))), by0 = std::max(sy, static_cast<int>(std::floor(y0)));
+    const int bx1 = std::min(sx + sw - 1, static_cast<int>(std::ceil(x1))), by1 = std::min(sy + sh - 1, static_cast<int>(std::ceil(y1)));
+    if (scratch_w_ < c->w || scratch_h_ < c->h) {
+      if (!scratch_) gl_->GenTextures(1, &scratch_);
+      scratch_w_ = std::max(scratch_w_, c->w);
+      scratch_h_ = std::max(scratch_h_, c->h);
+      gl_->ActiveTexture(TEXTURE0 + 1);
+      gl_->BindTexture(TEXTURE_2D, scratch_);
+      gl_->TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST);
+      gl_->TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST);
+      gl_->TexImage2D(TEXTURE_2D, 0, RGBA8, scratch_w_, scratch_h_, 0, RGBA, UNSIGNED_BYTE, nullptr);
+    }
+    gl_->ActiveTexture(TEXTURE0 + 1);
+    gl_->BindTexture(TEXTURE_2D, scratch_);
+    if (bx1 >= bx0 && by1 >= by0) {
+      gl_->ReadBuffer(COLOR_ATTACHMENT0);
+      gl_->CopyTexSubImage2D(TEXTURE_2D, 0, bx0, by0, bx0, by0, bx1 - bx0 + 1, by1 - by0 + 1);
+    }
+    gl_->ActiveTexture(TEXTURE0);
+    ++n_shader_blends_;
   }
   gl_->BindBuffer(ARRAY_BUFFER, vbo_);
   gl_->BufferData(ARRAY_BUFFER, static_cast<GLsizeiptr>(verts_.size() * sizeof(HVtx)), verts_.data(), STREAM_DRAW);
@@ -870,11 +1064,18 @@ void GlBackend::flush_batch() {
 std::string GlBackend::stats() const {
   std::string out = "GS gl: " + desc_ + "\n";
   char b[256];
-  std::snprintf(b, sizeof b, "GS gl: %llu primitives, %llu batches, %llu textures decoded, %llu cache hits, %llu textures from surfaces, %llu surfaces made, %llu write-backs, %llu dirty surfaces dropped\n",
-                static_cast<unsigned long long>(n_draws_), static_cast<unsigned long long>(n_batches_), static_cast<unsigned long long>(n_tex_up_),
+  std::snprintf(b, sizeof b, "GS gl: %llu primitives, %llu batches (%llu with the blend in the shader), %llu textures decoded, %llu cache hits, %llu textures from surfaces, %llu surfaces made, %llu write-backs, %llu dirty surfaces dropped\n",
+                static_cast<unsigned long long>(n_draws_), static_cast<unsigned long long>(n_batches_), static_cast<unsigned long long>(n_shader_blends_), static_cast<unsigned long long>(n_tex_up_),
                 static_cast<unsigned long long>(n_tex_hit_), static_cast<unsigned long long>(n_tex_surf_), static_cast<unsigned long long>(n_surf_new_),
                 static_cast<unsigned long long>(n_writebacks_), static_cast<unsigned long long>(n_lost_));
   out += b;
+  for (const auto& up : surfs_) {
+    char sb[200];
+    std::snprintf(sb, sizeof sb, "GS gl: surface %s psm %02x bp %u bw %u %dx%d bytes %llx-%llx\n", up->depth ? "depth" : "colour", up->psm, up->bp, up->bw, up->w, up->h, static_cast<unsigned long long>(up->lo), static_cast<unsigned long long>(up->hi));
+    out += sb;
+  }
+  for (const auto& kv : wb_cause_) out += "GS gl: " + std::to_string(kv.second) + " write-backs: " + kv.first + "\n";
+  out += "GS gl: " + std::to_string(wb_pixels_) + " pixels written back\n";
   for (const auto& kv : refused_) out += "GS gl: refused " + std::to_string(kv.second) + " x " + kv.first + "\n";
   return out;
 }

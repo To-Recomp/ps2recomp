@@ -78,6 +78,7 @@ enum : GLenum {
   X(GLenum, CheckFramebufferStatus, (GLenum))                                                                                     \
   X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*))                                                    \
   X(void, PixelStorei, (GLenum, GLint))                                                                                           \
+  X(void, CopyTexSubImage2D, (GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei))                                    \
   X(void, ReadBuffer, (GLenum))                                                                                                   \
   X(void, DrawBuffers, (GLsizei, const GLenum*))                                                                                  \
   X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum))                          \

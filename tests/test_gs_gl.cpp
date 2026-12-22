@@ -233,6 +233,79 @@ void blending_and_alpha_test() {
   CHECK(r.gl.backend_fallbacks() == 0, "blend scene fell back %llu times", static_cast<unsigned long long>(r.gl.backend_fallbacks()));
 }
 
+// Blends the fixed-function path cannot do: destination alpha as the factor, PABE, the wrapping colour clamp. Computed in the shader
+// with the GS's integer arithmetic: exact.
+void shader_blends() {
+  Rig r;
+  if (!r.ok) return;
+  setup(r);
+  clear(r, 0x60305070);
+  r.reg(0x42, 0 | (1u << 2) | (1u << 4) | (1u << 6));  // (Cs - Cd) * Ad + Cd
+  r.prim(6, ABE);
+  r.rgba(250, 40, 40, 90);
+  r.xyz(50, 50); r.xyz(250, 250);
+  r.reg(0x49, 1);  // PABE: sources with alpha below 0x80 are not blended
+  r.reg(0x42, 0 | (1u << 2) | (0u << 4) | (1u << 6));
+  r.prim(3, ABE | IIP);
+  r.rgba(10, 200, 10, 20); r.xyz(300, 50);
+  r.rgba(10, 200, 10, 200); r.xyz(500, 60);
+  r.rgba(10, 200, 10, 100); r.xyz(350, 250);
+  r.reg(0x49, 0);
+  r.reg(0x46, 0);  // COLCLAMP off: the result wraps
+  r.reg(0x42, 0 | (2u << 2) | (2u << 4) | (2u << 6) | (200ull << 32));  // Cs * FIX (FIX above 128)
+  r.prim(6, ABE);
+  r.rgba(250, 250, 250, 128);
+  r.xyz(100, 300); r.xyz(300, 400);
+  const Diff d = compare(r, 0, 0, 10, 640, 448);
+  CHECK(d.worst == 0, "shader blends: %.5f equal, worst %d", d.eq, d.worst);
+  CHECK(r.gl.backend_fallbacks() == 0, "shader blends fell back %llu times", static_cast<unsigned long long>(r.gl.backend_fallbacks()));
+}
+
+// The scene the title draws most: triangle strips with a T8 texture, alpha test (A >= 1, FB_ONLY on failure), blending, a 16 bit depth
+// buffer (Z16S) and fog.
+void title_state() {
+  Rig r;
+  if (!r.ok) return;
+  r.frame(0, 10, 0);
+  r.reg(0x18, 0);
+  r.scissor(0, 639, 0, 447);
+  r.reg(0x4A, 1);
+  r.reg(0x4E, 140 | (0xAull << 24));  // Z16S
+  r.reg(0x47, 1ull | (5ull << 1) | (1ull << 4) | (1ull << 12) | (1ull << 16) | (2ull << 17));  // ATE GEQUAL 1 FB_ONLY, ZTE GEQUAL
+  r.reg(0x3D, 0x203040);
+  std::mt19937 rng(3);
+  r.reg(0x47, 1ull << 16 | 1ull << 17);
+  r.prim(6, 0);
+  r.rgba(30, 40, 60, 128); r.xyz(0, 0); r.xyz(640, 448);
+  r.reg(0x47, 1ull | (5ull << 1) | (1ull << 4) | (1ull << 12) | (1ull << 16) | (2ull << 17));
+  std::vector<u32> idx(64 * 64 / 4);
+  for (auto& p : idx) p = rng();
+  r.upload(idx, 0x13, 10000, 1, 64, 64);
+  std::vector<u32> pal(256);
+  for (std::size_t i = 0; i < 256; ++i) pal[i] = (i % 5 == 0) ? 0 : ((rng() & 0xFFFFFF) | (0x80u << 24));
+  r.upload(pal, 0, 12000, 1, 16, 16);
+  r.reg(0x06, 10000ull | (1ull << 14) | (0x13ull << 20) | (6ull << 26) | (6ull << 30) | (1ull << 34) | (12000ull << 37) | (1ull << 61));
+  r.reg(0x14, (1ull << 5) | (1ull << 6));
+  r.reg(0x42, 0 | (1u << 2) | (0u << 4) | (1u << 6));
+  for (int i = 0; i < 30; ++i) {
+    r.prim(4, TME | ABE | FGE | IIP);
+    for (int k = 0; k < 4; ++k) {
+      r.rgba(128, 128, 128, 128);
+      r.reg(0x02, 0);  // ST
+      const float s = (rng() % 100) / 100.0f, t = (rng() % 100) / 100.0f;
+      std::uint32_t sb, tb;
+      std::memcpy(&sb, &s, 4);
+      std::memcpy(&tb, &t, 4);
+      r.reg(0x02, sb | (static_cast<u64>(tb) << 32));
+      r.reg(0x0A, static_cast<u64>(rng() % 256) << 56);
+      r.xyz(rng() % 500 + (k & 1) * 80, rng() % 350 + (k >> 1) * 60, rng() % 60000);
+    }
+  }
+  const Diff d = compare(r, 0, 0, 10, 640, 448);
+  CHECK(d.far < 0.01 && d.eq + d.w2 > 0.97, "title state: %.4f equal, %.4f within 2, far %.5f worst %d", d.eq, d.w2, d.far, d.worst);
+  CHECK(r.gl.backend_fallbacks() == 0, "title state fell back %llu times", static_cast<unsigned long long>(r.gl.backend_fallbacks()));
+}
+
 void depth_test() {
   Rig r;
   if (!r.ok) return;
@@ -352,6 +425,8 @@ int main() {
   textured(0, true);
   textured(1, true);
   blending_and_alpha_test();
+  shader_blends();
+  title_state();
   depth_test();
   frame_16bit_and_24bit();
   render_to_texture_and_copy();

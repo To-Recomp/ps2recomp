@@ -2,12 +2,13 @@
 // ps2-replay: runs a capture file (see ps2rt/replay.hpp) through one implementation of the unit it was taken from and prints hashes, so
 // that two implementations (or two builds) can be compared on the same input without the game.
 //
-//   ps2-replay vu1 FILE [--engine interp|xlat] [--limit N] [--times N]
-//       every recorded microprogram run is started again from the recorded machine; the state hash after the run and the hash of
+//   ps2-replay vu1 FILE [--engine fast|ref] [--limit N] [--times N]
+//       (ref: the frozen interpreter of tests/vu1_ref) every recorded microprogram run is started again from the recorded machine; the state hash after the run and the hash of
 //       the packets it sent are compared with the ones the capturing run recorded (they come from the interpreter). Prints the
 //       counts, the wall time and a hash of all results; exit status 1 when a run differs.
-//   ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--times N]
-//       restores the snapshot and runs the ops; prints a hash of local memory every OPS ops and at the end, and the wall time.
+//   ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--times N]
+//       restores the snapshot and runs the ops; prints a hash of local memory every OPS ops and at the end, and the wall time. With
+//       --compare the host backend draws beside the chosen one and the buffers drawn into are compared at the end.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 
 #include "ps2rt/gs.hpp"
 #include "ps2rt/replay.hpp"
+#include "ref_vu1.hpp"
 #include "vu1.hpp"
 
 using namespace ps2rt;
@@ -40,8 +42,8 @@ double now() {
   return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-int do_vu1(const std::string& file, const std::string& engine, std::uint64_t limit, int times) {
-  (void)engine;
+template <class CoreT>
+int run_vu1(const std::string& file, std::uint64_t limit, int times) {
   int bad_total = 0;
   for (int pass = 0; pass < times; ++pass) {
     replay::Vu1Reader rd(file);
@@ -49,7 +51,7 @@ int do_vu1(const std::string& file, const std::string& engine, std::uint64_t lim
       std::fprintf(stderr, "cannot read %s\n", file.c_str());
       return 2;
     }
-    auto core = std::make_unique<vu1::Core>();
+    auto core = std::make_unique<CoreT>();
     HashSink sink;
     core->sink = &sink;
     replay::Vu1Record rec;
@@ -88,7 +90,12 @@ int do_vu1(const std::string& file, const std::string& engine, std::uint64_t lim
   return bad_total ? 1 : 0;
 }
 
-int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int times) {
+int do_vu1(const std::string& file, const std::string& engine, std::uint64_t limit, int times) {
+  if (engine == "ref") return run_vu1<vu1ref::Core>(file, limit, times);
+  return run_vu1<vu1::Core>(file, limit, times);
+}
+
+int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int times, const std::string& backend, bool compare) {
   for (int pass = 0; pass < times; ++pass) {
     replay::GsReader rd(file);
     std::vector<std::uint8_t> vram, state;
@@ -97,11 +104,28 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
       return 2;
     }
     Gs gs;
+    Gs shadow;
     if (threads >= 0) gs.set_raster_threads(threads);
+    std::string why;
+    if (backend == "gl") {
+      auto be = make_gl_backend(gs.vram(), &why);
+      if (!be) { std::fprintf(stderr, "no OpenGL backend: %s\n", why.c_str()); return 2; }
+      gs.set_backend(std::move(be));
+    }
+    if (compare) {
+      auto be = make_gl_backend(shadow.vram(), &why);
+      if (!be) { std::fprintf(stderr, "no OpenGL backend: %s\n", why.c_str()); return 2; }
+      shadow.set_backend(std::move(be));
+      gs.set_shadow(&shadow);
+    }
     std::memcpy(gs.vram(), vram.data(), std::min(vram.size(), Gs::kVramSize));
     if (!gs.load_state(state.data(), state.size())) {
       std::fprintf(stderr, "state does not load\n");
       return 2;
+    }
+    if (compare) {
+      std::memcpy(shadow.vram(), vram.data(), std::min(vram.size(), Gs::kVramSize));
+      shadow.load_state(state.data(), state.size());
     }
     std::vector<Gs::Op> ops;
     std::uint64_t n = 0, next = hash_every;
@@ -116,14 +140,16 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
         n += take;
         if (hash_every && n == next) {
           std::printf("ops %llu: vram %016llx\n", static_cast<unsigned long long>(n),
-                      static_cast<unsigned long long>(replay::fnv(replay::kFnvBasis, gs.vram(), Gs::kVramSize)));
+                      static_cast<unsigned long long>(replay::fnv(replay::kFnvBasis, gs.vram_view(), Gs::kVramSize)));
           next += hash_every;
         }
       }
     }
+    const std::uint64_t h = replay::fnv(replay::kFnvBasis, gs.vram_view(), Gs::kVramSize);
     const double t = now() - t0;
-    std::printf("gs: %llu ops, vram %016llx, %.3f s\n", static_cast<unsigned long long>(n),
-                static_cast<unsigned long long>(replay::fnv(replay::kFnvBasis, gs.vram(), Gs::kVramSize)), t);
+    std::printf("gs: %llu ops, vram %016llx, %.3f s\n", static_cast<unsigned long long>(n), static_cast<unsigned long long>(h), t);
+    std::fputs(gs.stats().c_str(), stdout);
+    if (compare) std::fputs(gs.compare_shadow().c_str(), stdout);
   }
   return 0;
 }
@@ -132,14 +158,15 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fputs("usage: ps2-replay vu1 FILE [--engine interp|xlat] [--limit N] [--times N]\n"
-               "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--times N]\n", stderr);
+    std::fputs("usage: ps2-replay vu1 FILE [--engine fast|ref] [--limit N] [--times N]\n"
+               "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--times N]\n", stderr);
     return 2;
   }
   const std::string mode = argv[1], file = argv[2];
-  std::string engine = "interp", backend = "software";
+  std::string engine = "fast", backend = "software";
   std::uint64_t limit = 0, hash_every = 0;
   int times = 1, threads = -1;
+  bool compare = false;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--engine" && i + 1 < argc) engine = argv[++i];
@@ -147,13 +174,14 @@ int main(int argc, char** argv) {
     else if (a == "--limit" && i + 1 < argc) limit = std::strtoull(argv[++i], nullptr, 0);
     else if (a == "--hash-every" && i + 1 < argc) hash_every = std::strtoull(argv[++i], nullptr, 0);
     else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
+    else if (a == "--compare") compare = true;
     else if (a == "--times" && i + 1 < argc) times = std::atoi(argv[++i]);
     else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
   }
   if (mode == "vu1") return do_vu1(file, engine, limit, times);
   if (mode == "gs") {
-    if (backend != "software") { std::fprintf(stderr, "backend %s is not available in this build\n", backend.c_str()); return 2; }
-    return do_gs(file, hash_every, threads, times);
+    if (backend != "software" && backend != "gl") { std::fprintf(stderr, "backend is software or gl\n"); return 2; }
+    return do_gs(file, hash_every, threads, times, backend, compare);
   }
   std::fputs("mode is vu1 or gs\n", stderr);
   return 2;

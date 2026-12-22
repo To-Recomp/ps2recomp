@@ -154,6 +154,60 @@ inline void Core::lower_fast(u32 raw) {
       if ((branch_vi(it) == branch_vi(is)) == (op == 0x28)) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF);
       return;
     }
+    case 0x04: {  // ILW: the register takes the highest lane the dest field selects
+      const u32 dest = (raw >> 21) & 0xF;
+      const u8* m = data + ((static_cast<u32>(vi[is]) + static_cast<u32>(imm11)) & 0x3FF) * 16;
+      if (dest) {
+        const int k = (dest & 1) ? 3 : ((dest & 2) ? 2 : ((dest & 4) ? 1 : 0));
+        u32 v;
+        std::memcpy(&v, m + 4 * k, 4);
+        if (it) vi[it] = static_cast<u16>(v);
+      }
+      if (it) ialu_ready[it] = cycle + 4;
+      return;
+    }
+    case 0x05: {  // ISW
+      const u32 dest = (raw >> 21) & 0xF;
+      u8* p = data + ((static_cast<u32>(vi[is]) + static_cast<u32>(imm11)) & 0x3FF) * 16;
+      const u32 v = vi[it];
+      for (int k = 0; k < 4; ++k)
+        if ((dest >> (3 - k)) & 1) std::memcpy(p + 4 * k, &v, 4);
+      return;
+    }
+    case 0x09:  // ISUBIU
+      vi_backup(it);
+      if (it) vi[it] = static_cast<u16>(vi[is] - (((raw >> 10) & 0x7800) | (raw & 0x7FF)));
+      return;
+    case 0x20: taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;  // B
+    case 0x2C: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) < 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;   // IBLTZ
+    case 0x2D: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) > 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;   // IBGTZ
+    case 0x2E: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) <= 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;  // IBLEZ
+    case 0x2F: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) >= 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;  // IBGEZ
+    case 0x40: {
+      const unsigned f = raw & 63, fd = (raw >> 6) & 31;
+      switch (f) {
+        case 0x30: vi_backup(fd & 15); if (fd & 15) vi[fd & 15] = static_cast<u16>(vi[is] + vi[it]); return;  // IADD
+        case 0x31: vi_backup(fd & 15); if (fd & 15) vi[fd & 15] = static_cast<u16>(vi[is] - vi[it]); return;  // ISUB
+        case 0x32: vi_backup(it); if (it) vi[it] = static_cast<u16>(vi[is] + (static_cast<s32>(fd << 27) >> 27)); return;  // IADDI
+        case 0x34: vi_backup(fd & 15); if (fd & 15) vi[fd & 15] = static_cast<u16>(vi[is] & vi[it]); return;  // IAND
+        case 0x35: vi_backup(fd & 15); if (fd & 15) vi[fd & 15] = static_cast<u16>(vi[is] | vi[it]); return;  // IOR
+        case 0x3C:
+          if (fd == 12) {  // MOVE
+            const u32 dest = (raw >> 21) & 0xF;
+            need_vf(fs, dest);
+            if (ft) {
+              for (int k = 0; k < 4; ++k)
+                if ((dest >> (3 - k)) & 1) vf[ft].w[k] = vf[fs].w[k];
+            }
+            vf_written(ft, dest);
+            return;
+          }
+          break;
+        default: break;
+      }
+      lower(raw);
+      return;
+    }
     default: lower(raw); return;
   }
 }
