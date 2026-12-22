@@ -55,6 +55,7 @@ void Core::push_flag(u32 kind, u32 a, u32 b) {
 }
 
 void Core::flush_flags() {
+  if (q_pend && cycle >= q_ready) settle_q();  // the D/I status bits come with Q
   while (fev_n && fev[fev_head].ready <= cycle) {
     const FlagEv& e = fev[fev_head];
     if (e.kind == 0) {
