@@ -165,18 +165,25 @@ Hooks& hooks() {
 }
 
 thread_local int* running_budget = nullptr;
+thread_local int slice_polls = 0;
 
 void preempt_slow(Cpu& c) {
+  slice_polls = 4096 - c.budget;
   c.budget = 4096;
   running_budget = &c.budget;
   if (hooks().preempt) hooks().preempt(c);
 }
 
-u32 host_count() {
-  using namespace std::chrono;
-  static const steady_clock::time_point start = steady_clock::now();
-  const double ns = static_cast<double>(duration_cast<nanoseconds>(steady_clock::now() - start).count());
-  return static_cast<u32>(static_cast<u64>(ns * 0.294912));  // cycles at 294.912 MHz, wrapping like the 32-bit register
+u32 guest_count(Cpu& c) {
+  u64 ns;
+  if (hooks().now_ns) {
+    ns = hooks().now_ns(c);
+  } else {
+    using namespace std::chrono;
+    static const steady_clock::time_point start = steady_clock::now();
+    ns = static_cast<u64>(duration_cast<nanoseconds>(steady_clock::now() - start).count());
+  }
+  return static_cast<u32>(static_cast<u64>(static_cast<double>(ns) * 0.294912));  // cycles at 294.912 MHz, wrapping like the 32-bit register
 }
 
 }  // namespace ps2rt

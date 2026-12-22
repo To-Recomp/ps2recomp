@@ -104,8 +104,9 @@ private:
   u8 vu0_data_[4096];
 };
 
-// COP0 Count: the EE cycle counter (294.912 MHz) derived from the host clock.
-u32 host_count();
+// COP0 Count: the EE cycle counter (294.912 MHz) derived from the guest clock (the kernel's; the host's before one runs).
+struct Cpu;
+u32 guest_count(Cpu& c);
 
 // VU0 in macro mode: 32 vector registers, 16 integer registers, the accumulator and the control registers.
 struct Vu0 {

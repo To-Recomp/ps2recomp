@@ -457,17 +457,52 @@ struct Helpers {
   }
 };
 
+// A time on the command line: seconds, or "Nf" for N video frames (vertical blanks). With the default virtual clock these are
+// seconds and frames of the program's own time, the same on every run.
+double parse_time(const char* text) {
+  char* end = nullptr;
+  const double v = std::strtod(text, &end);
+  return end && *end == 'f' ? v / 59.94 : v;
+}
+std::uint64_t to_ns(double seconds) { return static_cast<std::uint64_t>(seconds * 1e9); }
+
+std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
+  for (std::size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--hash-at SECONDS] [--stop-at SECONDS] [--realtime] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
   cfg.vblank_hz = 59.94;
+  // The machine runs on guest time (reproducible: a command line gives the same run whatever the load of the host) unless
+  // --realtime asks for the host's clock; a window shows the game in real time.
+  bool realtime = false;
+  {
+    bool headless_flag = false;
+    for (int i = 2; i < argc; ++i) {
+      if (std::string(argv[i]) == "--realtime") realtime = true;
+      if (std::string(argv[i]) == "--headless") headless_flag = true;
+    }
+#ifdef PS2RT_SDL
+    if (!headless_flag) realtime = true;
+#endif
+    (void)headless_flag;
+  }
+  ps2rt::VirtualClock guest_clock;
+  if (!realtime) {
+    cfg.clock = &guest_clock;
+    cfg.ns_per_poll = 40;
+  }
   double timeout = 0;
   std::vector<std::pair<double, std::string>> shots;  // --screenshot SECONDS FILE.png, repeatable
+  std::vector<double> hashes;                          // --hash-at SECONDS: print a hash of RAM and the GS memory (reproducibility checks)
+  double stop_at = 0;                                  // --stop-at SECONDS: end the run there and print the state of the machine
   struct MemDump {  // --dump-mem SECONDS ADDR BYTES FILE, repeatable: a raw copy of guest memory at a moment of the run
     double at;
     std::uint32_t addr, bytes;
@@ -506,6 +541,9 @@ int main(int argc, char** argv) {
     else if (a == "--iop-log") iop_log = true;
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
+    else if (a == "--realtime") realtime = true;
+    else if (a == "--hash-at" && i + 1 < argc) hashes.push_back(parse_time(argv[++i]));
+    else if (a == "--stop-at" && i + 1 < argc) stop_at = parse_time(argv[++i]);
     else if (a == "--memcard" && i + 1 < argc) memcard = argv[++i];
     else if (a == "--fullscreen") fullscreen = true;
     else if (a == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
@@ -520,7 +558,7 @@ int main(int argc, char** argv) {
     else if (a == "--watch-mem" && i + 1 < argc) watch_mem = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
     else if (a == "--poke-at" && i + 3 < argc) {
       Poke pk{};
-      pk.at = std::atof(argv[++i]);
+      pk.at = parse_time(argv[++i]);
       pk.addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       pk.value = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       pokes.push_back(pk);
@@ -534,7 +572,7 @@ int main(int argc, char** argv) {
     else if (a == "--iso" && i + 1 < argc) iso = argv[++i];
     else if (a == "--dump-vram" && i + 9 < argc) {
       VramDump d;
-      d.at = std::atof(argv[++i]);
+      d.at = parse_time(argv[++i]);
       d.psm = static_cast<int>(std::strtol(argv[++i], nullptr, 0));
       d.bp = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       d.bw = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
@@ -547,21 +585,21 @@ int main(int argc, char** argv) {
     }
     else if (a == "--dump-mem" && i + 4 < argc) {
       MemDump d;
-      d.at = std::atof(argv[++i]);
+      d.at = parse_time(argv[++i]);
       d.addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       d.bytes = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       d.path = argv[++i];
       dumps.push_back(d);
     }
     else if (a == "--screenshot" && i + 2 < argc) {
-      const double at = std::atof(argv[++i]);
+      const double at = parse_time(argv[++i]);
       shots.push_back({at, argv[++i]});
     }
     else if (a == "--press" && i + 3 < argc) {
       Press p;
       p.button = argv[++i];
-      p.at = std::atof(argv[++i]);
-      p.hold = std::atof(argv[++i]);
+      p.at = parse_time(argv[++i]);
+      p.hold = parse_time(argv[++i]);
       presses.push_back(p);
     }
   }
@@ -613,7 +651,7 @@ int main(int argc, char** argv) {
     iop.set_cpu_enabled(true);  // the program's own IOP modules (sound, streaming) run on the emulated IOP processor
     iop.attach(kernel);
     ps2rt::Gs gs;
-    ps2rt::Gif gif(gs, true);  // the GS draws on a thread of its own, behind a bounded queue
+    ps2rt::Gif gif(gs, realtime);  // in real time the GS draws on a thread of its own, behind a bounded queue; on guest time it runs in step
     ps2rt::Vif1 vif1(*mem, gif);
     ps2rt::EeHardware hardware(*mem, kernel, iop, gs, gif, vif1);
     hardware.log = hw_log;
@@ -632,10 +670,7 @@ int main(int argc, char** argv) {
       });
     }
     for (const Poke& pk : pokes) {
-      helpers.threads.emplace_back([&, pk] {
-        helpers.sleep_unless_finished(pk.at);
-        if (!helpers.finished) mem->wr<std::uint32_t>(pk.addr, pk.value);
-      });
+      kernel.at(to_ns(pk.at), [&, pk] { mem->wr<std::uint32_t>(pk.addr, pk.value); });
     }
     if (watch_mem) {
       helpers.threads.emplace_back([&] {
@@ -713,18 +748,11 @@ int main(int argc, char** argv) {
         if (press.button == names[b]) bit = b;
       }
       if (bit < 0) throw std::runtime_error("--press: unknown button " + press.button);
-      helpers.threads.emplace_back([&, bit, press] {
-        helpers.sleep_unless_finished(press.at);
-        if (helpers.finished) return;
-        iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit));
-        helpers.sleep_unless_finished(press.hold);
-        iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit);
-      });
+      kernel.at(to_ns(press.at), [&, bit] { iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit)); });
+      kernel.at(to_ns(press.at + press.hold), [&, bit] { iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit); });
     }
     for (const auto& d : vram_dumps) {
-      helpers.threads.emplace_back([&, d] {
-        helpers.sleep_unless_finished(d.at);
-        if (helpers.finished) return;
+      kernel.at(to_ns(d.at), [&, d] {
         gif.flush();
         std::vector<std::uint32_t> px;
         gs.read_image(d.psm, d.bp, d.bw, d.x, d.y, d.w, d.h, px);
@@ -732,9 +760,7 @@ int main(int argc, char** argv) {
       });
     }
     for (const auto& dump : dumps) {
-      helpers.threads.emplace_back([&, dump] {
-        helpers.sleep_unless_finished(dump.at);
-        if (helpers.finished) return;
+      kernel.at(to_ns(dump.at), [&, dump] {
         std::FILE* f = std::fopen(dump.path.c_str(), "wb");
         if (!f) {
           std::fprintf(stderr, "cannot write %s\n", dump.path.c_str());
@@ -752,9 +778,7 @@ int main(int argc, char** argv) {
     for (const auto& shot : shots) {
       const double shot_at = shot.first;
       const std::string shot_path = shot.second;
-      helpers.threads.emplace_back([&, shot_at, shot_path] {
-        helpers.sleep_unless_finished(shot_at);
-        if (helpers.finished) return;
+      kernel.at(to_ns(shot_at), [&, shot_at, shot_path] {
         gif.flush();
         std::fprintf(stderr, "GS: PMODE %016llx DISPFB1 %016llx DISPLAY1 %016llx DISPFB2 %016llx DISPLAY2 %016llx BGCOLOR %016llx\n",
                      static_cast<unsigned long long>(gs.priv_read(0x00)), static_cast<unsigned long long>(gs.priv_read(0x70)),
@@ -773,6 +797,26 @@ int main(int argc, char** argv) {
         ps2rt::Gs::Frame f;
         if (gs.read_frame(f) && ps2rt::write_png(shot_path, f.width, f.height, f.rgba)) std::fprintf(stderr, "screenshot %dx%d written to %s\n", f.width, f.height, shot_path.c_str());
         else std::fprintf(stderr, "no picture to save at %.1f s\n", shot_at);
+      });
+    }
+    for (const double at : hashes) {
+      kernel.at(to_ns(at), [&, at] {
+        gif.flush();
+        std::uint64_t ram = 14695981039346656037ull, vram = ram;
+        ram = fnv(ram, mem->ram(), ps2rt::Memory::kRamSize);
+        vram = fnv(vram, gs.vram(), ps2rt::Gs::kVramSize);
+        std::fprintf(stderr, "[hash] %.3f s (guest clock %.6f s): ram %016llx gs %016llx\n", at, static_cast<double>(kernel.now_ns()) * 1e-9,
+                     static_cast<unsigned long long>(ram), static_cast<unsigned long long>(vram));
+      });
+    }
+    if (stop_at > 0) {
+      kernel.at(to_ns(stop_at), [&] {
+        std::fprintf(stderr, "stopped at %.3f s of the program's time:\n%s", stop_at, kernel.describe_threads().c_str());
+        stats();
+        std::fputs(hardware.stats().c_str(), stderr);
+        dump_peeks();
+        std::fflush(stderr);
+        std::_Exit(0);
       });
     }
     const std::uint32_t entry = elf.entry();

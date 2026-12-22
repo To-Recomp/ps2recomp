@@ -188,6 +188,11 @@ void Kernel::hand_over(std::unique_lock<std::mutex>& lk) {
       return;
     }
     pump();
+    if (!timeline_due_.empty()) {
+      current_ = -1;
+      run_timeline(lk);
+      continue;
+    }
     if (!pending_.empty()) {
       current_ = -1;
       run_pending(idle_cpu_, lk);  // handlers fired while nobody runs; they may make threads ready
@@ -268,6 +273,7 @@ void Kernel::thread_main(Thread* t) {
 void Kernel::run(const std::function<void(Cpu&)>& main) {
   hooks().syscall = [](Cpu& c, u32 pc) { static_cast<Kernel*>(c.user)->syscall(c, pc); };
   hooks().preempt = [](Cpu& c) { static_cast<Kernel*>(c.user)->preempt(c); };
+  hooks().now_ns = [](Cpu& c) { return static_cast<Kernel*>(c.user)->now_ns(); };
   {
     std::unique_lock<std::mutex> lk(mu_);
     shutdown_ = false;
@@ -329,6 +335,14 @@ void Kernel::pump() {
       ++it;
     }
   }
+  for (auto it = timeline_.begin(); it != timeline_.end();) {
+    if (it->at <= now) {
+      timeline_due_.push_back(std::move(*it));
+      it = timeline_.erase(it);
+    } else {
+      ++it;
+    }
+  }
   for (auto& d : devices_) d.due = d.tick(now, raised_);
   for (const auto& r : raised_) {
     if (r.first == 0) {
@@ -357,6 +371,7 @@ u64 Kernel::next_deadline() {
   for (const auto& a : alarms_) d = std::min(d, a.second->due_ns);
   if (cfg_.vblank_hz > 0) d = std::min(d, next_vblank_ns_);
   for (const auto& dev : devices_) d = std::min(d, dev.due);
+  for (const auto& t : timeline_) d = std::min(d, t.at);
   return d;
 }
 
@@ -369,7 +384,37 @@ void Kernel::run_handler(Cpu& base, const Pending& p) {
   h.r[6].d[0] = p.a2;
   h.r[7].d[0] = p.a3;
   h.budget = 1 << 30;  // handlers are not preempted
+  struct Charge {  // the handler's own instructions take guest time too
+    Kernel* k;
+    Cpu& h;
+    ~Charge() { k->charge(static_cast<u64>((1 << 30) - h.budget)); }
+  } charge{this, h};
   call(h, p.func);
+}
+
+void Kernel::charge(u64 polls) {
+  if (cfg_.ns_per_poll) clock_->advance(polls * cfg_.ns_per_poll);
+}
+
+void Kernel::at(u64 at_ns, std::function<void()> fn) {
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    timeline_.push_back({at_ns, std::move(fn)});
+  }
+  cv_.notify_all();
+}
+
+void Kernel::run_timeline(std::unique_lock<std::mutex>& lk) {
+  std::vector<Timed> work;
+  work.swap(timeline_due_);
+  lk.unlock();
+  try {
+    for (auto& t : work) t.fn();
+  } catch (...) {
+    lk.lock();
+    throw;
+  }
+  lk.lock();
 }
 
 void Kernel::run_pending(Cpu& base, std::unique_lock<std::mutex>& lk) {
@@ -397,7 +442,9 @@ void Kernel::preempt(Cpu& c) {
   std::unique_lock<std::mutex> lk(mu_);
   if (shutdown_) throw ThreadExit{};
   Thread& me = self();
+  charge(static_cast<u64>(slice_polls));
   pump();
+  if (!timeline_due_.empty()) run_timeline(lk);
   if (!pending_.empty() && (c.cop0[12] & 0x10000)) deliver(c, lk);
   yield_if_urgent(lk, me);
 }
