@@ -80,6 +80,11 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       Press p;
       if (!parse_press(v, p)) { std::fprintf(stderr, "bad --press %s\n", v); return 2; }
       o.presses.push_back(p);
+    } else if (a == "--alias" && (v = next())) {
+      const std::string s = v;
+      const auto eq = s.find('=');
+      if (eq == std::string::npos || eq == 0 || eq + 1 == s.size()) { std::fprintf(stderr, "bad --alias %s\n", v); return 2; }
+      o.aliases.emplace_back(s.substr(0, eq), s.substr(eq + 1));
     } else if (a == "--hash-log") o.hash_log = true;
     else if (a == "--interpret") o.interpret = true;
     else if (a == "--realtime") o.realtime = true;

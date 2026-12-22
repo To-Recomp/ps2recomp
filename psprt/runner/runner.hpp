@@ -16,6 +16,8 @@ namespace psprt {
 //   --dump-ram PATH           write the RAM at the end
 //   --press FRAME:BUTTONS:HOLD   hold BUTTONS (names joined by '+': select start up right down left l r triangle circle cross square) for HOLD
 //                             frames from frame FRAME; repeatable
+//   --alias FROM=TO           serve the disc file TO whenever the game names a path ending in FROM (test aid, e.g. FROM=movie/op.pmf
+//                             TO=PSP_GAME/USRDIR/movie/09.pmf); repeatable
 //   --hash-log                print "<frame> <hash>" of every displayed frame (differential checks)
 //   --interpret               run everything in the interpreter instead of the generated code
 //   --realtime                pace to 59.94 frames per second (always on with a window)
