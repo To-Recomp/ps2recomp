@@ -53,6 +53,16 @@ void Core::xgkick(unsigned is) {
   sink->submit(1, pkt.data(), pkt.size() / 16);
 }
 
+unsigned Core::lower_vf_dest(u32 raw) {
+  const unsigned ft = (raw >> 16) & 31;
+  if ((raw >> 25) == 0x00) return ft;  // LQ
+  if ((raw >> 25) != 0x40 || (raw & 63) < 0x3C) return 0;
+  switch (((raw >> 4) & 0x7C) | (raw & 3)) {
+    case 48: case 49: case 52: case 54: case 61: case 64: case 65: case 100: return ft;  // MOVE MR32 LQI LQD MFIR RNEXT RGET MFP
+    default: return 0;
+  }
+}
+
 void Core::lower(u32 raw) {
   const u32 op = raw >> 25, dest = (raw >> 21) & 0xF;
   const unsigned ft = (raw >> 16) & 31, fs = (raw >> 11) & 31, it = ft & 15, is = fs & 15;
@@ -65,10 +75,11 @@ void Core::lower(u32 raw) {
     case 0x00: {  // LQ
       Reg128 m; std::memcpy(&m, quad(is, imm11), 16);
       for (int k = 0; k < 4 && ft; ++k) if (lane(dest, k)) vf[ft].w[k] = m.w[k];
+      vf_written(ft, dest);
       return;
     }
     case 0x01: {  // SQ: vf in the fs field, base in the ft field
-      need_vf(fs);
+      need_vf(fs, dest);
       u8* p = quad(it, imm11);
       for (int k = 0; k < 4; ++k) if (lane(dest, k)) std::memcpy(p + 4 * k, &vf[fs].w[k], 4);
       return;
@@ -76,6 +87,7 @@ void Core::lower(u32 raw) {
     case 0x04: {  // ILW
       Reg128 m; std::memcpy(&m, quad(is, imm11), 16);
       for (int k = 0; k < 4; ++k) if (lane(dest, k)) wi(it, m.w[k]);
+      if (it) ialu_ready[it] = cycle + 4;
       return;
     }
     case 0x05: {  // ISW
@@ -84,8 +96,8 @@ void Core::lower(u32 raw) {
       for (int k = 0; k < 4; ++k) if (lane(dest, k)) std::memcpy(p + 4 * k, &v, 4);
       return;
     }
-    case 0x08: wi(it, vi[is] + (((raw >> 10) & 0x7800) | (raw & 0x7FF))); return;  // IADDIU
-    case 0x09: wi(it, vi[is] - (((raw >> 10) & 0x7800) | (raw & 0x7FF))); return;  // ISUBIU
+    case 0x08: vi_backup(it); wi(it, vi[is] + (((raw >> 10) & 0x7800) | (raw & 0x7FF))); return;  // IADDIU
+    case 0x09: vi_backup(it); wi(it, vi[is] - (((raw >> 10) & 0x7800) | (raw & 0x7FF))); return;  // ISUBIU
     case 0x10: flush_flags(); wi(1, (clip & 0xFFFFFF) == imm24); return;                    // FCEQ
     case 0x11: flush_flags(); clip = imm24; return;                                         // FCSET
     case 0x12: flush_flags(); wi(1, (clip & imm24) != 0); return;                           // FCAND
@@ -100,24 +112,24 @@ void Core::lower(u32 raw) {
     case 0x1C: flush_flags(); wi(it, clip & 0xFFF); return;                                 // FCGET
     case 0x20: taken = static_cast<int>(target); return;                                    // B
     case 0x21: wi(it, pc + 2); taken = static_cast<int>(target); return;                    // BAL
-    case 0x24: taken = vi[is] & 0x7FF; return;                                              // JR
-    case 0x25: wi(it, pc + 2); taken = vi[is] & 0x7FF; return;                              // JALR
-    case 0x28: if (vi[it] == vi[is]) taken = static_cast<int>(target); return;              // IBEQ
-    case 0x29: if (vi[it] != vi[is]) taken = static_cast<int>(target); return;              // IBNE
-    case 0x2C: if (static_cast<s16>(vi[is]) < 0) taken = static_cast<int>(target); return;  // IBLTZ
-    case 0x2D: if (static_cast<s16>(vi[is]) > 0) taken = static_cast<int>(target); return;  // IBGTZ
-    case 0x2E: if (static_cast<s16>(vi[is]) <= 0) taken = static_cast<int>(target); return; // IBLEZ
-    case 0x2F: if (static_cast<s16>(vi[is]) >= 0) taken = static_cast<int>(target); return; // IBGEZ
+    case 0x24: need_branch_vi(is); taken = vi[is] & 0x7FF; return;                          // JR
+    case 0x25: need_branch_vi(is); wi(it, pc + 2); taken = vi[is] & 0x7FF; return;          // JALR
+    case 0x28: need_branch_vi(is); need_branch_vi(it); if (branch_vi(it) == branch_vi(is)) taken = static_cast<int>(target); return;  // IBEQ
+    case 0x29: need_branch_vi(is); need_branch_vi(it); if (branch_vi(it) != branch_vi(is)) taken = static_cast<int>(target); return;  // IBNE
+    case 0x2C: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) < 0) taken = static_cast<int>(target); return;   // IBLTZ
+    case 0x2D: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) > 0) taken = static_cast<int>(target); return;   // IBGTZ
+    case 0x2E: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) <= 0) taken = static_cast<int>(target); return;  // IBLEZ
+    case 0x2F: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) >= 0) taken = static_cast<int>(target); return;  // IBGEZ
     case 0x40: break;
     default: bad(raw);
   }
   const unsigned fd = (raw >> 6) & 31, f = raw & 63;
   switch (f) {
-    case 0x30: wi(fd, vi[is] + vi[it]); return;  // IADD
-    case 0x31: wi(fd, vi[is] - vi[it]); return;  // ISUB
-    case 0x32: wi(it, vi[is] + (static_cast<s32>(fd << 27) >> 27)); return;  // IADDI
-    case 0x34: wi(fd, vi[is] & vi[it]); return;  // IAND
-    case 0x35: wi(fd, vi[is] | vi[it]); return;  // IOR
+    case 0x30: vi_backup(fd); wi(fd, vi[is] + vi[it]); return;  // IADD
+    case 0x31: vi_backup(fd); wi(fd, vi[is] - vi[it]); return;  // ISUB
+    case 0x32: vi_backup(it); wi(it, vi[is] + (static_cast<s32>(fd << 27) >> 27)); return;  // IADDI
+    case 0x34: vi_backup(fd); wi(fd, vi[is] & vi[it]); return;  // IAND
+    case 0x35: vi_backup(fd); wi(fd, vi[is] | vi[it]); return;  // IOR
     default: break;
   }
   if (f < 0x3C) bad(raw);
@@ -125,26 +137,29 @@ void Core::lower(u32 raw) {
   const unsigned fsf = (raw >> 21) & 3, ftf = (raw >> 23) & 3;
   switch (idx) {
     case 48:  // MOVE
-      need_vf(fs);
+      need_vf(fs, dest);
       for (int k = 0; k < 4 && ft; ++k) if (lane(dest, k)) vf[ft].w[k] = vf[fs].w[k];
-      if (ft) vf_ready[ft] = cycle + 4;
+      vf_written(ft, dest);
       return;
-    case 49: {  // MR32
-      need_vf(fs);
+    case 49: {  // MR32: lane k takes lane k+1
+      need_vf(fs, ((dest << 1) | (dest >> 3)) & 0xF);
       const Reg128 s = vf[fs];
       for (int k = 0; k < 4 && ft; ++k) if (lane(dest, k)) vf[ft].w[k] = s.w[(k + 1) & 3];
-      if (ft) vf_ready[ft] = cycle + 4;
+      vf_written(ft, dest);
       return;
     }
     case 52: case 54: {  // LQI / LQD
+      vi_backup(is);
       if (idx == 54 && is) vi[is] = static_cast<u16>(vi[is] - 1);
       Reg128 m; std::memcpy(&m, quad(is, 0), 16);
       for (int k = 0; k < 4 && ft; ++k) if (lane(dest, k)) vf[ft].w[k] = m.w[k];
+      vf_written(ft, dest);
       if (idx == 52 && is) vi[is] = static_cast<u16>(vi[is] + 1);
       return;
     }
     case 53: case 55: {  // SQI / SQD: vf in fs, base in ft
-      need_vf(fs);
+      need_vf(fs, dest);
+      vi_backup(it);
       if (idx == 55 && it) vi[it] = static_cast<u16>(vi[it] - 1);
       u8* p = quad(it, 0);
       for (int k = 0; k < 4; ++k) if (lane(dest, k)) std::memcpy(p + 4 * k, &vf[fs].w[k], 4);
@@ -152,8 +167,8 @@ void Core::lower(u32 raw) {
       return;
     }
     case 56: case 57: case 58: {  // DIV / SQRT / RSQRT
-      need_vf(fs);
-      need_vf(ft);
+      need_vf(fs, 8u >> fsf);
+      need_vf(ft, 8u >> ftf);
       if (q_pend) { if (q_ready > cycle) cycle = q_ready; read_q(); }
       flush_flags();
       const u32 a = vf[fs].w[fsf], b = vf[ft].w[ftf];
@@ -179,7 +194,7 @@ void Core::lower(u32 raw) {
           if (b & 0x80000000u) flag = 0x10;
         }
       }
-      status = (status & 0xFCFu) | flag | (flag << 6);
+      q_status = flag | (flag << 6);
       q_new = fpu::as_float(res);
       q_pend = true;
       q_ready = cycle + static_cast<u64>(lat);
@@ -188,14 +203,15 @@ void Core::lower(u32 raw) {
     case 59:  // WAITQ
       if (q_pend) { if (q_ready > cycle) cycle = q_ready; read_q(); }
       return;
-    case 60: need_vf(fs); wi(it, vf[fs].w[fsf]); return;  // MTIR
-    case 61:                                               // MFIR
+    case 60: need_vf(fs, 8u >> fsf); vi_backup(it); wi(it, vf[fs].w[fsf]); return;  // MTIR
+    case 61:                                                                        // MFIR
       for (int k = 0; k < 4 && ft; ++k) if (lane(dest, k)) vf[ft].sw[k] = static_cast<s16>(vi[is]);
-      if (ft) vf_ready[ft] = cycle + 4;
+      vf_written(ft, dest);
       return;
     case 62: {  // ILWR
       Reg128 m; std::memcpy(&m, quad(is, 0), 16);
       for (int k = 0; k < 4; ++k) if (lane(dest, k)) wi(it, m.w[k]);
+      if (it) ialu_ready[it] = cycle + 4;
       return;
     }
     case 63: {  // ISWR
@@ -210,19 +226,19 @@ void Core::lower(u32 raw) {
         r = (((r << 1) ^ x ^ y) & 0x7FFFFF) | 0x3F800000;
       }
       for (int k = 0; k < 4 && ft; ++k) if (lane(dest, k)) vf[ft].w[k] = r;
-      if (ft) vf_ready[ft] = cycle + 4;
+      vf_written(ft, dest);
       return;
-    case 66: need_vf(fs); r = (vf[fs].w[fsf] & 0x7FFFFF) | 0x3F800000; return;                 // RINIT
-    case 67: need_vf(fs); r = ((r ^ vf[fs].w[fsf]) & 0x7FFFFF) | 0x3F800000; return;           // RXOR
+    case 66: need_vf(fs, 8u >> fsf); r = (vf[fs].w[fsf] & 0x7FFFFF) | 0x3F800000; return;                 // RINIT
+    case 67: need_vf(fs, 8u >> fsf); r = ((r ^ vf[fs].w[fsf]) & 0x7FFFFF) | 0x3F800000; return;           // RXOR
     case 100:  // MFP
       for (int k = 0; k < 4 && ft; ++k) if (lane(dest, k)) vf[ft].f[k] = read_p();
-      if (ft) vf_ready[ft] = cycle + 4;
+      vf_written(ft, dest);
       return;
     case 104: wi(it, top & 0x3FF); return;     // XTOP
     case 105: wi(it, itop & 0x3FF); return;    // XITOP
     case 108: xgkick(is); return;              // XGKICK
     case 123:                                  // WAITP
-      if (p_pend) { if (p_ready > cycle) cycle = p_ready; read_p(); }
+      wait_p();
       return;
     default: break;
   }

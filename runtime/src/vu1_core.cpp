@@ -12,9 +12,34 @@ Core::Core() {
   vf[0].f[3] = 1.0f;
 }
 
+void Core::settle_q() {
+  q = q_new;
+  q_pend = false;
+  status = (status & 0xFCFu) | q_status;  // only DIV/SQRT/RSQRT touch the D and I bits, and they arrive with the result
+}
+
 float Core::read_q() {
-  if (q_pend && cycle >= q_ready) { q = q_new; q_pend = false; }
+  if (q_pend && cycle >= q_ready) settle_q();
   return q;
+}
+
+void Core::wait_p() {
+  if (!p_pend) return;
+  if (p_ready > cycle + 1) cycle = p_ready - 1;
+  p = p_new;
+  p_pend = false;
+}
+
+void Core::vi_backup(unsigned r) {
+  r &= 15;
+  if (!r) return;
+  if (static_cast<int>(r) == vi_bk_reg && cycle - vi_bk_cycle < 2) {
+    vi_bk_cycle = cycle;  // a chain of writes: the branch still sees the value from before the first
+    return;
+  }
+  vi_bk_reg = static_cast<int>(r);
+  vi_bk_old = vi[r];
+  vi_bk_cycle = cycle;
 }
 
 float Core::read_p() {
@@ -45,22 +70,24 @@ void Core::flush_flags() {
 }
 
 void Core::finish_pipes() {
-  if (q_pend) { q = q_new; q_pend = false; }
+  if (q_pend) settle_q();
   if (p_pend) { p = p_new; p_pend = false; }
   while (fev_n) {
     if (fev[fev_head].ready > cycle) cycle = fev[fev_head].ready;
     flush_flags();
   }
+  for (auto& r : vf_ready) for (u64 t : r) if (t > cycle) cycle = t;
+  for (u64 t : ialu_ready) if (t > cycle) cycle = t;
+  vi_bk_reg = -1;
 }
 
 void Core::commit(const Pending& pd) {
   if (pd.vf && pd.fd) {
     for (int k = 0; k < 4; ++k) if ((pd.dest >> (3 - k)) & 1) vf[pd.fd].f[k] = pd.v[k];
-    vf_ready[pd.fd] = cycle + 4;
+    vf_written(pd.fd, pd.dest);
   }
   if (pd.acc) {
     for (int k = 0; k < 4; ++k) if ((pd.dest >> (3 - k)) & 1) acc[k] = pd.v[k];
-    acc_ready = cycle + 4;
   }
   if (pd.flags) push_flag(0, pd.mac, 0);
   if (pd.clip) push_flag(1, pd.clipbits, 0);
@@ -68,6 +95,7 @@ void Core::commit(const Pending& pd) {
 
 void Core::run(u32 start) {
   pc = start & 0x7FF;
+  vi_bk_reg = -1;
   int pend = -1;
   bool e_next = false;
   for (u32 n = 0;; ++n) {
@@ -88,7 +116,13 @@ void Core::run(u32 start) {
     flush_flags();
     Pending pd;
     upper(hi, pd);
-    if (!ibit) lower(lo);
+    if (!ibit) {
+      // A pair whose halves write the same vf register, or both the clip flag, keeps the upper result only.
+      const unsigned lw = lower_vf_dest(lo);
+      const bool both_vf = pd.vf && pd.fd && lw == pd.fd;
+      const bool both_clip = pd.clip && ((lo >> 25) == 0x11);  // FCSET
+      if (!both_vf && !both_clip) lower(lo);
+    }
     commit(pd);
     if (ibit) std::memcpy(&i, &lo, 4);  // LOI: the immediate reaches I after this pair; the upper instruction used the old value
     ++cycle;

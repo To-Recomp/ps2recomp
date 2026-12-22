@@ -178,21 +178,22 @@ inline void test_calls() {
   p.add(UNOP, L2f(0x32, 5, 5, 0x1F));                 // 15 IADDI vi5 += -1 -> 0x7FFE
   // vi6 = -1 (0xFFFF): IADDIU 0 then IADDI -1
   p.add(UNOP, L2f(0x32, 6, 0, 0x1F));                 // 16 vi6 = -1
-  p.add(UNOP, BR(0x2C, 0, 6, 2));                     // 17 IBLTZ vi6 -> 20 (taken)
-  p.add(UNOP, IADDIU(7, 7, 1));                       // 18 delay slot: runs
-  p.add(UNOP, IADDIU(7, 7, 100));                     // 19 skipped
-  p.add(UNOP, BR(0x2D, 0, 6, 1));                     // 20 IBGTZ vi6 (not taken)
-  p.add(UNOP, IADDIU(7, 7, 10));                      // 21 delay slot: runs
-  p.add(UNOP, BR(0x2F, 0, 6, 1));                     // 22 IBGEZ vi6 (not taken)
+  p.add(UNOP, LNOP);                                  // 17 (a branch reads a VI written by the instruction right before it as it was before: see test_branch_vi_delay)
+  p.add(UNOP, BR(0x2C, 0, 6, 2));                     // 18 IBLTZ vi6 -> 21 (taken)
+  p.add(UNOP, IADDIU(7, 7, 1));                       // 19 delay slot: runs
+  p.add(UNOP, IADDIU(7, 7, 100));                     // 20 skipped
+  p.add(UNOP, BR(0x2D, 0, 6, 1));                     // 21 IBGTZ vi6 (not taken)
+  p.add(UNOP, IADDIU(7, 7, 10));                      // 22 delay slot: runs
+  p.add(UNOP, BR(0x2F, 0, 6, 1));                     // 23 IBGEZ vi6 (not taken)
   p.add(UNOP, IADDIU(7, 7, 20));                      // 23
-  p.add(UNOP, BR(0x2E, 0, 6, 2));                     // 24 IBLEZ vi6 -> 27 (taken)
-  p.add(UNOP, IADDIU(7, 7, 40));                      // 25 delay slot: runs
-  p.add(UNOP, IADDIU(7, 7, 1000));                    // 26 skipped
-  p.add(UNOP, BR(0x28, 4, 0, 2));                     // 27 IBEQ vi4, vi0 (both 0) -> 30
-  p.add(UNOP, IADDIU(8, 8, 1));                       // 28 delay slot
-  p.add(UNOP, IADDIU(8, 8, 50));                      // 29 skipped
+  p.add(UNOP, BR(0x2E, 0, 6, 2));                     // 25 IBLEZ vi6 -> 27 (taken)
+  p.add(UNOP, IADDIU(7, 7, 40));                      // 26 delay slot: runs
+  p.add(UNOP, IADDIU(7, 7, 1000));                    // 27 skipped
+  p.add(UNOP, BR(0x28, 4, 0, 2));                     // 28 IBEQ vi4, vi0 (both 0) -> 30
+  p.add(UNOP, IADDIU(8, 8, 1));                       // 29 delay slot
+  p.add(UNOP, IADDIU(8, 8, 50));                      // 30 skipped
   p.add(UNOP, ISW(X, 7, 0, 2), kE);                   // 30
-  p.add(UNOP, ISW(X, 8, 0, 3));                       // 31 delay slot of E
+  p.add(UNOP, ISW(X, 8, 0, 3));                       // 32 delay slot of E
   r.run(p);
   CHECK_EQ(r.rd(0, 0), 2);
   CHECK_EQ(r.rd(1, 0), 7);

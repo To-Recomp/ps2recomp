@@ -38,10 +38,10 @@ float lane_out(Pending& o, int i, double d, bool flags) {
 }
 
 void arith(Core& c, Pending& o, Kind k, u32 dest, unsigned fs, Src s, unsigned ft, bool to_acc, unsigned fd) {
-  c.need_vf(fs);
-  if (s == Src::Vec || (s >= Src::X && s <= Src::W)) c.need_vf(ft);
-  const bool uses_acc = k == Kind::Madd || k == Kind::Msub;
-  if (uses_acc) c.need_acc();
+  c.need_vf(fs, dest);
+  if (s == Src::Vec) c.need_vf(ft, dest);
+  else if (s >= Src::X && s <= Src::W) c.need_vf(ft, 8u >> (static_cast<int>(s) - 1));
+  const bool uses_acc = k == Kind::Madd || k == Kind::Msub;  // the accumulator is forwarded inside the FMAC: no stall
   double bq = 0;
   if (s == Src::Q) bq = fpu::in(fpu::as_bits(c.read_q()));
   if (s == Src::I) bq = fpu::in(fpu::as_bits(c.i));
@@ -88,9 +88,8 @@ constexpr int kFsLane[3] = {1, 2, 0};
 constexpr int kFtLane[3] = {2, 0, 1};
 
 void opmul(Core& c, Pending& o, bool sub, unsigned fs, unsigned ft, unsigned fd) {
-  c.need_vf(fs);
-  c.need_vf(ft);
-  if (sub) c.need_acc();
+  c.need_vf(fs, 0xE);
+  c.need_vf(ft, 0xE);
   for (int i = 0; i < 3; ++i) {
     const double p = din(c.vf[fs].f[kFsLane[i]]) * din(c.vf[ft].f[kFtLane[i]]);
     o.v[i] = lane_out(o, i, sub ? din(c.acc[i]) - p : p, true);
@@ -101,7 +100,7 @@ void opmul(Core& c, Pending& o, bool sub, unsigned fs, unsigned ft, unsigned fd)
 }
 
 void convert(Core& c, Pending& o, bool ftoi, u32 dest, unsigned fs, unsigned ft, int shift) {
-  c.need_vf(fs);
+  c.need_vf(fs, dest);
   const Reg128 s = c.vf[fs];
   for (int i = 0; i < 4; ++i) {
     if (!lane(dest, i)) continue;
@@ -119,8 +118,8 @@ void convert(Core& c, Pending& o, bool ftoi, u32 dest, unsigned fs, unsigned ft,
 }
 
 void clip_op(Core& c, Pending& o, unsigned fs, unsigned ft) {
-  c.need_vf(fs);
-  c.need_vf(ft);
+  c.need_vf(fs, 0xE);
+  c.need_vf(ft, 0x1);
   const double w = std::fabs(din(c.vf[ft].f[3]));
   u32 bits = 0;
   for (int i = 0; i < 3; ++i) {
@@ -168,7 +167,7 @@ void Core::upper(u32 raw, Pending& o) {
     case 24: case 25: case 26: case 27: arith(*this, o, Kind::Mul, dest, fs, bc(idx), ft, true, 0); return;
     case 28: arith(*this, o, Kind::Mul, dest, fs, Src::Q, ft, true, 0); return;
     case 29:  // ABS
-      need_vf(fs);
+      need_vf(fs, dest);
       for (int i = 0; i < 4; ++i) if (lane(dest, i)) o.v[i] = fpu::as_float(fpu::as_bits(vf[fs].f[i]) & 0x7FFFFFFFu);
       o.dest = dest; o.vf = true; o.fd = ft;
       return;
