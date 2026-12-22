@@ -421,7 +421,9 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -431,6 +433,7 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/gif.hpp"
 #include "ps2rt/gs.hpp"
 #include "ps2rt/hardware.hpp"
+#include "ps2rt/input_script.hpp"
 #include "ps2rt/iop.hpp"
 #include "ps2rt/kernel.hpp"
 #include "ps2rt/png.hpp"
@@ -521,6 +524,7 @@ int main(int argc, char** argv) {
   struct Press { std::string button; double at, hold; };
   std::string control_path;  // --control FILE: commands read while the program runs (a FIFO lets a driver react to what it sees)
   std::vector<Press> presses;  // --press BUTTON SECONDS HOLD: scripted pad input
+  ps2rt::InputScript script;   // --script FILE (repeatable): timed press/stick lines, see ps2rt/input_script.hpp
   std::size_t trace_depth = 40;
   std::size_t trace_first = 0;  // --trace-first N: the last N functions met for the first time, in order
   int profile_thread = 0;  // --profile-thread N: where thread N spends its time
@@ -605,6 +609,21 @@ int main(int argc, char** argv) {
       shots.push_back({at, argv[++i]});
     }
     else if (a == "--control" && i + 1 < argc) control_path = argv[++i];
+    else if (a == "--script" && i + 1 < argc) {
+      const std::string path = argv[++i];
+      std::ifstream f(path);
+      if (!f) {
+        std::fprintf(stderr, "--script: cannot read %s\n", path.c_str());
+        return 2;
+      }
+      std::ostringstream text;
+      text << f.rdbuf();
+      std::string error;
+      if (!script.parse(text.str(), error)) {
+        std::fprintf(stderr, "--script %s: %s\n", path.c_str(), error.c_str());
+        return 2;
+      }
+    }
     else if (a == "--press" && i + 3 < argc) {
       Press p;
       p.button = argv[++i];
@@ -821,10 +840,27 @@ int main(int argc, char** argv) {
       }).detach();
     }
     for (const auto& press : presses) {
-      const int bit = button_bit(press.button);
-      if (bit < 0) throw std::runtime_error("--press: unknown button " + press.button);
-      kernel.at(to_ns(press.at), [&, bit] { iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit)); });
-      kernel.at(to_ns(press.at + press.hold), [&, bit] { iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit); });
+      if (!script.add_press(press.button, press.at, press.hold)) throw std::runtime_error("--press: unknown button " + press.button);
+    }
+    if (!script.empty()) {
+      // The pad changes at every start and end of an event; only what the script changed is written, so --control and a window keep the rest.
+      const auto held = std::make_shared<ps2rt::InputScript::Pad>();
+      for (const double t : script.times()) {
+        kernel.at(to_ns(t), [&, t, held] {
+          const ps2rt::InputScript::Pad now = script.at(t);
+          ps2rt::PadInput& in = iop.pad_input();
+          const std::uint16_t changed = static_cast<std::uint16_t>(now.buttons ^ held->buttons);
+          if (changed) {
+            in.buttons &= static_cast<std::uint16_t>(~changed | now.buttons);
+            in.buttons |= static_cast<std::uint16_t>(changed & now.buttons);
+          }
+          if (now.left_x != held->left_x) in.left_x = now.left_x;
+          if (now.left_y != held->left_y) in.left_y = now.left_y;
+          if (now.right_x != held->right_x) in.right_x = now.right_x;
+          if (now.right_y != held->right_y) in.right_y = now.right_y;
+          *held = now;
+        });
+      }
     }
     for (const auto& d : vram_dumps) {
       kernel.at(to_ns(d.at), [&, d] {
