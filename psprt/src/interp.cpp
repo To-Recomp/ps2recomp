@@ -205,8 +205,11 @@ bool cond_of(Cpu& c, const Insn& i) {
 
 u64 g_interpreted_instructions = 0;
 
-void interpret(Cpu& c, u32 entry) {
-  const u32 ra_entry = c.r[31];
+void interpret(Cpu& c, u32 entry) { interpret_until(c, entry, c.r[31]); }
+
+void interpret_return(Cpu& c, u32 expected_ra) { interpret_until(c, c.r[31], expected_ra); }
+
+void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
   u32 pc = entry;
   for (;;) {
     if (c.m.quitting) throw GameQuit{};

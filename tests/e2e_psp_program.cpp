@@ -67,6 +67,7 @@ struct Asm {
   void movz(unsigned rd, unsigned rs, unsigned rt) { emit(r(rs, rt, rd, 0, 0x0a)); }
   void movn(unsigned rd, unsigned rs, unsigned rt) { emit(r(rs, rt, rd, 0, 0x0b)); }
   void jr(unsigned rs) { emit(r(rs, 0, 0, 0, 8)); }
+  void jmp(const std::string& l) { fix.push_back({w.size(), l, false}); emit(2u << 26); }
   void jal(u32 target) { emit((3u << 26) | ((target >> 2) & 0x03ffffff)); }
   void jal(const std::string& l) { fix.push_back({w.size(), l, false}); emit(3u << 26); }
   void branch(unsigned op, unsigned rs, unsigned rt, const std::string& l) { fix.push_back({w.size(), l, true}); emit(i(op, rs, rt, 0)); }
@@ -125,6 +126,8 @@ int main(int argc, char** argv) {
   a.li(a0, 5000);
   a.jal(stub(DelayThread)); a.nop();
   a.jal("compute"); a.nop();
+  a.move(a0, s2);
+  a.jal("dbltest"); a.nop();
   a.jal(stub(ExitGame)); a.nop();
   a.lw(ra, sp, 28); a.lw(s0, sp, 24); a.lw(s1, sp, 20); a.lw(s2, sp, 16);
   a.addiu(v0, zero, 0);
@@ -193,6 +196,32 @@ int main(int argc, char** argv) {
   a.svq(12, s0, R(40));
   a.lw(s0, sp, 12);
   a.jr(ra); a.addiu(sp, sp, 16);
+  // ---- double return: a patch hook that makes its caller's epilogue run twice. F's epilogue `jr ra` goes to its own epilogue again (the ra
+  // slot it reads holds the return address of the first call); the second pass restores everything. Generated code must follow that `ra`.
+  a.label("dbltest");  // a0 = data
+  a.addiu(sp, sp, -16);
+  a.sw(ra, sp, 12); a.sw(s0, sp, 8); a.sw(s1, sp, 4);
+  a.move(s1, a0); a.li(s0, 0x1234); a.move(t9, sp);
+  a.jal("dbl_f"); a.nop();
+  a.emit(Asm::r(sp, t9, t8, 0, 0x23));  // subu t8, sp, t9
+  a.sw(s0, s1, R(28)); a.sw(t8, s1, R(29));
+  a.lw(ra, sp, 12); a.lw(s0, sp, 8); a.lw(s1, sp, 4);
+  a.jr(ra); a.addiu(sp, sp, 16);
+  a.label("dbl_f");
+  a.addiu(sp, sp, -16); a.sw(ra, sp, 12); a.sw(s0, sp, 4);
+  a.li(s0, 0x77);
+  a.jal("dbl_h"); a.nop();
+  a.label("dbl_f_epilogue");
+  a.lw(ra, sp, 12); a.lw(s0, sp, 4);
+  a.jr(ra); a.addiu(sp, sp, 16);
+  a.label("dbl_h");
+  a.addiu(sp, sp, -16); a.sw(ra, sp, 12); a.li(t0, 0xdead); a.sw(t0, sp, 4);
+  a.lw(ra, sp, 12);
+  a.jmp("dbl_p"); a.addiu(sp, sp, 16);
+  a.label("dbl_p");
+  a.addiu(sp, sp, -16); a.sw(ra, sp, 12);
+  a.lw(ra, sp, 12);
+  a.jr(ra); a.nop();
   a.finish();
   return a;
   };

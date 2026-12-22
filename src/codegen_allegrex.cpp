@@ -280,7 +280,7 @@ private:
     const std::uint32_t entry = entry_;
     switch (i.flow) {
       case Flow::Return:
-        o += "  { " + slot + "return; }\n";
+        o += "  { " + slot + "if (PSPRT_UNLIKELY(c.r[31] != ra0_)) interpret_return(c, ra0_); return; }\n";
         return;
       case Flow::Jump:
         o += "  { " + slot + transfer(entry, i.target) + " }\n";
@@ -379,7 +379,7 @@ private:
       if (falls && !r.insns.count(pc + 8)) body += "  bad_code(c, " + addr(pc + 8) + ", \"execution runs off the recompiled code\");\n";
     }
     const std::string head = fmt("  tick(c, %u);\n", block_len(r, entry));
-    return "void " + func_name(entry) + "(Cpu& c) {\n" + head + body + "}\n";
+    return "void " + func_name(entry) + "(Cpu& c) {\n  [[maybe_unused]] const u32 ra0_ = c.r[31];\n" + head + body + "}\n";
   }
 
   const PspModule& mod_;
