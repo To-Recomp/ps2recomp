@@ -257,7 +257,7 @@ static void test_list_control() {
   upload(e, kList, l.w.data(), l.w.size() * 4);
   const u32 stall = kList + 8;  // the return lands on the instruction at +8, which is the stall address: stop there
   const u32 id = e.m.ge->enqueue(kList, stall, 0, 0, false);
-  CHECK(e.m.ge->list_status(id) == 1);  // stalled, not done
+  CHECK(e.m.ge->list_status(id) == Ge::kStalled);  // stalled, not done
   e.m.ge->update_stall(id, 0);
   CHECK(e.m.ge->list_status(id) == 0);
 }

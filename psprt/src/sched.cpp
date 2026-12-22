@@ -24,6 +24,8 @@ Thread* Machine::create_thread(const std::string& name, u32 entry, s32 prio, u32
   if (stack_size < 0x1000) stack_size = 0x1000;
   t->stack_size = stack_size;
   t->stack_addr = alloc(stack_size, 256, true, "stack:" + name, &t->stack_block);
+  // The kernel fills a new stack with 0xff; the C library reads such a pattern from uninitialised locals (per-thread lookup falls back to the global reent).
+  if (u8* sp = host_ptr(t->stack_addr, stack_size)) std::memset(sp, 0xff, stack_size);
   if (!t->stack_addr) return nullptr;
   t->cpu = std::make_unique<Cpu>(*this);
   t->cpu->th = t.get();
@@ -81,7 +83,15 @@ void Machine::thread_main(Thread* t) {
     // The arguments sit at the top of the stack; the stack pointer is below them.
     // k0 points to the thread's kernel-side record (libc keeps its per-thread pointer at 4(k0)): 256 bytes at the top of the stack.
     const u32 k0 = t->stack_addr + t->stack_size - 0x100;
-    if (u8* p = host_ptr(k0, 0x100)) std::memset(p, 0, 0x100);
+    if (u8* p = host_ptr(k0, 0x100)) {
+      std::memset(p, 0, 0x100);
+      // The C library finds its per-thread record through the thread id (k0+0xc0); the kernel also leaves the stack base and two -1 words.
+      const u32 uid = t->id, base = t->stack_addr, minus1 = 0xffffffffu;
+      std::memcpy(p + 0xc0, &uid, 4);
+      std::memcpy(p + 0xc8, &base, 4);
+      std::memcpy(p + 0xf8, &minus1, 4);
+      std::memcpy(p + 0xfc, &minus1, 4);
+    }
     c.r[26] = k0;
     u32 sp = k0 - 64;
     u32 argp = 0;

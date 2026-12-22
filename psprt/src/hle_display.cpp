@@ -62,6 +62,12 @@ void sceGeSetCallback(Cpu& c) {
   Machine& m = M(c);
   RETV(m.ge->set_callback(m.rd32g(ARG(0)), m.rd32g(ARG(0) + 4), m.rd32g(ARG(0) + 8), m.rd32g(ARG(0) + 12)));
 }
+// Lists run to completion or to their stall address when they are queued, so a break only drops the stalled ones; nothing is ever drawing.
+void sceGeBreak(Cpu& c) {
+  M(c).ge->cancel_all();
+  RETV(0);
+}
+void sceGeContinue(Cpu& c) { RETV(0); }
 void sceGeUnsetCallback(Cpu& c) { RETV(M(c).ge->unset_callback(ARG(0)) ? 0 : kErrInvalidArg); }
 
 // ---- sceCtrl ---------------------------------------------------------------------------------------------------------------------
@@ -186,6 +192,8 @@ const HleEntry kTable[] = {
     {"sceGe_user", "sceGeDrawSync", sceGeDrawSync},
     {"sceGe_user", "sceGeSetCallback", sceGeSetCallback},
     {"sceGe_user", "sceGeUnsetCallback", sceGeUnsetCallback},
+    {"sceGe_user", "sceGeBreak", sceGeBreak},
+    {"sceGe_user", "sceGeContinue", sceGeContinue},
     {"sceCtrl", "sceCtrlSetSamplingMode", sceCtrlSetSamplingMode},
     {"sceCtrl", "sceCtrlReadBufferPositive", ctrl_read},
     {"sceCtrl", "sceCtrlPeekBufferPositive", ctrl_read},
