@@ -3,6 +3,7 @@
 // as the generated code (ops.hpp), which makes it the reference for the differential check of the generator.
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "psprt/machine.hpp"
 #include "psprt/ops.hpp"
@@ -205,12 +206,57 @@ bool cond_of(Cpu& c, const Insn& i) {
 
 u64 g_interpreted_instructions = 0;
 
+namespace {
+
+// The interpreter frames of this host thread, outermost first. `direct`: the frame was entered by a call instruction of the frame below it
+// (as opposed to a callback, generated code or an HLE function calling into the interpreter).
+struct Frame {
+  const Cpu* cpu;
+  u32 ra_entry;
+  bool direct;
+};
+thread_local std::vector<Frame> g_frames;
+
+struct FramePush {
+  FramePush(const Cpu& c, u32 ra_entry, bool direct) { g_frames.push_back({&c, ra_entry, direct}); }
+  ~FramePush() { g_frames.pop_back(); }
+};
+
+// Thrown by a `jr ra` that returns past the current frame to frame `index`.
+struct UnwindTo {
+  std::size_t index;
+};
+
+void run(Cpu& c, u32 entry, u32 ra_entry, bool direct);
+
+inline void call_interpreted(Cpu& c, u32 target) {
+  if (!call_native(c, target)) run(c, target, c.r[31], true);
+}
+
+}  // namespace
+
 void interpret(Cpu& c, u32 entry) { interpret_until(c, entry, c.r[31]); }
 
 void interpret_return(Cpu& c, u32 expected_ra) { interpret_until(c, c.r[31], expected_ra); }
 
-void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
+void interpret_until(Cpu& c, u32 entry, u32 ra_entry) { run(c, entry, ra_entry, false); }
+
+namespace {
+
+void run(Cpu& c, u32 entry, u32 ra_entry, bool direct) {
+  const FramePush frame(c, ra_entry, direct);
+  const std::size_t self = g_frames.size() - 1;
   u32 pc = entry;
+  // A return to `t`: true when it ends this frame; otherwise the code goes on at `t` (a return to somewhere else, e.g. through a rewritten return
+  // address). When `t` is where an enclosing frame returns to, the frames up to it are dead and unwound.
+  const auto leave = [&](u32 t) {
+    if (t == ra_entry) return true;
+    for (std::size_t k = self; k > 0 && g_frames[k].direct && g_frames[k].cpu == &c; --k)
+      if (g_frames[k - 1].cpu == &c && g_frames[k - 1].ra_entry == t) throw UnwindTo{k - 1};
+    pc = t;
+    return false;
+  };
+  try {
   for (;;) {
     if (c.m.quitting) throw GameQuit{};
     tick(c, 1);
@@ -279,14 +325,25 @@ void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
       case Kind::Jump:
         exec(c, pc + 4, slot);
         c.r[0] = 0;
+        if (is_import_stub(target)) {  // a tail call of an imported function: the HLE runs, then this function returns
+          call_native(c, target);
+          if (leave(c.r[31])) return;
+          break;
+        }
         pc = target;
         break;
       case Kind::JumpReg: {
         const u32 t = c.r[i.rs()];
         exec(c, pc + 4, slot);
         c.r[0] = 0;
-        if (t == ra_entry && i.rs() == 31) return;
-        pc = t;
+        if (i.rs() == 31) {
+          if (leave(t)) return;
+        } else if (is_import_stub(t)) {
+          call_native(c, t);
+          if (leave(c.r[31])) return;
+        } else {
+          pc = t;
+        }
         break;
       }
       case Kind::Call: {
@@ -294,7 +351,7 @@ void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
         c.r[31] = pc + 8;
         exec(c, pc + 4, slot);
         c.r[0] = 0;
-        if (taken) call(c, target);
+        if (taken) call_interpreted(c, target);
         pc += 8;
         break;
       }
@@ -303,13 +360,18 @@ void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
         if (i.rd()) c.r[i.rd()] = pc + 8;
         exec(c, pc + 4, slot);
         c.r[0] = 0;
-        call(c, t);
+        call_interpreted(c, t);
         pc += 8;
         break;
       }
       default: break;
     }
   }
+  } catch (const UnwindTo& u) {
+    if (u.index != self) throw;
+  }
 }
+
+}  // namespace
 
 }  // namespace psprt

@@ -35,8 +35,15 @@ u64 fnv1a(const u8* data, std::size_t size);
 // Calls the code at `addr` as `jalr` or a tail `jr` does, with the registers as they are: the generated function when there is one, else the
 // interpreter. Returns when the callee returns.
 void call(Cpu& c, u32 addr);
+// The part of call() that is not the interpreter: an HLE import stub or generated code. False (nothing ran) when `addr` has to be interpreted.
+bool call_native(Cpu& c, u32 addr);
+// Whether `addr` is the stub of an imported function (its code is never run: a call or a jump to it is the HLE function).
+bool is_import_stub(u32 addr);
 // The interpreter: runs the code at `entry` that no generated function covers, as a callee of the current caller: executes until a jump through
 // `ra` to the value `ra` held at entry (the return), then returns. Calls to addresses with generated code go through call().
+// A `jr ra` to some other address continues there in the same host frame, unless it is the return address of an enclosing interpreter frame
+// reached through interpreted calls only (code that returns through a rewritten return address, e.g. a patch hook whose callee runs its caller's
+// epilogue): then the frames in between are unwound and that frame returns, so such a return cannot pile up host stack.
 void interpret(Cpu& c, u32 entry);
 // As interpret(), but the run ends at the first `jr ra` to `ra_entry` (instead of the caller's ra).
 void interpret_until(Cpu& c, u32 entry, u32 ra_entry);
