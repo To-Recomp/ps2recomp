@@ -32,7 +32,7 @@ std::vector<Overlay>& overlays() {
   static std::vector<Overlay> o;
   return o;
 }
-int g_active = -1;
+std::vector<std::size_t> g_active;  // the overlays whose code is in RAM now (one per slot; several slots can be loaded at once)
 u32 g_lo = 0xffffffffu, g_hi = 0;  // union of the overlay windows (offsets in RAM)
 
 void sync_window(Cpu& c) {
@@ -40,8 +40,52 @@ void sync_window(Cpu& c) {
   c.ovl_len = g_hi > g_lo ? g_hi - g_lo : 0;
 }
 
+// The game flushes the instruction cache about once a frame, and an overlay is recognised by hashing its code (hundreds of kilobytes for
+// all of them): so the bytes the overlays' code ranges cover are kept as they were at the last identification, and nothing is hashed
+// again while they have not changed.
+struct Watched {
+  std::vector<CodeRange> ranges;  // merged, sorted: the union of every overlay's code ranges
+  std::vector<u8> bytes;          // RAM in those ranges at the last identification (empty: none yet)
+};
+Watched g_watched;
+
+bool unchanged_since_last_identification(Cpu& c) {
+  if (g_watched.bytes.empty()) return false;
+  std::size_t at = 0;
+  for (const CodeRange& r : g_watched.ranges) {
+    const u32 lo = r.begin & 0x1fffff, n = r.end - r.begin;
+    if (std::memcmp(c.m.ram.data() + lo, g_watched.bytes.data() + at, n) != 0) return false;
+    at += n;
+  }
+  return true;
+}
+
+void remember_watched(Cpu& c) {
+  if (g_watched.ranges.empty()) {
+    std::vector<CodeRange> all;
+    for (const Overlay& o : overlays())
+      for (std::size_t k = 0; k < o.desc.nranges; ++k)
+        if ((o.desc.ranges[k].begin & 0x1fffff) + (o.desc.ranges[k].end - o.desc.ranges[k].begin) <= c.m.ram.size()) all.push_back(o.desc.ranges[k]);
+    std::sort(all.begin(), all.end(), [](const CodeRange& a, const CodeRange& b) { return a.begin < b.begin; });
+    for (const CodeRange& r : all) {
+      if (!g_watched.ranges.empty() && r.begin <= g_watched.ranges.back().end) g_watched.ranges.back().end = std::max(g_watched.ranges.back().end, r.end);
+      else g_watched.ranges.push_back(r);
+    }
+  }
+  g_watched.bytes.clear();
+  for (const CodeRange& r : g_watched.ranges) {
+    const u32 lo = r.begin & 0x1fffff;
+    g_watched.bytes.insert(g_watched.bytes.end(), c.m.ram.begin() + lo, c.m.ram.begin() + lo + (r.end - r.begin));
+  }
+}
+
 void identify(Cpu& c) {
-  g_active = -1;
+  if (unchanged_since_last_identification(c)) {
+    c.ovl_dirty = false;
+    return;
+  }
+  static const bool trace = std::getenv("PS1RT_TRACE_OVERLAY") != nullptr;  // debugging aid: the overlays recognised in RAM, at every FlushCache or DMA into their window
+  g_active.clear();
   for (std::size_t i = 0; i < overlays().size(); ++i) {
     const OverlayDesc& d = overlays()[i].desc;
     u64 h = 0xcbf29ce484222325ull;
@@ -51,11 +95,10 @@ void identify(Cpu& c) {
       inside = lo + n <= c.m.ram.size();
       for (u32 j = 0; inside && j < n; ++j) h = (h ^ c.m.ram[lo + j]) * 0x100000001b3ull;
     }
-    if (inside && h == d.hash) {
-      g_active = static_cast<int>(i);
-      break;
-    }
+    if (inside && h == d.hash) g_active.push_back(i);
+    if (trace && inside && h == d.hash) std::fprintf(stderr, "[overlay] %s is in RAM (cycle %llu)\n", d.name, static_cast<unsigned long long>(c.cycles));
   }
+  remember_watched(c);
   c.ovl_dirty = false;
 }
 
@@ -79,6 +122,7 @@ void register_overlay(const OverlayDesc& d) {
   o.desc = d;
   for (std::size_t i = 0; i < d.count; ++i) o.fns.emplace(d.entries[i].addr, d.entries[i].fn);
   overlays().push_back(std::move(o));
+  g_watched = {};
   g_lo = std::min(g_lo, d.base & 0x1fffffu);
   g_hi = std::max(g_hi, (d.base & 0x1fffffu) + d.size);
   if (g_machine) {
@@ -87,9 +131,11 @@ void register_overlay(const OverlayDesc& d) {
   }
 }
 
-const char* current_overlay(Cpu& c) {
+bool overlay_in_ram(Cpu& c, const char* name) {
   if (c.ovl_dirty) identify(c);
-  return g_active >= 0 ? overlays()[g_active].desc.name : nullptr;
+  for (const std::size_t i : g_active)
+    if (std::strcmp(overlays()[i].desc.name, name) == 0) return true;
+  return false;
 }
 
 namespace {
@@ -243,10 +289,11 @@ void call(Cpu& c, u32 addr) {
     const u32 q = p & 0x1fffff;
     if (q - c.ovl_lo < c.ovl_len) {
       if (c.ovl_dirty) identify(c);
-      if (g_active >= 0) {
-        const auto& fns = overlays()[g_active].fns;
-        const auto it = fns.find(addr | 0x80000000u);
-        if (it != fns.end()) {
+      for (const std::size_t i : g_active) {
+        const Overlay& o = overlays()[i];
+        if (q - (o.desc.base & 0x1fffffu) >= o.desc.size) continue;
+        const auto it = o.fns.find(addr | 0x80000000u);
+        if (it != o.fns.end()) {
           it->second(c);
           return;
         }
