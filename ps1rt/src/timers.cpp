@@ -50,9 +50,9 @@ void Timers::write(u32 off, unsigned size, u32 value) {
 }
 
 void Timers::tick(u64 now) {
+  if (now <= last_) return;  // a register access already caught up to the CPU's cycle count, past the device grid point
   const u64 elapsed = now - last_;
   last_ = now;
-  if (elapsed == 0) return;
   for (unsigned i = 0; i < 3; ++i) {
     Counter& t = t_[i];
     const u32 div = divisor(i, t.mode, m_.gpu.cycles_per_scanline());

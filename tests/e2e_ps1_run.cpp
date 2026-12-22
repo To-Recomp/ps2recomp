@@ -30,6 +30,7 @@ constexpr u32 kRet = 0x80001000u;  // where the program returns to: no code ther
 
 struct State {
   u32 r[32], hi, lo, cop0[32], gdata[32], gctrl[32];
+  u64 cycles, next_event;
   std::vector<u8> ram, scratch;
 };
 
@@ -38,6 +39,8 @@ State capture(Machine& m) {
   std::memcpy(s.r, m.cpu.r, sizeof s.r);
   s.hi = m.cpu.hi;
   s.lo = m.cpu.lo;
+  s.cycles = m.cpu.cycles;
+  s.next_event = m.cpu.next_event;
   std::memcpy(s.cop0, m.cpu.cop0, sizeof s.cop0);
   std::memcpy(s.gdata, m.cpu.gte.data, sizeof s.gdata);
   std::memcpy(s.gctrl, m.cpu.gte.ctrl, sizeof s.gctrl);
@@ -50,6 +53,8 @@ void restore(Machine& m, const State& s) {
   std::memcpy(m.cpu.r, s.r, sizeof s.r);
   m.cpu.hi = s.hi;
   m.cpu.lo = s.lo;
+  m.cpu.cycles = s.cycles;
+  m.cpu.next_event = s.next_event;
   std::memcpy(m.cpu.cop0, s.cop0, sizeof s.cop0);
   std::memcpy(m.cpu.gte.data, s.gdata, sizeof s.gdata);
   std::memcpy(m.cpu.gte.ctrl, s.gctrl, sizeof s.gctrl);
@@ -65,6 +70,8 @@ bool same(const State& a, const State& b, const char* what) {
   for (int i = 0; i < 32; ++i)
     if (a.r[i] != b.r[i]) { std::fprintf(stderr, "%s: r%d = 0x%08x, interpreter 0x%08x\n", what, i, b.r[i], a.r[i]); ok = false; }
   if (a.hi != b.hi || a.lo != b.lo) { std::fprintf(stderr, "%s: hi/lo differ\n", what); ok = false; }
+  // Time: every instruction is charged once on every path, so generated code and interpreter end on the same cycle count.
+  if (a.cycles != b.cycles) { std::fprintf(stderr, "%s: %llu cycles, interpreter %llu\n", what, static_cast<unsigned long long>(b.cycles), static_cast<unsigned long long>(a.cycles)); ok = false; }
   for (int i = 0; i < 32; ++i) {
     if (a.cop0[i] != b.cop0[i]) { std::fprintf(stderr, "%s: cop0[%d] = 0x%08x, interpreter 0x%08x\n", what, i, b.cop0[i], a.cop0[i]); ok = false; }
     if (a.gdata[i] != b.gdata[i]) { std::fprintf(stderr, "%s: gte data %d differs\n", what, i); ok = false; }

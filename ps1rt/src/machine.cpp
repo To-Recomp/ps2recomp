@@ -23,12 +23,16 @@ Machine::~Machine() {
 }
 
 void Machine::run_events() {
-  cpu.next_event = cpu.cycles + kQuantum;
-  timers.tick(cpu.cycles);
-  gpu.tick(cpu.cycles);
-  cdrom.tick(cpu.cycles);
-  spu.tick(cpu.cycles);
-  sio.tick(cpu.cycles);
+  // The devices are ticked on a fixed grid of kQuantum cycles, at the grid point itself rather than at the cycle count the CPU happens
+  // to have reached when it noticed: generated code charges a whole block at once and overshoots by up to a block, the interpreter by
+  // an instruction, and the SPU's sample clock, the vertical blank and the timers must not depend on which of the two runs the game.
+  const u64 due = cpu.cycles - cpu.cycles % kQuantum;
+  cpu.next_event = due + kQuantum;
+  timers.tick(due);
+  gpu.tick(due);
+  cdrom.tick(due);
+  spu.tick(due);
+  sio.tick(due);
   if ((i_stat & i_mask) != 0) cpu.cop0[13] |= 0x400; else cpu.cop0[13] &= ~0x400u;
   // Hardware interrupt 0 (IP2) is delivered when SR.IE and SR.IM2 allow it, and not from inside a handler.
   if (!delivering && (i_stat & i_mask) != 0 && (cpu.cop0[12] & 1) && (cpu.cop0[12] & 0x400)) {
