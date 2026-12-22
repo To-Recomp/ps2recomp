@@ -49,6 +49,7 @@ void sceKernelTerminateDeleteThread(Cpu& c) {
   if (t != m.cur && t->state != Thread::State::Dormant) m.terminate(t);
   if (t != m.cur) {
     if (t->host.joinable()) t->host.join();
+    m.free_block(t->stack_block);
     m.threads.erase(it);
   }
   RETV(0);

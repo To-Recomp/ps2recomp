@@ -7,6 +7,7 @@
 #include <filesystem>
 
 #include "ps2recomp/psp_module.hpp"
+#include "psprt/dispatch.hpp"
 #include "test_util.hpp"
 
 using namespace psprt;
@@ -199,7 +200,94 @@ static void test_getstat() {
   fs::remove_all(dir);
 }
 
+// A thread that a higher-priority thread woken while interrupts are disabled (or inside a handler) must still preempt once they are enabled
+// again: the request may not be dropped by the check that finds it cannot switch yet. (A game spinning in CpuSuspendIntr sections starved its
+// sound thread for ever when the vblank woke that thread during one.)
+static void test_preempt_request_survives_disabled_interrupts() {
+  Env e;
+  Thread* running = e.m.create_thread("running", 0x08900000, 32, 0x1000, 0);
+  Thread* sound = e.m.create_thread("sound", 0x08900000, 16, 0x1000, 0);
+  CHECK(running && sound);
+  running->state = Thread::State::Running;
+  e.m.cur = running;
+  sound->state = Thread::State::Waiting;
+  sound->wait = WaitKind::Delay;
+  e.m.wake(sound, 0);
+  CHECK(e.m.need_resched);
+  e.m.intr_disabled = true;
+  e.m.preempt_check();
+  CHECK(e.m.need_resched);  // still wanted
+  e.m.intr_disabled = false;
+  e.m.in_interrupt = true;
+  e.m.preempt_check();
+  CHECK(e.m.need_resched);
+  e.m.in_interrupt = false;
+  e.m.cur = nullptr;  // the scheduler is not run here: only the request is looked at
+}
+
+static bool g_probe_ran = false, g_probe_saw_disabled = true;
+static void probe_thread(Cpu& c) {
+  g_probe_ran = true;
+  g_probe_saw_disabled = c.m.intr_disabled;
+}
+
+// CpuSuspendIntr is per thread: a thread that blocks inside such a section leaves the next one running with interrupts enabled, and gets its own
+// state back when it runs again (a global flag stayed disabled for every later CpuSuspendIntr/CpuResumeIntr pair, so nothing was ever preempted).
+static void test_interrupt_mask_is_per_thread() {
+  static const FuncEntry fe[] = {{0x08900000u, probe_thread}};
+  static const ModuleDesc md = {"test", 0x08900000u, 0x08900000u, 0x08900010u, 0, 0, 0, 0, 0, 0, fe, 1, nullptr, 0};
+  register_module(md);
+  Env e;
+  Thread* a = e.m.create_thread("a", 0x08900000, 32, 0x1000, 0);
+  Thread* b = e.m.create_thread("b", 0x08900000, 16, 0x1000, 0);
+  CHECK(a && b);
+  a->state = Thread::State::Running;
+  e.m.cur = a;
+  e.m.intr_disabled = true;
+  e.m.start_thread(b, 0, nullptr);
+  a->state = Thread::State::Ready;
+  e.m.yield_to(b);  // b runs, ends, and the baton comes back
+  CHECK(g_probe_ran);
+  CHECK(!g_probe_saw_disabled);
+  CHECK(e.m.cur == a);
+  CHECK(e.m.intr_disabled);
+  e.m.intr_disabled = false;
+}
+
+// A thread that has ended keeps its stack: sceKernelStartThread runs it again on the same stack, and only sceKernelDeleteThread gives the memory
+// back (the stack used to be freed when the thread ended, so a restarted thread ran on memory that the next sceKernelCreateThread handed out).
+static void test_stack_lives_until_delete() {
+  static const FuncEntry fe[] = {{0x08900000u, probe_thread}};
+  static const ModuleDesc md = {"test", 0x08900000u, 0x08900000u, 0x08900010u, 0, 0, 0, 0, 0, 0, fe, 1, nullptr, 0};
+  register_module(md);
+  Env e;
+  Thread* a = e.m.create_thread("a", 0x08900000, 32, 0x1000, 0);
+  Thread* t = e.m.create_thread("t", 0x08900000, 16, 0x3000, 0);
+  CHECK(a && t);
+  const u32 block = t->stack_block, stack = t->stack_addr;
+  CHECK(block != 0);
+  a->state = Thread::State::Running;
+  e.m.cur = a;
+  for (int run = 0; run < 2; ++run) {  // started, ended, started again
+    g_probe_ran = false;
+    e.m.start_thread(t, 0, nullptr);
+    a->state = Thread::State::Ready;
+    e.m.yield_to(t);
+    CHECK(g_probe_ran);
+    CHECK(t->state == Thread::State::Dormant);
+    CHECK(t->stack_block == block && e.m.blocks.count(block) == 1);
+    // a thread created now does not get the ended thread's memory
+    Thread* other = e.m.create_thread("other", 0x08900000, 16, 0x1000, 0);
+    CHECK(other && (other->stack_addr + other->stack_size <= stack || other->stack_addr >= stack + 0x3000));
+  }
+  CHECK(e.hle("ThreadManForUser", "sceKernelDeleteThread", {t->id}) == 0);
+  CHECK(e.m.blocks.count(block) == 0);
+}
+
 int main() {
+  test_stack_lives_until_delete();
+  test_interrupt_mask_is_per_thread();
+  test_preempt_request_survives_disabled_interrupts();
   test_mutexes();
   test_vtimer_and_misc();
   test_getstat();

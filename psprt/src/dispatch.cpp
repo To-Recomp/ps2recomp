@@ -25,6 +25,7 @@ struct Bound {
 };
 std::vector<Bound> g_bound;
 std::unordered_map<u32, u32> g_stub_index;  // stub address -> index into g_bound
+u32 g_stub_lo = 0xffffffffu, g_stub_hi = 0;      // [lo, hi] of the stub addresses (masked): a cheap test before the lookup
 bool g_trace_hle = false;
 u64 g_trace_from = 0;
 std::vector<HleEntry>& hle_entries() {
@@ -75,6 +76,8 @@ void bind_imports(Machine& m, const ModuleDesc& module) {
   if (const char* f = std::getenv("PSPRT_TRACE_FROM")) g_trace_from = std::strtoull(f, nullptr, 10);
   g_bound.assign(module.import_count, Bound{});
   g_stub_index.clear();
+  g_stub_lo = 0xffffffffu;
+  g_stub_hi = 0;
   unsigned missing = 0;
   for (std::size_t i = 0; i < module.import_count; ++i) {
     const ImportDesc& d = module.imports[i];
@@ -91,6 +94,8 @@ void bind_imports(Machine& m, const ModuleDesc& module) {
       ++missing;
     }
     g_stub_index[d.stub] = static_cast<u32>(i);
+    g_stub_lo = std::min(g_stub_lo, d.stub & 0x1fffffffu);
+    g_stub_hi = std::max(g_stub_hi, d.stub & 0x1fffffffu);
   }
   if (missing) {
     std::fprintf(stderr, "psprt: %u of %zu imported functions have no HLE implementation yet:", missing, module.import_count);
@@ -132,20 +137,30 @@ void print_hle_stats() {
   for (const Bound* b : v) std::fprintf(stderr, "  hle %-40s %10llu%s\n", (b->library + ":" + b->name).c_str(), static_cast<unsigned long long>(b->calls), b->fn ? "" : "  (not implemented)");
 }
 
-void call(Cpu& c, u32 addr) {
+bool is_import_stub(u32 addr) {
+  addr &= 0x1fffffffu;
+  return addr >= g_stub_lo && addr <= g_stub_hi && g_stub_index.count(addr) != 0;
+}
+
+bool call_native(Cpu& c, u32 addr) {
   addr &= 0x1fffffffu;  // the cached, uncached and kernel views of RAM are one
   const auto stub = g_stub_index.find(addr);
   if (stub != g_stub_index.end()) {
     import_call(c, stub->second);
-    return;
+    return true;
   }
   if (g_module && addr - g_module->text_lo < g_module->text_hi - g_module->text_lo && !c.m.opt.interpret) {
     if (const Fn f = g_table[(addr - g_module->text_lo) >> 2]) {
       f(c);
-      return;
+      return true;
     }
   }
-  interpret(c, addr | (addr < 0x10000000u ? 0u : 0u));
+  return false;
+}
+
+void call(Cpu& c, u32 addr) {
+  addr &= 0x1fffffffu;  // the cached, uncached and kernel views of RAM are one
+  if (!call_native(c, addr)) interpret(c, addr);
 }
 
 }  // namespace psprt
