@@ -41,24 +41,33 @@ public:
   virtual u64 now_ns() = 0;
   // Waits until `until_ns` or until `cv` is notified; the lock is released while waiting. Returning early is allowed.
   virtual void wait_until(std::unique_lock<std::mutex>& lock, std::condition_variable& cv, u64 until_ns) = 0;
+  // Guest execution took `ns` of emulated time. A clock that follows the host's time ignores it; a virtual clock moves forward.
+  virtual void advance(u64 /*ns*/) {}
 };
 
+// Guest time: it moves only when the program executes (KernelConfig::ns_per_poll per unit of work, see Kernel::preempt) and when
+// every thread waits (it jumps to the next deadline), never with the host's speed or load, so a run is reproducible. The
+// kernel's vertical blank, alarms, EE timers, the IOP, the SPU2 and the DMA completions all follow it.
 class VirtualClock : public Clock {
 public:
-  u64 now_ns() override { return now_; }
+  u64 now_ns() override { return now_.load(std::memory_order_relaxed); }
   void wait_until(std::unique_lock<std::mutex>&, std::condition_variable&, u64 until_ns) override {
-    if (until_ns > now_) now_ = until_ns;
+    if (until_ns > now_.load(std::memory_order_relaxed)) now_.store(until_ns, std::memory_order_relaxed);
   }
-  void advance(u64 ns) { now_ += ns; }
+  void advance(u64 ns) override { now_.fetch_add(ns, std::memory_order_relaxed); }
 
 private:
-  u64 now_ = 0;
+  std::atomic<u64> now_{0};
 };
 
 enum class ThreadState : u32 { Running = 1, Ready = 2, Waiting = 4, Suspended = 8, WaitSuspended = 12, Dormant = 16 };
 
 struct KernelConfig {
-  u32 interrupt_stack_top = 0x01FFF000;  // where interrupt handlers run
+  // Where interrupt handlers run: the kernel's own memory below the program (0x90000..0xA0000), as on the real machine. A stack in the
+  // program's memory would overlap the stack of a thread near the top of RAM, and a handler that fires in the middle of a deep call
+  // chain (or of a 4 KiB buffer on the stack) would overwrite its live data.
+  u32 interrupt_stack_top = 0x000A0000;
+  u32 main_stack_top = 0x01FEF000;       // the first thread's stack until the program sets up its own (SetupThread)
   u32 initial_status = 0x10001;          // COP0 Status of a new thread: interrupts enabled (IE and EIE; the program reads IE)
   // The system call table lives in guest memory, one word per call number, as in the real kernel: SetSyscall writes it and games
   // that look for it in kernel memory (and patch it) find it. A zero entry means the kernel's own implementation.
@@ -66,6 +75,10 @@ struct KernelConfig {
   Clock* clock = nullptr;                // not owned; nullptr selects the host clock
   bool trace_syscalls = false;           // print every system call (number, arguments) to stderr
   double vblank_hz = 0;                  // > 0 raises the VBLANK start and end interrupts at this rate
+  // > 0 charges the clock for the code that runs: every backward branch and call of recompiled code (a "poll", about ten
+  // instructions) takes this many ns of guest time. With a VirtualClock this is what makes time pass while threads run; with the
+  // host clock it must stay 0.
+  u32 ns_per_poll = 0;
 };
 
 class Kernel {
@@ -95,6 +108,9 @@ public:
     devices_.push_back({std::move(tick), ~0ull});
   }
   u64 now_ns() { return clock_->now_ns(); }
+  // Runs `fn` on a thread of the program (outside the kernel's lock, between two slices of code) once the clock reaches `at_ns`.
+  // Events due together run in the order they were added. For scripted input, screenshots and memory dumps at a guest time.
+  void at(u64 at_ns, std::function<void()> fn);
   // The interrupt controller registers the program reads and writes directly (INTC_STAT, INTC_MASK) and the GS's CSR flags for the
   // vertical blank.
   u32 thread_pc(s32 id);  // the last function a thread entered (profiling)
@@ -157,6 +173,8 @@ private:
   void deliver(Cpu& base, std::unique_lock<std::mutex>& lk);
   void run_pending(Cpu& base, std::unique_lock<std::mutex>& lk);
   void run_handler(Cpu& base, const Pending& p);
+  void run_timeline(std::unique_lock<std::mutex>& lk);
+  void charge(u64 polls);
 
   // System calls.
   s32 create_thread(u32 param);
@@ -202,6 +220,11 @@ private:
     u64 due;
   };
   std::vector<Device> devices_;
+  struct Timed {
+    u64 at;
+    std::function<void()> fn;
+  };
+  std::vector<Timed> timeline_, timeline_due_;  // Kernel::at events not yet due / due and not yet run
   std::vector<Pending> pending_;                 // interrupt handler calls queued by pump(), run by deliver()
   std::vector<std::pair<int, u32>> raised_;      // (kind, cause) raised by devices and not yet queued
   u32 intc_mask_ = 0, dmac_mask_ = 0, dmac_deferred_ = 0;

@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Tests of the EE kernel: scheduling, semaphores, alarms, interrupts, errors. Threads are C++ functions registered as guest
 // functions; they call the kernel through the same entry point as recompiled code, with the SDK system call numbers.
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ps2rt/kernel.hpp"
@@ -504,6 +508,132 @@ void test_change_priority_returns_old() {
   });
 }
 
+// An interrupt handler runs on a stack of its own, in the kernel's memory: its frames must not land on the stack of the thread it
+// interrupts, which a program keeps at the top of RAM (a 4 KiB LZSS window on the stack was corrupted by the frames of a handler
+// that fired in the middle of the decoding).
+void stack_hog_handler(Cpu& c) {
+  const u32 sp = static_cast<u32>(c.r[29].d[0]);
+  std::memset(c.mem->ptr(sp - 0x800, 0x800), 0x55, 0x800);  // a deep call chain's frames
+  sys(c, I_WAKEUP, static_cast<u32>(g_alarm_main));
+}
+void test_handler_stack_is_not_the_thread_stack() {
+  Env e;
+  Env::table({{0x100100, stack_hog_handler}});
+  bool intact = true;
+  e.kernel->run([&](Cpu& c) {
+    g_alarm_main = sys(c, GET_THREAD_ID);
+    const u32 lo = 0x01FFE800, hi = 0x02000000;  // the live part of a thread stack at the top of RAM
+    std::memset(c.mem->ptr(lo, hi - lo), 0xAA, hi - lo);
+    c.r[29].d[0] = lo;
+    sys(c, SET_ALARM, 100, 0x100100, 0);
+    sys(c, SLEEP_THREAD);
+    const u8* p = c.mem->ptr(lo, hi - lo);
+    for (u32 i = 0; i < hi - lo; ++i) intact = intact && p[i] == 0xAA;
+  });
+  CHECK(intact);
+}
+
+// ---- guest time: a run does not depend on the host ---------------------------------------------------------------------
+
+// Guest time moves with the work the program does (1000 ns per backward branch or call) and with idle jumps, not with the host:
+// the same program gives the same trace whatever the load of the machine, which the host jitter below stands for.
+Kernel* g_gk = nullptr;
+std::mt19937 g_jitter;
+bool g_jitter_on = false;
+void host_jitter() {
+  if (g_jitter_on && (g_jitter() & 7) == 0) std::this_thread::sleep_for(std::chrono::microseconds(g_jitter() % 300));
+}
+void spin(Cpu& c, int polls) {
+  for (int i = 0; i < polls; ++i) {
+    poll(c);
+    if ((i & 1023) == 0) host_jitter();
+  }
+}
+s32 g_gmain = 0;
+void gk_worker(Cpu& c) {
+  note("worker@" + std::to_string(g_gk->now_ns()));
+  spin(c, 300000);  // 300 ms of guest time
+  note("worker-done@" + std::to_string(g_gk->now_ns()));
+  sys(c, WAKEUP_THREAD, static_cast<u32>(g_gmain));
+}
+void gk_vblank(Cpu& c) {
+  note("vblank" + std::to_string(c.r[4].d[0]) + "@" + std::to_string(g_gk->now_ns()));
+}
+
+std::string guest_run(bool jitter) {
+  g_jitter_on = jitter;
+  g_jitter.seed(jitter ? std::random_device{}() : 1);
+  auto mem = std::make_unique<Memory>();
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  cfg.ns_per_poll = 1000;
+  cfg.vblank_hz = 59.94;
+  Kernel kernel(*mem, cfg);
+  g_gk = &kernel;
+  g_log.clear();
+  Env::table({{0x100100, gk_worker}, {0x100200, gk_vblank}});
+  kernel.at(100000000ull, [] { note("at100ms@" + std::to_string(g_gk->now_ns())); });
+  kernel.at(50000000ull, [] { note("at50ms@" + std::to_string(g_gk->now_ns())); });
+  kernel.run([](Cpu& c) {
+    g_gmain = sys(c, GET_THREAD_ID);
+    sys(c, ADD_INTC, 2, 0x100200, 0, 0);
+    sys(c, ENABLE_INTC, 2);
+    spawn(c, 0x100100, 5);
+    sys(c, SLEEP_THREAD);  // the worker runs while main waits; vblanks arrive in between
+    spin(c, 1000);
+    note("main@" + std::to_string(g_gk->now_ns()));
+  });
+  g_gk = nullptr;
+  return joined();
+}
+
+void test_guest_time_is_reproducible() {
+  const std::string quiet = guest_run(false);
+  const std::string again = guest_run(false);
+  const std::string loaded = guest_run(true);
+  const std::string loaded2 = guest_run(true);
+  CHECK(quiet == again);
+  CHECK(quiet == loaded);
+  CHECK(quiet == loaded2);
+  // The worker spun 300000 polls at 1000 ns: the clock reads about 300 ms (whole slices are charged) when it ends, and the timeline events run in time order
+  // at the first slice boundary after their time (a slice is 4096 polls, 4.1 ms).
+  const auto find = [&](const std::string& key) {
+    const auto at = quiet.find(key);
+    return at == std::string::npos ? -1ll : std::stoll(quiet.substr(at + key.size()));
+  };
+  const long long done = find("worker-done@");
+  CHECK(done >= 290000000ll && done < 310000000ll);
+  const long long t50 = find("at50ms@"), t100 = find("at100ms@");
+  CHECK(t50 >= 50000000ll && t50 < 56000000ll);
+  CHECK(t100 >= 100000000ll && t100 < 106000000ll);
+  CHECK(quiet.find("at50ms") < quiet.find("at100ms"));
+  CHECK(quiet.find("vblank2@") != std::string::npos);
+  g_jitter_on = false;
+}
+
+// COP0 Count reads the guest clock: 294.912 cycles per microsecond of guest time, the same on every run.
+u32 g_count_before = 0, g_count_after = 0;
+void gk_count(Cpu& c) {
+  op_mfc0(c, 8, 9);
+  g_count_before = static_cast<u32>(c.r[8].d[0]);
+  spin(c, 10000);  // two whole slices of 4097 polls are charged: 8.194 ms
+  op_mfc0(c, 8, 9);
+  g_count_after = static_cast<u32>(c.r[8].d[0]);
+}
+void test_count_follows_guest_clock() {
+  auto mem = std::make_unique<Memory>();
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  cfg.ns_per_poll = 1000;
+  Kernel kernel(*mem, cfg);
+  Env::table({{0x100100, gk_count}});
+  kernel.run([](Cpu& c) { call(c, 0x100100); });
+  const u32 spent = g_count_after - g_count_before;
+  CHECK(spent >= 2400000u && spent <= 2450000u);  // 8.194 ms * 294.912 MHz
+}
+
 int main() {
   test_priorities();
   test_change_priority_returns_old();
@@ -524,6 +654,9 @@ int main() {
   test_user_syscall();
   test_dispatch_lock();
   test_deci2_send_completes();
+  test_handler_stack_is_not_the_thread_stack();
+  test_guest_time_is_reproducible();
+  test_count_follows_guest_clock();
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

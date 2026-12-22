@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/hardware.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -32,7 +33,23 @@ int channel_of(u32 addr) {
 }
 
 // DMA addresses: bit 31 selects the scratchpad, the rest is a physical address.
-u32 resolve(u32 a) { return (a & 0x80000000u) ? (0x70000000u | (a & 0x3FF0u)) : (a & 0x0FFFFFF0u); }
+// The scratchpad is also reached by its own address (0x70000000), which is how programs usually hand it to a channel.
+u32 resolve(u32 a) {
+  if ((a & 0x80000000u) || (a & 0xF0000000u) == 0x70000000u) return 0x70000000u | (a & 0x3FF0u);
+  return a & 0x0FFFFFF0u;
+}
+
+// A transfer that runs off the end of the scratchpad continues at its start: the DMA address counter of the scratchpad is 14 bits wide
+// (a stream buffer there is a ring that the program refills behind the reader).
+void wrap_scratchpad(u32& addr) {
+  if (addr == 0x70000000u + Memory::kScratchSize) addr = 0x70000000u;
+}
+
+// Quadwords from `addr` (a resolved address) to the end of the memory it lies in; 0 when it is not plain memory.
+u32 quadwords_to_end(u32 addr) {
+  if ((addr & 0xFFFFC000u) == 0x70000000u) return (Memory::kScratchSize - (addr & (Memory::kScratchSize - 1))) / 16;
+  return addr < Memory::kRamSize ? (Memory::kRamSize - addr) / 16 : 0;
+}
 
 }  // namespace
 
@@ -292,6 +309,7 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
   }
   const int ch = channel_of(addr);
   if (ch == 4 && (addr & 0xFF) == 0 && !(v & 0x100)) ipu_stop();
+  if (ch == 3 && (addr & 0xFF) == 0 && !(v & 0x100)) ipu_stop_from();
   if (ch >= 0 && (addr & 0xFF) == 0 && (v & 0x100)) dma_start(static_cast<unsigned>(ch), addr & ~0xFFu);
 }
 
@@ -350,7 +368,12 @@ void EeHardware::ipu_pump() {
       }
       while (ipu_spill_.empty() && !ipu_to_.empty()) {
         IpuSegment& s = ipu_to_.front();
-        const u32 took = ipu_.dma_to_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(s.qwords) * 16), s.qwords);
+        wrap_scratchpad(s.addr);
+        // As for channel 3: a program may hand over more than lies in memory from the address (a stream buffer in the scratchpad) and stop
+        // the channel when it has what it needs; only what the IPU reads has to be there.
+        const u32 room = quadwords_to_end(s.addr);
+        if (room == 0) throw Fault("channel 4 address is not memory");
+        const u32 took = ipu_.dma_to_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(std::min(s.qwords, room)) * 16), std::min(s.qwords, room));
         if (!took) break;
         ipu_in_taken_.fetch_add(took);
         s.addr += took * 16;
@@ -365,7 +388,14 @@ void EeHardware::ipu_pump() {
       receiving = true;
       while (!ipu_from_.empty()) {
         IpuSegment& s = ipu_from_.front();
-        const u32 got = ipu_.dma_from_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(s.qwords) * 16), s.qwords);
+        if (ipu_.output_qwords() == 0) break;
+        wrap_scratchpad(s.addr);
+        // A program often asks for far more than it will ever receive (a stream's whole buffer, up to 1 MB) and stops the channel when
+        // it has enough: only what the IPU delivers has to fit. The data moves as long as it lies in memory; the rest is a bus error.
+        const u32 room = quadwords_to_end(s.addr);
+        if (room == 0) throw Fault("channel 3 address 0x" + [&] { char b[16]; std::snprintf(b, sizeof b, "%08x", s.addr); return std::string(b); }() + " is not memory");
+        const u32 want = std::min(s.qwords, room);
+        const u32 got = ipu_.dma_from_ipu(mem_.wptr(s.addr, static_cast<std::size_t>(want) * 16, "IPU DMA 3"), want);
         if (!got) break;
         if (log) {
           const u16* h = static_cast<const u16*>(static_cast<const void*>(mem_.ptr(s.addr, 16)));
@@ -373,6 +403,7 @@ void EeHardware::ipu_pump() {
         }
         ipu_out_delivered_.fetch_add(got);
         s.addr += got * 16;
+        s.vaddr += got * 16;
         s.qwords -= got;
         progress = true;
         if (s.qwords == 0) ipu_from_.erase(ipu_from_.begin());
@@ -409,7 +440,35 @@ void EeHardware::ipu_stop() {
   }
 }
 
+// Clearing STR of channel 3 likewise stops it where it is: what was not delivered stays unmoved and its registers keep the position.
+void EeHardware::ipu_stop_from() {
+  std::lock_guard<std::mutex> ig(ipu_mu_);
+  if (ipu_from_.empty()) return;
+  ipu_sync_regs();
+  std::uint64_t left = 0;
+  for (const IpuSegment& s : ipu_from_) left += s.qwords;
+  ipu_from_.clear();
+  ipu_out_final_.set = false;  // the registers keep the position the transfer stopped at
+  ipu_out_requested_.fetch_sub(left);
+  std::lock_guard<std::mutex> g(mu_);
+  for (std::size_t i = 0; i < dma_done_.size();) {
+    if (dma_done_[i].channel == 3) dma_done_.erase(dma_done_.begin() + static_cast<std::ptrdiff_t>(i));
+    else ++i;
+  }
+}
+
 void EeHardware::ipu_sync_regs() {
+  if (ipu_out_final_.set) {
+    std::lock_guard<std::mutex> g(mu_);
+    const u32 base = kChcr[3];
+    if (!ipu_from_.empty()) {
+      regs_[base + 0x10] = ipu_from_.front().vaddr;
+      regs_[base + 0x20] = ipu_from_.front().qwords;
+    } else {
+      regs_[base + 0x10] = ipu_out_final_.madr;
+      regs_[base + 0x20] = 0;
+    }
+  }
   if (!ipu_final_.set) return;
   std::lock_guard<std::mutex> g(mu_);
   const u32 base = kChcr[4];
@@ -452,14 +511,18 @@ void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords, u32 tadr_after
       }
       const std::size_t n = static_cast<std::size_t>(qwords) * 16;
       const u32 spr = 0x70000000u | (sadr & 0x3FF0u);
-      if (channel == 9) std::memcpy(mem_.ptr(spr, n), mem_.ptr(p, n), n);
-      else std::memcpy(mem_.ptr(p, n), mem_.ptr(spr, n), n);
+      if (channel == 9) std::memcpy(mem_.wptr(spr, n, "SPR DMA"), mem_.ptr(p, n), n);
+      else std::memcpy(mem_.wptr(p, n, "SPR DMA"), mem_.ptr(spr, n), n);
       break;
     }
     case 3:    // fromIPU: `addr` is where the decoded data goes
     case 4: {  // toIPU: `addr` is the source
       std::lock_guard<std::mutex> g(ipu_mu_);
       if (channel == 4) ipu_final_.set = true;
+      if (channel == 3) {
+        ipu_out_final_.set = true;
+        ipu_out_final_.madr = addr + qwords * 16;
+      }
       (channel == 3 ? ipu_from_ : ipu_to_).push_back({p, qwords, addr, tadr_after, chained, tag_hi});
       (channel == 3 ? ipu_out_requested_ : ipu_in_queued_).fetch_add(qwords);
       ipu_pump();
@@ -482,6 +545,11 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
   int depth = 0;
   u32 moved = 0;
   bool finished = false;
+  u32 tag_at = 0, tag_qwc = 0, tag_id = 0, tag_data = 0;  // the tag being run, for the report of a bus error
+  struct Seen {
+    u32 at, qwc, id, addr;
+  } seen[8] = {};  // the last tags, oldest overwritten
+  unsigned nseen = 0;
   try {
   if (channel == 4) {  // a chain stopped in the middle of a tag resumes with the rest of that tag's data (QWC at MADR)
     u32 madr, qwc;
@@ -505,6 +573,8 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
     const bool irq = ((tag >> 31) & 1) != 0;
     if (log) std::fprintf(stderr, "[hw]   tag at 0x%08x: qwc %u id %u irq %d addr 0x%08x\n", tadr, qwc, id, irq ? 1 : 0, addr);
     chcr = (chcr & 0xFFFFu) | static_cast<u32>(tag & 0xFFFF0000u);
+    tag_at = tadr, tag_qwc = qwc, tag_id = id, tag_data = id == 0 || id >= 3 ? addr : tadr + 16;
+    seen[nseen++ % 8] = {tadr, qwc, id, addr};
     if (tte) {
       if (channel == 1) {
         vif1_.write_words(mem_.ptr(t + 8, 8), 2);
@@ -545,7 +615,11 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
     if (end || (irq && tie)) break;
   }
   } catch (const Fault& e) {  // a tag or its data lies outside memory: the transfer stops with a bus error
-    std::fprintf(stderr, "[hw] DMA channel %u stopped by a bus error: %s\n", channel, e.what());
+    std::fprintf(stderr, "[hw] DMA channel %u stopped by a bus error: %s (tag at 0x%08x: qwc %u id %u data 0x%08x)\n", channel, e.what(), tag_at, tag_qwc, tag_id, tag_data);
+    for (unsigned k = nseen > 8 ? nseen - 8 : 0; k < nseen; ++k) {
+      const Seen& t = seen[k % 8];
+      std::fprintf(stderr, "[hw]   tag at 0x%08x: qwc %u id %u addr 0x%08x\n", t.at, t.qwc, t.id, t.addr);
+    }
   }
   if (channel == 4) {  // D4_TADR follows the transfer (ipu_sync_regs)
     {
@@ -590,13 +664,13 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
       if (channel == 4) {
         std::lock_guard<std::mutex> ig(ipu_mu_);
         ipu_final_.chained = false;
-      } else {
+      } else if (channel != 3) {  // channel 3 shows its progress (ipu_sync_regs)
         std::lock_guard<std::mutex> g(mu_);
         regs_[base + 0x10] = madr + qwc * 16;
         regs_[base + 0x20] = 0;
       }
     }
-    if (channel == 4) {
+    if (channel == 3 || channel == 4) {
       std::lock_guard<std::mutex> ig(ipu_mu_);
       ipu_sync_regs();
     }

@@ -118,6 +118,9 @@ Reg128 Memory::rd128(u32 addr) {
 
 void Memory::wr128(u32 addr, const Reg128& v) {
   addr &= ~15u;
+#ifdef PS2RT_STORE_WATCH
+  if (watch_hi) note_write(addr, 16, v.d[0], "store128");
+#endif
   if (is_accelerated_ram(addr)) addr &= 0x01FFFFFFu;
   const u32 p = addr & 0x1FFFFFFFu;
   if (p <= kRamSize - 16) {

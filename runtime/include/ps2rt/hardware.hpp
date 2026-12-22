@@ -77,8 +77,12 @@ private:
   // A running channel 4 transfer shows its progress in D4_MADR, D4_QWC and D4_TADR, as the hardware does: programs size their
   // stream buffers from them. Once everything moved they hold the values a finished transfer leaves.
   void ipu_sync_regs();
-  void ipu_stop();
+  void ipu_stop();  // STR of channel 4 cleared
   struct { bool set = false, chained = false; u32 madr = 0, tadr = 0; } ipu_final_;
+  // Channel 3 (from the IPU) shows its progress the same way: D3_MADR and D3_QWC follow the quadwords that arrived, and once all of them
+  // did, MADR is the end of the buffer and QWC 0. `madr` is the end of the last transfer started.
+  struct { bool set = false; u32 madr = 0; } ipu_out_final_;
+  void ipu_stop_from();
   std::mutex ipu_mu_;  // guards ipu_ and the queues below; taken before (never inside) the kernel's lock
   Ipu ipu_;
   std::vector<IpuSegment> ipu_to_, ipu_from_;

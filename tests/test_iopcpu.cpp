@@ -1801,6 +1801,57 @@ void test_sif_sreg_and_send_cmd_intr() {
   });
 }
 
+// Commands the EE sends in quick succession arrive in the same IOP receive buffer; a module's handler runs a little later (the IOP
+// takes the interrupt when its time slice comes) and must still see each packet as it was sent, in order.
+void test_sif_commands_are_not_overwritten() {
+  Env e;
+  Iop& iop = *e.iop;
+  e.kernel->run([&](Cpu& c) {
+    g_main = sys(c, 47);
+    sys(c, 18, 5, 0x100100, 0, 0);
+    sys(c, 22, 5);
+    send_cmd(c, 0x80000002, {kPktBuf});
+    send_cmd(c, 0x80000002, {}, 0, 0, 0, 1);
+    wait_packets(c, 1);
+    const Server lf = bind(c, 0x80000006);
+    IrxAsm s;
+    s.imports("sifcmd", 0x0101, {10});
+    s.label("_start");
+    s.ins({addiu(sp, sp, static_cast<u32>(-24)), sw(ra, 20, sp), addiu(a0, zero, 0x55)});
+    s.la(a1, "handler");
+    s.ins(addu(a2, zero, zero));
+    s.jal("sifcmd:10");
+    s.ins({addu(v0, zero, zero), lw(ra, 20, sp), addiu(sp, sp, 24), jr(ra), nop});
+    s.label("handler");  // (packet, arg): log the first payload word
+    s.ins({lw(t1, 16, a0), nop});
+    s.la(t0, "d_log");
+    s.ins({lw(t2, 0, t0), nop, sll(t3, t2, 2), addu(t3, t3, t0), sw(t1, 4, t3), addiu(t2, t2, 1), sw(t2, 0, t0), jr(ra), nop});
+    s.label("data");
+    s.label("d_log");
+    for (int i = 0; i < 8; ++i) s.word(0);
+    const auto st = s.build("cmdlog", "_start", "data");
+    load_module_buffer(c, lf, st.elf, "", 0);
+    IopRuntime* rt = iop.runtime();
+    CHECK(rt != nullptr);
+    if (!rt) return;
+    send_cmd(c, 0x55, {0x1111});
+    send_cmd(c, 0x55, {0x2222});
+    send_cmd(c, 0x55, {0x3333});
+    const u8* log = iop.ram(rt->modules()[0].base + st.labels.at("d_log"), 16);
+    u32 w[4] = {};
+    for (int i = 0; i < 200; ++i) {
+      std::memcpy(w, log, 16);
+      if (w[0] >= 3) break;
+      sys(c, 24, 200, 0x100200, 0);
+      sys(c, 50);
+    }
+    CHECK_EQ(w[0], 3);
+    CHECK_EQ(w[1], 0x1111);
+    CHECK_EQ(w[2], 0x2222);
+    CHECK_EQ(w[3], 0x3333);
+  });
+}
+
 void test_spu2_adapter() {
   // The real chip behind the bus: the register window reaches it, and its interrupt callback raises the IOP's SPU line.
   Spu2 spu;
@@ -1829,6 +1880,7 @@ int main() {
   test_irx_format();
   test_modules_run();
   test_sif_sreg_and_send_cmd_intr();
+  test_sif_commands_are_not_overwritten();
   test_spu2_adapter();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

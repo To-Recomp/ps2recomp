@@ -69,6 +69,7 @@ void call(Cpu& c, u32 addr);
 struct Hooks {
   void (*syscall)(Cpu& c, u32 pc) = nullptr;
   void (*preempt)(Cpu& c) = nullptr;
+  u64 (*now_ns)(Cpu& c) = nullptr;  // the guest clock, for COP0 Count; null before a kernel runs
 };
 Hooks& hooks();
 
@@ -81,6 +82,9 @@ void preempt_slow(Cpu& c);
 // it: a program that polls a register for a completion must give the kernel, which finishes the device's work, a chance within a
 // few polls rather than after thousands.
 extern thread_local int* running_budget;
+// Polls the thread that entered the kernel through preempt_slow spent since its last slice (device reads count extra): the work the
+// kernel charges to the guest clock.
+extern thread_local int slice_polls;
 // Called on every backward branch and function entry: a counter, and the kernel on the rare overflow.
 inline void poll(Cpu& c) {
   if (--c.budget < 0) preempt_slow(c);

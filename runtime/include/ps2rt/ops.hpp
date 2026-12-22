@@ -177,7 +177,7 @@ inline void op_sdr(Cpu& c, unsigned rt, unsigned rs, s32 o) {
 }
 
 // ---- COP0 and system ----------------------------------------------------------------------------------------------
-inline void op_mfc0(Cpu& c, unsigned rt, unsigned rd) { ws(c, rt, static_cast<s32>(rd == 9 ? host_count() : c.cop0[rd & 31])); }
+inline void op_mfc0(Cpu& c, unsigned rt, unsigned rd) { ws(c, rt, static_cast<s32>(rd == 9 ? guest_count(c) : c.cop0[rd & 31])); }
 inline void op_mtc0(Cpu& c, unsigned rt, unsigned rd) { c.cop0[rd & 31] = W(c, rt); }
 inline void op_ei(Cpu& c) { c.cop0[12] |= 0x10000; }   // Status.EIE
 inline void op_di(Cpu& c) { c.cop0[12] &= ~0x10000u; }

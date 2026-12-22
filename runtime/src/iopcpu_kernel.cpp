@@ -558,11 +558,21 @@ bool IopRuntime::rpc_enqueue(const RpcRequest& req) {
   return true;
 }
 
-bool IopRuntime::sif_command(u32 cid, u32 pkt) {
+bool IopRuntime::sif_command(u32 cid, u32 pkt, u32 size) {
   auto it = cmd_handlers_.find(cid);
   if (it == cmd_handlers_.end()) return false;
   const Callback cb = it->second;
-  schedule_event(1, [this, cb, pkt] { call_guest(cb, pkt, cb.arg); });
+  // A SIF command packet is at most 112 bytes. The ring holds more packets than the IOP can fall behind by between two of its
+  // time slices.
+  constexpr u32 kSlot = 128, kSlots = 256;
+  if (!cmd_ring_) cmd_ring_ = sysmem_alloc(kSlot * kSlots);
+  u8* src = mem(pkt, std::min<u32>(size, kSlot));
+  u32 copy = pkt;
+  if (cmd_ring_ && src) {
+    copy = cmd_ring_ + (cmd_slot_++ % kSlots) * kSlot;
+    std::memcpy(mem(copy, kSlot), src, std::min<u32>(size, kSlot));
+  }
+  schedule_event(1, [this, cb, copy] { call_guest(cb, copy, cb.arg); });
   return true;
 }
 
