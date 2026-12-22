@@ -31,6 +31,7 @@ public:
 
   bool open(const std::string& path, std::string* error);
   bool opened() const { return !tracks_.empty(); }
+  void close() { tracks_.clear(); segs_.clear(); files_.clear(); leadout_ = 0; }
   const std::vector<Track>& tracks() const { return tracks_; }
   u32 leadout() const { return leadout_; }
 
