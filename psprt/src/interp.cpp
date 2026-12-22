@@ -230,6 +230,7 @@ struct UnwindTo {
 void run(Cpu& c, u32 entry, u32 ra_entry, bool direct);
 
 inline void call_interpreted(Cpu& c, u32 target) {
+  target &= 0x1fffffffu;  // as call(): one view of RAM
   if (!call_native(c, target)) run(c, target, c.r[31], true);
 }
 
@@ -325,7 +326,7 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct) {
       case Kind::Jump:
         exec(c, pc + 4, slot);
         c.r[0] = 0;
-        if (is_import_stub(target)) {  // a tail call of an imported function: the HLE runs, then this function returns
+        if (c.m.opt.interpret && is_import_stub(target)) {  // a tail call of an imported function (--interpret only): the HLE runs, then this function returns
           call_native(c, target);
           if (leave(c.r[31])) return;
           break;
@@ -338,7 +339,7 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct) {
         c.r[0] = 0;
         if (i.rs() == 31) {
           if (leave(t)) return;
-        } else if (is_import_stub(t)) {
+        } else if (c.m.opt.interpret && is_import_stub(t)) {
           call_native(c, t);
           if (leave(c.r[31])) return;
         } else {

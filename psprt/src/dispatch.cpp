@@ -159,6 +159,7 @@ bool call_native(Cpu& c, u32 addr) {
 }
 
 void call(Cpu& c, u32 addr) {
+  addr &= 0x1fffffffu;  // the cached, uncached and kernel views of RAM are one
   if (!call_native(c, addr)) interpret(c, addr);
 }
 

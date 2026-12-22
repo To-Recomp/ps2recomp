@@ -50,7 +50,9 @@ void test_tail_call_of_import_stub() {
   static const ImportDesc imports[] = {{kBase + 0x300, "Kernel_Library", 0x092968f8u, "sceKernelCpuSuspendIntr"}};
   static const ModuleDesc md = {"test", kBase, kBase, kBase + 0x400, 0, 0, 0, 0, 0, 0, nullptr, 0, imports, 1};
   for (int via_register = 0; via_register < 2; ++via_register) {
-    Env e;
+    Options o;
+    o.interpret = true;
+    Env e(o);
     bind_imports(e.m, md);
     const u32 tail = kBase + 0x100;
     const u32 main_code[] = {addiu(sp, sp, -16), sw(ra, sp, 0), jal(tail), nop, lw(ra, sp, 0), addiu(sp, sp, 16), jr(ra), nop};
