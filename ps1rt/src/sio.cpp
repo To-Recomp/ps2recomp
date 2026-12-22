@@ -441,7 +441,8 @@ void Sio::set_pad(unsigned port, u16 buttons, u8 rx, u8 ry, u8 lx, u8 ly, bool a
   std::lock_guard<std::mutex> lk(impl_->mu);
   PadState& p = impl_->pad[port];
   p.present = true;
-  if (analog && !p.analog_cap) p.mode_analog = true;  // a DualShock plugged in starts with its analog LED on
+  // A DualShock powers up in digital mode (id 0x41, analog LED off) like on the console: only a game that sends the configuration commands
+  // (0x43/0x44) switches it to analog. A library written for the digital pad (PsyQ before the DualShock) recognises nothing else.
   if (!analog) { p.mode_analog = false; p.config = false; }
   p.analog_cap = analog;
   p.buttons = buttons;
