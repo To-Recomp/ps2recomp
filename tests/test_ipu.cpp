@@ -977,7 +977,7 @@ void test_idec_options_and_dc_prediction() {
     if (slice_header) {
       r.cmd(cmd_fdec(0));
       CHECK((r.ctrl() & (1u << 15)) != 0);  // SCD: a start code follows
-      CHECK((r.ctrl() & (1u << 14)) == 0);  // ECD: but not the sequence end code
+      CHECK((r.ctrl() & (1u << 14)) == 0);  // ECD: it is a start code, not an error
       r.cmd(cmd_fdec(32));
       CHECK_EQ(r.data() >> 24, 0xEAu);       // macroblock 2 starts "1" (type), "110" (DC size 4), "1010" (+10)
     }
@@ -1001,17 +1001,30 @@ void test_start_code_flags() {
     r.cmd(cmd_fdec(fb));
     return (r.ctrl() >> 14) & 3;  // bit 0 ECD, bit 1 SCD
   };
-  CHECK_EQ(flags(0x30, 0xB7, 12), 3);   // zero padding to the byte boundary, then 00 00 01 B7: SCD and ECD
-  CHECK_EQ(flags(0x30, 0xB3, 12), 2);   // sequence_header_code: SCD only
+  CHECK_EQ(flags(0x30, 0xB7, 12), 2);   // zero padding to the byte boundary, then 00 00 01 B7: SCD (the sequence end code is a start code)
+  CHECK_EQ(flags(0x30, 0xB3, 12), 2);   // sequence_header_code: SCD
   CHECK_EQ(flags(0x34, 0xB7, 12), 0);   // the padding bits are not zero
-  CHECK_EQ(flags(0x34, 0xB7, 16), 3);   // byte aligned at the start code
+  CHECK_EQ(flags(0x34, 0xB7, 16), 2);   // byte aligned at the start code
   CHECK_EQ(flags(0x34, 0xB7, 8), 0);
+  // After the zero padding, a non-zero value that is not 00 00 01 is an error code (ECD); extra zero bytes are skipped first
+  {
+    Rig e;
+    e.cmd(cmd_bclr(0));
+    CHECK(e.send({0x12, 0x30, 0x00, 0x00, 0x02, 0x55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+    e.cmd(cmd_fdec(12));
+    CHECK_EQ((e.ctrl() >> 14) & 3, 1);
+    Rig z;
+    z.cmd(cmd_bclr(0));
+    CHECK(z.send({0x12, 0x30, 0x00, 0x00, 0x00, 0x00, 0x01, 0xB7, 0, 0, 0, 0, 0, 0, 0, 0}));
+    z.cmd(cmd_fdec(12));
+    CHECK_EQ((z.ctrl() >> 14) & 3, 2);
+  }
   // BCLR clears both
   Rig r;
   r.cmd(cmd_bclr(0));
   CHECK(r.send({0x00, 0x00, 0x01, 0xB7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
   r.cmd(cmd_fdec(0));
-  CHECK_EQ((r.ctrl() >> 14) & 3, 3);
+  CHECK_EQ((r.ctrl() >> 14) & 3, 2);
   r.cmd(cmd_bclr(0));
   CHECK_EQ((r.ctrl() >> 14) & 3, 0);
   // IPU_TOP shows the code the library polls for
