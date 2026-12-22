@@ -3,14 +3,31 @@
 #pragma once
 
 #include <atomic>
+#include <map>
+#include <string>
 #include <mutex>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <vector>
+#include <algorithm>
 
 #include "ps2rt/gs.hpp"
+#include "ps2rt/gs_backend.hpp"
 #include "ps2rt/gs_mem.hpp"
 
 namespace ps2rt {
+
+// Bytes of local memory (whole pages) that rows y0..y1 of a buffer or image of this format can occupy.
+inline void gs_page_range(const gsmem::Fmt& f, std::uint32_t bp, std::uint32_t bw, int y0, int y1, std::uint64_t& lo, std::uint64_t& hi) {
+  std::uint32_t ppr = f.wide ? ((bw + 1) >> 1) : bw;
+  if (ppr == 0) ppr = 1;
+  const std::uint64_t base = static_cast<std::uint64_t>(bp) * 256;
+  lo = base + static_cast<std::uint64_t>(std::max(y0, 0) >> f.ph_sh) * ppr * 8192;
+  hi = base + (static_cast<std::uint64_t>(std::max(y1, 0) >> f.ph_sh) + 1) * ppr * 8192;
+  if (hi > (4u << 20)) hi = 4u << 20;
+  if (lo > hi) lo = hi;
+}
 
 struct Gs::Impl {
   using u8 = std::uint8_t;
@@ -40,14 +57,7 @@ struct Gs::Impl {
   u64 bitbltbuf = 0, trxpos = 0, trxreg = 0, trxdir = 0;
 
   // ---- vertex queue ----
-  struct Vtx {
-    i32 x = 0, y = 0;     // 12.4 fixed point, before XYOFFSET
-    u32 z = 0;
-    u32 rgba = 0;
-    u32 fog = 0;
-    float s = 0, t = 0, q = 1;
-    u32 u = 0, v = 0;     // UV registers, 12.4 fixed point texel coordinates
-  };
+  using Vtx = GsVtx;
   Vtx vq[3];
   int vn = 0;
 
@@ -91,8 +101,14 @@ struct Gs::Impl {
   void local_copy();
   bool frame_compose(Frame& out);
 
-  struct Draw;
+  using Draw = GsDraw;
   void draw_primitive();
+  void draw_software(const Draw& d);
+  void dispatch_backend(const Draw& d);
+  // PS2RT_GS_FEATURES=1: a histogram of the drawing states of the primitives (what a host backend has to support), in stats().
+  bool feature_stats = false;
+  std::map<std::string, u64> features;
+  void note_features(const Draw& d);
   void draw_triangle(const Draw& d, const Vtx& a, const Vtx& b, const Vtx& c);
   void draw_line(const Draw& d, const Vtx& a, const Vtx& b);
   // mode 0: draw now (large sprites may use several threads); 1: from the vertex queue, may be queued in the batch; 2: run by a
@@ -111,6 +127,19 @@ struct Gs::Impl {
   struct TriBatch;
   TriBatch* tris = nullptr;
   bool tris_has = false;
+  // The pluggable backend (see gs_backend.hpp). Null: the software rasterizer above draws into local memory itself.
+  std::unique_ptr<GsBackend> backend;
+  u64 clut_gen = 0;
+  u64 stat_fallbacks = 0;  // primitives the backend refused (drawn by the software rasterizer)
+  void mem_read(u64 lo, u64 hi) { if (backend) backend->read_memory(static_cast<u32>(std::min<u64>(lo, 4u << 20)), static_cast<u32>(std::min<u64>(hi, 4u << 20))); }
+  void mem_write(u64 lo, u64 hi) { if (backend) backend->write_memory(static_cast<u32>(std::min<u64>(lo, 4u << 20)), static_cast<u32>(std::min<u64>(hi, 4u << 20))); }
+  // Buffers drawn into (for Gs::compare_shadow).
+  struct BufUse { int psm; u32 bp, bw; int maxy; };
+  bool track_buffers = false;
+  std::vector<BufUse> buffers;
+  void note_buffer(const Draw& d);
+  u64 xr_lo = 0, xr_hi = 0;  // bytes of local memory the transfer in progress covers
+  bool xr_read = false;       // read_memory was called for them
   u64 state_ver = 0;   // counts writes to registers a primitive captures; equal versions and PRIM attributes give equal Draws
   u64 draw_key = 0;    // the key of the Draw being built by draw_primitive()
   bool defer_tri(const Draw& d, const TriJob& job);

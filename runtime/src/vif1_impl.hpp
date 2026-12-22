@@ -22,6 +22,11 @@ struct Vif1::Impl {
   GifSink* sink;
   vu1::Core vu;
 
+  // Vif1::start_capture (see replay.hpp): the microprogram runs are written to a file for replay checks.
+  std::unique_ptr<replay::Vu1Writer> cap;
+  std::uint64_t cap_max = 0, cap_done = 0;  // runs to write (0: no limit) and written
+  void run_vu(u32 addr);
+
   u32 stat = 0, err = 0, mark = 0, cycle_reg = 0, mode = 0, mask = 0, code = 0, num = 0;
   u32 itops = 0, base = 0, ofst = 0, tops = 0, itop = 0, top = 0;
   u32 row[4] = {0, 0, 0, 0}, col[4] = {0, 0, 0, 0};

@@ -4,16 +4,42 @@
 #include <algorithm>
 #include <cstring>
 
+#include <cstdlib>
+#include <string>
+
 #include "gs_impl.hpp"
+#include "ps2rt/replay.hpp"
 
 namespace ps2rt {
 
 using Impl = Gs::Impl;
 
-Impl::Impl(u8* vram_ptr) : vram(vram_ptr) {}
+namespace {
+// Brackets the calls into the backend from one entry point (the host backend makes its context current for them).
+struct BackendScope {
+  GsBackend* b;
+  explicit BackendScope(GsBackend* x) : b(x) { if (b) b->begin(); }
+  ~BackendScope() { if (b) b->end(); }
+};
+}  // namespace
+
+Impl::Impl(u8* vram_ptr) : vram(vram_ptr) {
+  const char* f = std::getenv("PS2RT_GS_FEATURES");
+  feature_stats = f && *f && *f != '0';
+}
+
+struct Gs::Capture {
+  replay::GsWriter writer;
+  std::uint64_t max_ops, written = 0;
+  bool started = false;
+  Capture(const std::string& path, std::uint64_t n) : writer(path), max_ops(n) {}
+};
 
 Gs::Gs() : vram_(kVramSize, 0), impl_(new Impl(vram_.data())) {}
-Gs::~Gs() { delete impl_; }
+Gs::~Gs() {
+  delete cap_;
+  delete impl_;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Drawing registers
@@ -112,9 +138,21 @@ void Impl::write_reg(u8 reg, u64 v) {
 
 void Gs::write_reg(u8 reg, u64 value) {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  BackendScope bs(impl_->backend.get());
   ++stat_regs_[reg & 0x7F];
   stat_last_[reg & 0x7F] = value;
   impl_->write_reg(reg, value);
+  if (shadow_) shadow_->write_reg(reg, value);
+}
+bool Gs::start_capture(const std::string& path, std::uint64_t max_ops) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  delete cap_;
+  cap_ = new Capture(path, max_ops);
+  if (!cap_->writer.ok()) {
+    delete cap_;
+    cap_ = nullptr;
+  }
+  return cap_ != nullptr;
 }
 void Gs::set_raster_threads(int n) {
   std::lock_guard<std::recursive_mutex> g(mu_);
@@ -128,6 +166,24 @@ void Gs::write_event(u8 reg, u64 value) {
 }
 void Gs::execute(const Op* ops, std::size_t count) {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  BackendScope bs(impl_->backend.get());
+  if (shadow_) shadow_->execute(ops, count);
+  if (cap_ && (!cap_->max_ops || cap_->written < cap_->max_ops)) {
+    Capture& c = *cap_;
+    if (!c.started) {
+      impl_->flush_batch();
+      if (impl_->backend) {
+        impl_->backend->flush();
+        impl_->backend->read_memory(0, kVramSize);
+      }
+      std::vector<u8> st;
+      save_state(st);
+      c.writer.snapshot(vram_.data(), vram_.size(), st);
+      c.started = true;
+    }
+    c.writer.ops(ops, count);
+    c.written += count;
+  }
   u8 run[4096];  // consecutive image quadwords reach the transfer as one write
   std::size_t run_bytes = 0;
   const auto put_run = [&] {
@@ -157,11 +213,14 @@ void Gs::execute(const Op* ops, std::size_t count) {
 }
 void Gs::write_image(const u8* data, std::size_t bytes) {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  BackendScope bs(impl_->backend.get());
   stat_image_bytes_ += bytes;
   impl_->host_write(data, bytes);
+  if (shadow_) shadow_->write_image(data, bytes);
 }
 std::string Gs::stats() const {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  BackendScope bs(impl_->backend.get());
   impl_->flush_batch();
   std::string out = "GS: image bytes " + std::to_string(stat_image_bytes_) + ", register writes:";
   for (int i = 0; i < 128; ++i) {
@@ -173,12 +232,29 @@ std::string Gs::stats() const {
     std::snprintf(b, sizeof b, " [%02x]=%llx", r, static_cast<unsigned long long>(stat_last_[r]));
     out += b;
   }
-  return out + "\n";
+  out += "\n";
+  if (impl_->backend) {
+    out += std::string("GS: backend ") + impl_->backend->name() + ", " + std::to_string(impl_->stat_fallbacks) + " primitives drawn by the software rasterizer\n";
+    out += impl_->backend->stats();
+  }
+  if (impl_->feature_stats) {
+    std::vector<std::pair<u64, std::string>> v;
+    for (const auto& kv : impl_->features) v.emplace_back(kv.second, kv.first);
+    std::sort(v.rbegin(), v.rend());
+    out += "GS: drawing states (primitives):\n";
+    for (const auto& e : v) out += "  " + std::to_string(e.first) + "  " + e.second + "\n";
+  }
+  return out;
 }
 void Gs::read_image(u8* out, std::size_t bytes) {
   if (drain_) drain_();
   std::lock_guard<std::recursive_mutex> g(mu_);
+  BackendScope bs(impl_->backend.get());
   impl_->host_read(out, bytes);
+  if (shadow_) {
+    std::vector<u8> sink(bytes);
+    shadow_->read_image(sink.data(), bytes);
+  }
 }
 Gs::u32 Gs::q() const {
   std::lock_guard<std::recursive_mutex> g(mu_);
@@ -227,11 +303,22 @@ void Impl::start_transfer(int dir) {
   xdone = 0;
   xfer_dir = dir;
   xfer_active = gsmem::psm_valid(xpsm) && xtotal != 0;
+  xr_read = false;
+  if (xfer_active) {
+    gs_page_range(gsmem::fmt_of(xpsm), xbp, xbw, static_cast<int>(xsay), static_cast<int>(xsay + xh - 1), xr_lo, xr_hi);
+    // A transfer may start at the bottom (order bits) or the right: the whole rectangle of rows counts either way.
+    if (xorder & 1) gs_page_range(gsmem::fmt_of(xpsm), xbp, xbw, static_cast<int>(xsay > xh ? xsay - xh + 1 : 0), static_cast<int>(xsay), xr_lo, xr_hi);
+    if (xfer_dir == 1) mem_read(xr_lo, xr_hi);
+  }
 }
 
 void Impl::host_write(const u8* data, std::size_t bytes) {
   flush_batch();
   if (!xfer_active || xfer_dir != 0) return;
+  if (backend && !xr_read) {  // what the transfer does not cover must be current before the pictures of it are dropped
+    backend->read_memory(static_cast<u32>(xr_lo), static_cast<u32>(xr_hi));
+    xr_read = true;
+  }
   const int bits = gsmem::psm_bits(xpsm);
   auto put = [&](u32 raw) {
     if (xdone >= xtotal) return;
@@ -262,6 +349,7 @@ void Impl::host_write(const u8* data, std::size_t bytes) {
     }
   }
   if (xdone >= xtotal) xfer_active = false;
+  mem_write(xr_lo, xr_hi);
 }
 
 void Impl::host_read(u8* out, std::size_t bytes) {
@@ -309,12 +397,24 @@ void Impl::local_copy() {
   const u32 order = static_cast<u32>((trxpos >> 59) & 3);
   const u32 w = static_cast<u32>(trxreg & 0xFFF), h = static_cast<u32>((trxreg >> 32) & 0xFFF);
   const u64 total = static_cast<u64>(w) * h;
+  u64 slo, shi, dlo, dhi;
+  gs_page_range(gsmem::fmt_of(spsm), sbp, sbw, static_cast<int>(ssay), static_cast<int>(ssay + h), slo, shi);
+  gs_page_range(gsmem::fmt_of(dpsm), dbp, dbw, static_cast<int>(dsay), static_cast<int>(dsay + h), dlo, dhi);
+  if (order & 1) {  // bottom to top: the rows run upwards from the start row
+    gs_page_range(gsmem::fmt_of(spsm), sbp, sbw, static_cast<int>(ssay > h ? ssay - h : 0), static_cast<int>(ssay), slo, shi);
+    gs_page_range(gsmem::fmt_of(dpsm), dbp, dbw, static_cast<int>(dsay > h ? dsay - h : 0), static_cast<int>(dsay), dlo, dhi);
+  }
+  if (backend) {
+    backend->read_memory(static_cast<u32>(slo), static_cast<u32>(shi));
+    backend->read_memory(static_cast<u32>(dlo), static_cast<u32>(dhi));
+  }
   for (u64 i = 0; i < total; ++i) {
     u32 sx, sy, dx, dy;
     xfer_pos(i, w, h, order, ssax, ssay, sx, sy);
     xfer_pos(i, w, h, order, dsax, dsay, dx, dy);
     gsmem::write_pixel(vram, dpsm, dbp, dbw, dx, dy, gsmem::read_pixel(vram, spsm, sbp, sbw, sx, sy));
   }
+  mem_write(dlo, dhi);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -400,6 +500,7 @@ inline u32 expand_pixel(const std::uint8_t* vram, int psm, u32 bp, u32 bw, u32 x
 
 bool Impl::frame_compose(Frame& out) {
   flush_batch();
+  mem_read(0, 4u << 20);
   u64 priv[0x10];
   {
     std::lock_guard<std::mutex> pg(pmu);
@@ -482,17 +583,164 @@ bool Impl::frame_compose(Frame& out) {
   return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// State save / load (replay.hpp): every field that decides what later ops do, except local memory and the privileged registers.
+
+namespace {
+constexpr std::uint32_t kStateMagic = 0x47535331;  // "GSS1"
+struct StateOut {
+  std::vector<std::uint8_t>& o;
+  template <class T> void put(const T& v) {
+    const std::uint8_t* p = reinterpret_cast<const std::uint8_t*>(&v);
+    o.insert(o.end(), p, p + sizeof v);
+  }
+};
+struct StateIn {
+  const std::uint8_t* p;
+  std::size_t left;
+  bool bad = false;
+  template <class T> void get(T& v) {
+    if (left < sizeof v) { bad = true; return; }
+    std::memcpy(&v, p, sizeof v);
+    p += sizeof v;
+    left -= sizeof v;
+  }
+};
+// One list for both directions.
+template <class IO, class I> void state_fields(IO& io, I& m) {
+  for (auto& c : m.ctx) {
+    io(c.tex0); io(c.tex1); io(c.clamp); io(c.xyoffset); io(c.scissor); io(c.alpha); io(c.test); io(c.fba); io(c.frame); io(c.zbuf);
+    io(c.miptbp1); io(c.miptbp2);
+  }
+  io(m.prim); io(m.prmodecont); io(m.prmode); io(m.rgba); io(m.q_bits); io(m.s_bits); io(m.t_bits);
+  io(m.uv); io(m.fog); io(m.texclut); io(m.scanmsk); io(m.texa); io(m.fogcol); io(m.dimx); io(m.dthe); io(m.colclamp); io(m.pabe);
+  io(m.bitbltbuf); io(m.trxpos); io(m.trxreg); io(m.trxdir);
+  for (auto& v : m.vq) io(v);
+  io(m.vn);
+  io(m.clut_raw); io(m.clut_is16); io(m.clut_rgba); io(m.clut_dirty); io(m.cbp0); io(m.cbp1);
+  io(m.xfer_active); io(m.xfer_dir); io(m.xpsm); io(m.xbp); io(m.xbw); io(m.xsax); io(m.xsay); io(m.xw); io(m.xh); io(m.xorder);
+  io(m.xtotal); io(m.xdone); io(m.carry); io(m.ncarry); io(m.rbuf); io(m.rpos); io(m.rlen);
+}
+}  // namespace
+
+void Gs::save_state(std::vector<u8>& out) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  out.clear();
+  StateOut so{out};
+  so.put(kStateMagic);
+  auto io = [&](const auto& v) { so.put(v); };
+  state_fields(io, *impl_);
+}
+
+bool Gs::load_state(const u8* data, std::size_t bytes) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  StateIn si{data, bytes};
+  std::uint32_t magic = 0;
+  si.get(magic);
+  if (si.bad || magic != kStateMagic) return false;
+  auto io = [&](auto& v) { si.get(v); };
+  state_fields(io, *impl_);
+  ++impl_->state_ver;
+  return !si.bad;
+}
+
 Gs::u8* Gs::vram() {
   if (drain_) drain_();
   std::lock_guard<std::recursive_mutex> g(mu_);
   impl_->flush_batch();
+  if (impl_->backend) {
+    BackendScope bs(impl_->backend.get());
+    impl_->backend->flush();
+    impl_->backend->read_memory(0, kVramSize);
+    impl_->backend->write_memory(0, kVramSize);  // the caller may write
+  }
   return vram_.data();
+}
+
+const Gs::u8* Gs::vram_view() {
+  if (drain_) drain_();
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  if (impl_->backend) {
+    BackendScope bs(impl_->backend.get());
+    impl_->backend->flush();
+    impl_->backend->read_memory(0, kVramSize);
+  }
+  return vram_.data();
+}
+
+void Gs::set_backend(std::unique_ptr<GsBackend> backend) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  impl_->backend = std::move(backend);
+}
+GsBackend* Gs::backend() const { return impl_->backend.get(); }
+std::uint64_t Gs::backend_fallbacks() const { return impl_->stat_fallbacks; }
+void Gs::set_shadow(Gs* other) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  shadow_ = other;
+  impl_->track_buffers = other != nullptr;
+}
+
+std::string Gs::compare_shadow() {
+  if (!shadow_) return "no shadow\n";
+  if (drain_) drain_();
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  const u8* a = vram_view();
+  const u8* b = shadow_->vram_view();
+  std::string out;
+  char buf[256];
+  std::uint64_t t_eq = 0, t_2 = 0, t_8 = 0, t_far = 0;
+  for (const auto& bu : impl_->buffers) {
+    const gsmem::Fmt& f = gsmem::fmt_of(bu.psm);
+    (void)f;
+    std::uint64_t eq = 0, w2 = 0, w8 = 0, far = 0;
+    int worst = 0;
+    const int width = static_cast<int>(bu.bw) * 64;
+    for (int y = 0; y <= bu.maxy; ++y)
+      for (int x = 0; x < width; ++x) {
+        const u32 pa = gsmem::read_pixel(a, bu.psm, bu.bp, bu.bw, static_cast<u32>(x), static_cast<u32>(y));
+        const u32 pb = gsmem::read_pixel(b, bu.psm, bu.bp, bu.bw, static_cast<u32>(x), static_cast<u32>(y));
+        int nch = 4, bits = 8;
+        if (bu.psm == gsmem::kCT24) nch = 3;
+        if (bu.psm == gsmem::kCT16 || bu.psm == gsmem::kCT16S) { nch = 4; bits = 5; }
+        for (int c = 0; c < nch; ++c) {
+          int ca, cb;
+          if (bits == 8) { ca = static_cast<int>((pa >> (8 * c)) & 0xFF); cb = static_cast<int>((pb >> (8 * c)) & 0xFF); }
+          else if (c < 3) { ca = static_cast<int>((pa >> (5 * c)) & 31) << 3; cb = static_cast<int>((pb >> (5 * c)) & 31) << 3; }
+          else { ca = static_cast<int>(pa >> 15) * 255; cb = static_cast<int>(pb >> 15) * 255; }
+          const int d = std::abs(ca - cb);
+          worst = std::max(worst, d);
+          if (d == 0) ++eq; else if (d <= 2) ++w2; else if (d <= 8) ++w8; else ++far;
+        }
+      }
+    const std::uint64_t tot = eq + w2 + w8 + far;
+    std::snprintf(buf, sizeof buf, "buffer psm %02x bp %u bw %u rows %d: %llu channel bytes, %.3f%% equal, %.3f%% within 2, %.3f%% within 8, %.3f%% further (worst %d)\n", bu.psm, bu.bp, bu.bw, bu.maxy + 1,
+                  static_cast<unsigned long long>(tot), 100.0 * static_cast<double>(eq) / static_cast<double>(tot ? tot : 1), 100.0 * static_cast<double>(w2) / static_cast<double>(tot ? tot : 1),
+                  100.0 * static_cast<double>(w8) / static_cast<double>(tot ? tot : 1), 100.0 * static_cast<double>(far) / static_cast<double>(tot ? tot : 1), worst);
+    out += buf;
+    t_eq += eq; t_2 += w2; t_8 += w8; t_far += far;
+  }
+  const std::uint64_t tot = t_eq + t_2 + t_8 + t_far;
+  std::snprintf(buf, sizeof buf, "all buffers: %llu channel bytes, %.3f%% equal, %.3f%% within 2, %.3f%% within 8, %.3f%% further\n", static_cast<unsigned long long>(tot),
+                100.0 * static_cast<double>(t_eq) / static_cast<double>(tot ? tot : 1), 100.0 * static_cast<double>(t_2) / static_cast<double>(tot ? tot : 1),
+                100.0 * static_cast<double>(t_8) / static_cast<double>(tot ? tot : 1), 100.0 * static_cast<double>(t_far) / static_cast<double>(tot ? tot : 1));
+  out += buf;
+  return out;
 }
 
 void Gs::read_image(int psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& rgba) {
   if (drain_) drain_();
   std::lock_guard<std::recursive_mutex> g(mu_);
   impl_->flush_batch();
+  if (impl_->backend) {
+    BackendScope bs(impl_->backend.get());
+    impl_->backend->flush();
+    impl_->backend->read_memory(0, kVramSize);
+  }
   rgba.assign(static_cast<std::size_t>(w) * h, 0);
   for (u32 j = 0; j < h; ++j)
     for (u32 i = 0; i < w; ++i) {
@@ -503,6 +751,7 @@ void Gs::read_image(int psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, std::ve
 
 bool Gs::read_frame(Frame& out) {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  BackendScope bs(impl_->backend.get());
   return impl_->frame_compose(out);
 }
 

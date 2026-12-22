@@ -1,0 +1,25 @@
+# 0004: VU1: a pre-decoded vector engine, not a translator
+
+Status: accepted.
+
+## Context
+
+The VU1 interpreter (`runtime/src/vu1_*.cpp`) runs each microprogram the EE starts (MSCAL/MSCNT) inside the calling EE thread and models PCSX2's pipeline (vf interlocks per lane, 4 cycle FMAC results, MAC/status/clip flags that become visible 4 cycles later, Q and P latencies, branch reads of VI). The cycle count is internal: it decides which flag and Q values an instruction sees, but it is not charged to the guest clock.
+
+Measured with captures of a US run (`game_run --capture-vu1`, `ps2-replay vu1`, 8000 runs from guest 380 s, the courtyard walk; 20.2 M VU cycles): the interpreter of ADR-less M12 (`--engine ref`, a frozen copy in `tests/vu1_ref`) took 21.4 ns per VU cycle. In that scene 650 runs a second cost about 3 % of the EE thread (in the opening title and cut scenes up to 840 runs a second, the M12 profile put the VU1 at 29 % of the whole process). Of the interpreter's time, about half went to the FMAC lane arithmetic (each lane converted to double, computed, cut back, flags built bit by bit) and the rest to dispatch, the timing model and the lower half.
+
+## Options
+
+1. **Ahead-of-time compilation at `prepare`.** The microprograms are in the player's data (CVM files, the executable's data segment, overlays), uploaded with VIF MPG codes. Extracting them needs the container and model formats of every file that holds one (the CVM table is not parsed by `prepare`; programs are uploaded from several places and in pieces), and no extraction can prove it found every program, so an interpreter fallback is needed anyway. Compilation would produce C++ per program on the player's machine (a compiler is there, the recompiled game needs one) and a loader keyed by a hash of the reachable code. The timing model does not go away: the pipeline state at a block entry depends on the path that led to it, so each block either checks the state dynamically (the cost of today's engine) or is compiled once per entry state. Rejected: a large new extraction and build step for a unit that is 3 % to 30 % of the run, with the same dynamic checks inside.
+2. **A runtime translator (threaded code or host machine code).** Translate each program at its first start into specialised closures, or JIT it. The dynamic timing model has to be kept (same argument), so the gain is limited to decode and dispatch, which the existing decoded-pair cache (`Dec`, one entry per micro memory word, valid for the word it was made from, so MPG needs no invalidation) already removes. Machine-code generation adds a per-platform back end (x86-64, AArch64, Windows) and W^X handling to the runtime for the remaining half. Rejected for now: the measured arithmetic share is attacked below without it.
+3. **Keep the interpreter, vectorise the arithmetic, decode more** (chosen). The four lanes of every FMAC instruction run in SSE2 (`vu1_fast.cpp`): inputs converted as `fpu::in` does (denormals to zero, exponent 255 to the largest finite value), computed in `__m128d` pairs exactly as the scalar code does, cut to float bits with integer operations on the double's bit pattern (truncation toward zero, overflow clamp, underflow flush) and the MAC flags taken from comparison masks. The same arithmetic in double precision is kept on purpose: it is the definition the rest of the project (the EE FPU, VU0) follows, and float arithmetic would differ in the cases of operands whose exponents differ by 30 or more. The flag pipeline is applied lazily, when an instruction reads it (a flag event is a record, not a state change), and more lower instructions (ILW, ISW, ISUBIU, B and the IB*Z branches, the integer ALU group, MOVE) are executed in the decoded fast path.
+
+## Decision
+
+Option 3. Where it leaves the VU1: 16.7 ns per VU cycle (22 % less than the reference), with the remaining time in dispatch, the lower half (`lower`, `upper` for the instructions without a vector routine: CLIP, conversions, ABS, OPMULA) and the timing bookkeeping. A translator would be revisited if a scene shows the VU1 above half of the EE thread again after the GS work (the GS now has a host backend, ADR 0005), and the first thing to do there is to measure the share of the remaining instructions.
+
+## Verification
+
+- `ps2rt_vu1_engine_tests`: random microprograms (denormals, zeros of both signs, exponent 255, the largest and smallest normals, 1 + ulp, random data memory) run on the engine and on the frozen reference interpreter (`tests/vu1_ref`, namespace `vu1ref`); every vf and VI register, ACC, Q, P, I, R, the flags, the program counter, the data memory and the XGKICK packets must be equal. 70 000 programs equal; the same test found the flag-event ordering (an instruction's flags are queued after its lower half, as before) while the engine was written.
+- `ps2-replay vu1 FILE --engine ref|fast`: 8000 runs captured in the game; reference, engine and the recorded hashes all equal (results hash `5424f449bee3552a`).
+- The full-game hashes (`--hash-at` at 100, 200, 300 and 392 s guest time) equal those of the build before this change.

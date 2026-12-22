@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // VU1: the instruction-pair loop, branch delay slots, the flag/Q/P pipelines and the commit of the upper result.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "vu1.hpp"
@@ -10,6 +11,30 @@ namespace ps2rt::vu1 {
 Core::Core() {
   std::memset(vf, 0, sizeof vf);
   vf[0].f[3] = 1.0f;
+}
+
+void Core::save_regs(replay::Vu1Regs& o) const {
+  std::memset(&o, 0, sizeof o);
+  std::memcpy(o.vf, vf, sizeof vf);
+  std::memcpy(o.vi, vi, sizeof vi);
+  std::memcpy(o.acc, acc, sizeof acc);
+  o.q = q; o.p = p; o.i = i;
+  o.r = r; o.status = status; o.mac = mac; o.clip = clip; o.tpc = tpc; o.top = top; o.itop = itop;
+}
+
+void Core::load_regs(const replay::Vu1Regs& o) {
+  std::memcpy(vf, o.vf, sizeof vf);
+  std::memcpy(vi, o.vi, sizeof vi);
+  std::memcpy(acc, o.acc, sizeof acc);
+  q = o.q; p = o.p; i = o.i;
+  r = o.r; status = o.status; mac = o.mac; clip = o.clip; tpc = o.tpc; top = o.top; itop = o.itop;
+}
+
+u64 Core::state_hash() const {
+  replay::Vu1Regs rg;
+  save_regs(rg);
+  u64 h = replay::fnv(replay::kFnvBasis, data, kDataBytes);
+  return replay::fnv(h, &rg, sizeof rg);
 }
 
 void Core::settle_q() {
@@ -48,7 +73,7 @@ float Core::read_p() {
 }
 
 void Core::push_flag(u32 kind, u32 a, u32 b) {
-  if (fev_n == 16) flush_flags();  // cannot happen with a 4 cycle latency; keep the ring safe regardless
+  if (fev_n == 16) flush_flags();  // the flags are applied lazily: the oldest of 16 events is long due
   if (fev_n == 16) { cycle = fev[fev_head].ready; flush_flags(); }
   fev[(fev_head + fev_n) & 15] = FlagEv{cycle + 4, kind, a, b};
   ++fev_n;
@@ -130,6 +155,60 @@ inline void Core::lower_fast(u32 raw) {
       if ((branch_vi(it) == branch_vi(is)) == (op == 0x28)) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF);
       return;
     }
+    case 0x04: {  // ILW: the register takes the highest lane the dest field selects
+      const u32 dest = (raw >> 21) & 0xF;
+      const u8* m = data + ((static_cast<u32>(vi[is]) + static_cast<u32>(imm11)) & 0x3FF) * 16;
+      if (dest) {
+        const int k = (dest & 1) ? 3 : ((dest & 2) ? 2 : ((dest & 4) ? 1 : 0));
+        u32 v;
+        std::memcpy(&v, m + 4 * k, 4);
+        if (it) vi[it] = static_cast<u16>(v);
+      }
+      if (it) ialu_ready[it] = cycle + 4;
+      return;
+    }
+    case 0x05: {  // ISW
+      const u32 dest = (raw >> 21) & 0xF;
+      u8* p = data + ((static_cast<u32>(vi[is]) + static_cast<u32>(imm11)) & 0x3FF) * 16;
+      const u32 v = vi[it];
+      for (int k = 0; k < 4; ++k)
+        if ((dest >> (3 - k)) & 1) std::memcpy(p + 4 * k, &v, 4);
+      return;
+    }
+    case 0x09:  // ISUBIU
+      vi_backup(it);
+      if (it) vi[it] = static_cast<u16>(vi[is] - (((raw >> 10) & 0x7800) | (raw & 0x7FF)));
+      return;
+    case 0x20: taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;  // B
+    case 0x2C: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) < 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;   // IBLTZ
+    case 0x2D: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) > 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;   // IBGTZ
+    case 0x2E: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) <= 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;  // IBLEZ
+    case 0x2F: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) >= 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;  // IBGEZ
+    case 0x40: {
+      const unsigned f = raw & 63, fd = (raw >> 6) & 31;
+      switch (f) {
+        case 0x30: vi_backup(fd & 15); if (fd & 15) vi[fd & 15] = static_cast<u16>(vi[is] + vi[it]); return;  // IADD
+        case 0x31: vi_backup(fd & 15); if (fd & 15) vi[fd & 15] = static_cast<u16>(vi[is] - vi[it]); return;  // ISUB
+        case 0x32: vi_backup(it); if (it) vi[it] = static_cast<u16>(vi[is] + (static_cast<s32>(fd << 27) >> 27)); return;  // IADDI
+        case 0x34: vi_backup(fd & 15); if (fd & 15) vi[fd & 15] = static_cast<u16>(vi[is] & vi[it]); return;  // IAND
+        case 0x35: vi_backup(fd & 15); if (fd & 15) vi[fd & 15] = static_cast<u16>(vi[is] | vi[it]); return;  // IOR
+        case 0x3C:
+          if (fd == 12) {  // MOVE
+            const u32 dest = (raw >> 21) & 0xF;
+            need_vf(fs, dest);
+            if (ft) {
+              for (int k = 0; k < 4; ++k)
+                if ((dest >> (3 - k)) & 1) vf[ft].w[k] = vf[fs].w[k];
+            }
+            vf_written(ft, dest);
+            return;
+          }
+          break;
+        default: break;
+      }
+      lower(raw);
+      return;
+    }
     default: lower(raw); return;
   }
 }
@@ -156,17 +235,20 @@ void Core::run(u32 start) {
     const bool ibit = (hi & 0x80000000u) != 0;
     Dec& dc = dec[pc];
     if (dc.raw != w) decode(dc, w);
-    flush_flags();
+    // (the flag pipeline is applied when something reads it: flush_flags() in the readers and at the end of the run)
     Pending pd;
-    if (dc.ufn) dc.ufn(*this, pd, dc.udest, dc.ufs, dc.uft, dc.uacc, dc.ufd);
+    const bool fast = dc.fast != nullptr;
+    if (fast) dc.fast(*this, dc);
+    else if (dc.ufn) dc.ufn(*this, pd, dc.udest, dc.ufs, dc.uft, dc.uacc, dc.ufd);
     else if (!dc.unop) upper(hi, pd);
     if (!ibit && !dc.lnop) {
       // A pair whose halves write the same vf register, or both the clip flag, keeps the upper result only.
-      const bool both_vf = pd.vf && pd.fd && dc.lvf == pd.fd;
+      const bool both_vf = fast ? (!dc.uacc && dc.ufd && dc.lvf == dc.ufd) : (pd.vf && pd.fd && dc.lvf == pd.fd);
       const bool both_clip = pd.clip && dc.lfcset;
       if (!both_vf && !both_clip) lower_fast(lo);
     }
-    if (pd.vf | pd.acc | pd.flags | pd.clip) commit(pd);
+    if (fast) commit_fast(dc);
+    else if (pd.vf | pd.acc | pd.flags | pd.clip) commit(pd);
     if (ibit) std::memcpy(&i, &lo, 4);  // LOI: the immediate reaches I after this pair; the upper instruction used the old value
     ++cycle;
     if (hi & 0x40000000u) e_hit = true;

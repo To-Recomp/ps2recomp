@@ -3,6 +3,7 @@
 // time, system calls and traps.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <vector>
 
@@ -89,5 +90,21 @@ extern thread_local int slice_polls;
 inline void poll(Cpu& c) {
   if (--c.budget < 0) preempt_slow(c);
 }
+
+// The back edge of a loop the generator found can only wait (see Generator::pure_wait_loop: no stores, no calls to known functions,
+// no traps): it counts like poll(), and when one pass leaves the registers as they were (and no indirect call ran in it) nothing the
+// loop can see changes until the kernel runs again, so the passes that would use up the rest of the time slice are skipped: the
+// budget is charged for them at once and the loop is left at the point where it would have yielded. The guest sees the same machine
+// at the same guest time, without the host spending the time.
+void spin_check(Cpu& c, u32 site);
+inline void spin_poll(Cpu& c, u32 site) {
+  if (--c.budget < 0) {
+    preempt_slow(c);
+    return;
+  }
+  spin_check(c, site);
+}
+// Passes skipped by spin_poll (diagnostics).
+extern std::atomic<unsigned long long> spin_skipped_polls;
 
 }  // namespace ps2rt

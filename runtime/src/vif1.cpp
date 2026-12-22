@@ -3,6 +3,7 @@
 // DIRECT and microprogram start. See vif.hpp for the contract.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "vif1_impl.hpp"
@@ -10,6 +11,14 @@
 namespace ps2rt {
 
 Vif1::Impl::Impl(Memory& m, GifSink* s, std::unique_ptr<GifSink> own) : mem(m), owned(std::move(own)), sink(s) { vu.sink = s; }
+
+bool Vif1::start_capture(const std::string& path, std::uint64_t max_runs) {
+  impl_->cap.reset(new replay::Vu1Writer(path));
+  if (!impl_->cap->ok()) impl_->cap.reset();
+  impl_->cap_max = max_runs;
+  impl_->cap_done = 0;
+  return impl_->cap != nullptr;
+}
 
 Vif1::Vif1(Memory& mem, GifSink& sink) : impl_(new Impl(mem, &sink, nullptr)) {}
 Vif1::~Vif1() { delete impl_; }
@@ -39,6 +48,49 @@ void Vif1::Impl::finish() {
   }  // I bit: interrupt and stall until FBRST.STC (unless masked by ERR.MII)
 }
 
+namespace {
+// Forwards to the real sink and hashes the packets (path, size and data), for the record of a run.
+struct HashSink : GifSink {
+  GifSink* next;
+  std::uint64_t h = replay::kFnvBasis;
+  std::uint32_t n = 0;
+  explicit HashSink(GifSink* s) : next(s) {}
+  void submit(int path, const std::uint8_t* data, std::size_t qwords) override {
+    const std::uint32_t head[2] = {static_cast<std::uint32_t>(path), static_cast<std::uint32_t>(qwords)};
+    h = replay::fnv(h, head, sizeof head);
+    h = replay::fnv(h, data, qwords * 16);
+    ++n;
+    if (next) next->submit(path, data, qwords);
+  }
+};
+}  // namespace
+
+void Vif1::Impl::run_vu(u32 addr) {
+  if (!cap) {
+    vu.run(addr);
+    return;
+  }
+  replay::Vu1Record rec;
+  rec.start = addr & 0x7FF;
+  vu.save_regs(rec.regs);
+  rec.data.assign(vu.data, vu.data + vu1::kDataBytes);
+  rec.micro.assign(vu.micro, vu.micro + vu1::kMicroBytes);
+  HashSink hs(vu.sink);
+  vu.sink = &hs;
+  try {
+    vu.run(addr);
+  } catch (...) {
+    vu.sink = hs.next;
+    throw;
+  }
+  vu.sink = hs.next;
+  rec.state_hash = vu.state_hash();
+  rec.packet_hash = hs.h;
+  rec.packets = hs.n;
+  cap->write(rec);
+  if (cap_max && ++cap_done >= cap_max) cap.reset();
+}
+
 void Vif1::Impl::start_vu(u32 addr) {
   top = tops;
   itop = itops;
@@ -46,7 +98,7 @@ void Vif1::Impl::start_vu(u32 addr) {
   vu.itop = itop;
   stat ^= kDbf;
   tops = (base + ((stat & kDbf) ? ofst : 0)) & 0x3FF;
-  vu.run(addr);
+  run_vu(addr);
 }
 
 void Vif1::Impl::decode(u32 w) {

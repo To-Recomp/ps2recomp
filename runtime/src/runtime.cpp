@@ -134,7 +134,54 @@ bool activate_overlay(Cpu& c, u32 addr) {
 }
 }  // namespace
 
+namespace {
+struct SpinState {
+  u64 slice = ~0ull;  // the time slice the saved state belongs to
+  u32 site = 0;
+  bool impure = false;  // an indirect call ran since the state was saved
+  int misses = 0;       // passes that changed the registers in this slice
+  int budget = 0;
+  alignas(16) unsigned char regs[sizeof(Cpu)];
+};
+thread_local SpinState spin_tl;
+thread_local u64 slice_serial = 0;
+}  // namespace
+
+std::atomic<unsigned long long> spin_skipped_polls{0};
+
+void spin_check(Cpu& c, u32 site) {
+  // Off unless PS2RT_SPIN is set: in the US scripted run it leaves the picture and every hash up to 392 s as they were but changes the
+  // hash of main memory at 400 s (cause not found), so it is not the default.
+  static const bool on = std::getenv("PS2RT_SPIN") != nullptr;
+  if (!on) return;
+  SpinState& s = spin_tl;
+  const unsigned char* base = reinterpret_cast<const unsigned char*>(&c.r);
+  const std::size_t n = static_cast<std::size_t>(reinterpret_cast<const unsigned char*>(&c.vu) - base);
+  if (s.slice != slice_serial || s.site != site) {
+    s.slice = slice_serial;
+    s.site = site;
+    s.impure = false;
+    s.misses = 0;
+    std::memcpy(s.regs, base, n);
+    s.budget = c.budget;
+    return;
+  }
+  if (s.misses > 8) return;  // not a wait: stop looking in this slice
+  const int d = s.budget - c.budget;
+  if (!s.impure && d > 0 && std::memcmp(s.regs, base, n) == 0) {
+    const int m = c.budget / d;
+    c.budget -= m * d;
+    spin_skipped_polls.fetch_add(static_cast<unsigned long long>(m) * static_cast<unsigned long long>(d), std::memory_order_relaxed);
+  } else {
+    ++s.misses;
+    std::memcpy(s.regs, base, n);
+  }
+  s.impure = false;
+  s.budget = c.budget;
+}
+
 void call(Cpu& c, u32 addr) {
+  spin_tl.impure = true;
   Func f = find_function(addr);
   if (!f && activate_overlay(c, addr)) f = find_function(addr);
   if (!f) {
@@ -168,6 +215,7 @@ thread_local int* running_budget = nullptr;
 thread_local int slice_polls = 0;
 
 void preempt_slow(Cpu& c) {
+  ++slice_serial;
   slice_polls = 4096 - c.budget;
   c.budget = 4096;
   running_budget = &c.budget;
