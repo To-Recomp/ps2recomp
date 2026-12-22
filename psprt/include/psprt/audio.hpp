@@ -118,6 +118,15 @@ struct AtracTrack {
   static AtracTrack from_file(const At3File& f);
 };
 
+// SceAtracBufferInfo as filled by sceAtracGetBufferInfoForResetting for a file that sits completely in one buffer (no second buffer).
+struct AtracBufferInfo {
+  u32 write_pos_first, writable_first, min_write_first, read_pos_first;
+  u32 write_pos_second, writable_second, min_write_second, read_pos_second;
+};
+// `sample` is a position of the signal; the buffer holds the file at [addr, addr + size), the frames start at `data_offset`.
+// False when `sample` lies past the end.
+bool atrac_buffer_info(const AtracTrack& t, u32 addr, u32 size, u32 data_offset, u32 block_align, u32 sample, AtracBufferInfo* out);
+
 class AtracPlayer {
  public:
   AtracPlayer(const AtracTrack& t, std::unique_ptr<AtracFrameDecoder> dec);
@@ -129,6 +138,8 @@ class AtracPlayer {
   u32 set_loop_num(s32 n);
   s32 loop_num() const { return loop_num_; }
   u32 position() const { return pos_; }  // next position to decode (stream coordinates)
+  // Seeks to `sample` of the signal (the codec delay is not counted); the overlap is rebuilt by the next decode(). False when it lies past the end.
+  bool reset_position(u32 sample);
   const AtracTrack& track() const { return t_; }
 
  private:
