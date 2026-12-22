@@ -41,7 +41,8 @@ bool Psmf::parse_header(const u8* data, size_t size, bool need_body) {
       s.width = data[e + 0xC] * 16;
       s.height = data[e + 0xD] * 16;
     } else if (s.stream_id == 0xBD) {
-      s.kind = s.private_id == 0 ? kAudioAtrac3plus : s.private_id == 1 ? kAudioPcm : kOther;
+      // the high nibble of the sub stream id names the codec, the low one the track
+      s.kind = (s.private_id & 0xF0) == 0 ? kAudioAtrac3plus : (s.private_id & 0xF0) == 0x10 ? kAudioPcm : kOther;
       s.channels = data[e + 0xE];
     }
     streams_.push_back(s);
@@ -147,8 +148,10 @@ void Psmf::append(const u8* d, size_t n) {
 }
 
 size_t Psmf::consumed(bool video, bool audio) const {
-  size_t v = video ? vpos_ : end_, a = audio ? apos_ : end_;
-  return std::min(v, a);
+  // The ring buffer bytes are copied by append(), so a packet is free as soon as any stream's demuxing has gone past it (libmpeg keeps the
+  // other stream's data in its own queues): a game that waits for the audio while the video lags must still be able to refill the ring.
+  if (video && audio) return std::max(vpos_, apos_);
+  return video ? vpos_ : audio ? apos_ : end_;
 }
 
 void Psmf::rewind() {

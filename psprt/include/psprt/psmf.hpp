@@ -65,7 +65,7 @@ public:
   bool open_stream(const u8* header, size_t size);
   void append(const u8* data, size_t size);
   void end_of_data() { final_ = true; }
-  // Offset in the appended bytes below which everything has been used by the demuxing of the selected streams.
+  // Offset in the appended bytes below which the demuxing of a selected stream has gone (the bytes are copied, so they are free for the ring).
   size_t consumed(bool video, bool audio) const;
 
   // Duration of one video frame in 90 kHz ticks as seen in the stream (3003 for 29.97 Hz).
