@@ -45,7 +45,7 @@ enum : int {
   CHANGE_PRIORITY = 41, ROTATE_QUEUE = 43, GET_THREAD_ID = 47, REFER_THREAD = 48, SLEEP_THREAD = 50, WAKEUP_THREAD = 51,
   CANCEL_WAKEUP = 53, SUSPEND_THREAD = 55, RESUME_THREAD = 57, SETUP_THREAD = 60, SETUP_HEAP = 61, END_OF_HEAP = 62, CREATE_SEMA = 64,
   DELETE_SEMA = 65, SIGNAL_SEMA = 66, WAIT_SEMA = 68, POLL_SEMA = 69, REFER_SEMA = 71, SET_SYSCALL = 116, GET_MEMORY_SIZE = 127,
-  I_WAKEUP = -52, I_SIGNAL = -67
+  DECI2_CALL = 124, I_WAKEUP = -52, I_SIGNAL = -67
 };
 
 s32 sys(Cpu& c, int nr, u32 a0 = 0, u32 a1 = 0, u32 a2 = 0, u32 a3 = 0) {
@@ -166,11 +166,11 @@ void test_suspend_resume() {
   e.kernel->run([](Cpu& c) {
     const s32 id = spawn(c, 0x100100, 1, 0, false);
     sys(c, START_THREAD, static_cast<u32>(id), 0);
-    CHECK(sys(c, SUSPEND_THREAD, static_cast<u32>(id)) == 0);
+    CHECK(sys(c, SUSPEND_THREAD, static_cast<u32>(id)) == id);  // the BIOS answers the thread id
     CHECK(sys(c, SUSPEND_THREAD, static_cast<u32>(id)) != 0);  // already suspended
     sys(c, ROTATE_QUEUE, 0);                                    // nothing ready: the suspended thread must not run
     note("main-1");
-    CHECK(sys(c, RESUME_THREAD, static_cast<u32>(id)) == 0);
+    CHECK(sys(c, RESUME_THREAD, static_cast<u32>(id)) == id);
     CHECK(sys(c, RESUME_THREAD, static_cast<u32>(id)) != 0);    // no longer suspended
     sys(c, ROTATE_QUEUE, 0);
     note("main-2");
@@ -449,6 +449,48 @@ void test_dispatch_lock() {
   CHECK_LOG("still-main boosted main-end");
 }
 
+// The debug protocol manager completes a send: the handler gets DECI2_WRITE (it hands over its data with ExSend) and then
+// DECI2_WRITEDONE, both from the Poll a program makes while it waits (a program that sends text to the host loops on exactly that).
+u32 g_deci2_busy = 0;
+u32 g_deci2_sent = 0;
+void deci2_handler(Cpu& c) {
+  const u32 ev = static_cast<u32>(c.r[4].d[0]);
+  const u32 opt = static_cast<u32>(c.r[6].d[0]);
+  Memory& m = *c.mem;
+  note("ev" + std::to_string(ev));
+  if (ev == 3) {  // ExSend(socket, data, length) with the length the program stored in opt
+    m.wr<u32>(kParams + 0x1000, static_cast<u32>(c.r[5].d[0]));
+    m.wr<u32>(kParams + 0x1004, opt + 0x10);
+    m.wr<u32>(kParams + 0x1008, m.rd<u32>(opt + 4));
+    g_deci2_sent = static_cast<u32>(sys(c, DECI2_CALL, static_cast<u32>(-6), kParams + 0x1000));
+  } else if (ev == 4) {
+    g_deci2_busy = 0;
+  }
+}
+void test_deci2_send_completes() {
+  Env e;
+  Env::table({{0x100100, deci2_handler}});
+  g_deci2_busy = 1;
+  g_deci2_sent = 0;
+  e.kernel->run([](Cpu& c) {
+    Memory& m = *c.mem;
+    const u32 opt = kParams + 0x800;
+    m.wr<u32>(opt + 4, 24);  // 24 bytes to send
+    m.wr<u32>(kParams + 0x900, 0x210);
+    m.wr<u32>(kParams + 0x904, opt);
+    m.wr<u32>(kParams + 0x908, 0x100100);
+    const s32 sd = sys(c, DECI2_CALL, 1, kParams + 0x900);
+    CHECK(sd > 0);
+    m.wr<u32>(kParams + 0x940, static_cast<u32>(sd));
+    CHECK(sys(c, DECI2_CALL, 3, kParams + 0x940) >= 0);  // ReqSend
+    for (int i = 0; i < 100 && g_deci2_busy; ++i) sys(c, DECI2_CALL, 4, kParams + 0x940);  // Poll until the handler says it is done
+    CHECK(g_deci2_busy == 0);
+    CHECK(sys(c, DECI2_CALL, 2, kParams + 0x940) == 0);
+  });
+  CHECK_LOG("ev3 ev4");
+  CHECK(g_deci2_sent == 24);
+}
+
 }  // namespace
 
 // ChangeThreadPriority returns the priority the thread had, which programs pass back to undo a temporary change.
@@ -481,6 +523,7 @@ int main() {
   test_exit_and_info();
   test_user_syscall();
   test_dispatch_lock();
+  test_deci2_send_completes();
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;

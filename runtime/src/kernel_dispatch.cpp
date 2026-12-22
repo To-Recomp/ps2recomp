@@ -186,7 +186,73 @@ void Kernel::dispatch(Cpu& c, int nr) {
       return;
     case 117: ret(0); return;                                         // print
     case 124: {  // Deci2Call(function, parameters): function 0x10 prints the string whose address is the first word of the parameters
-      if (arg(0) == 0x10 && arg(1)) {
+      const s32 fn = static_cast<s32>(arg(0));
+      const u32 params = arg(1);
+      auto sock = [&](u32 sd) -> Deci2Socket* {
+        const auto it = deci2_.find(sd);
+        return it == deci2_.end() ? nullptr : &it->second;
+      };
+      // The manager calls the socket's handler(event, socket, opt) in interrupt context.
+      auto event = [&](Deci2Socket& s, u32 sd, u32 ev) {
+        Cpu h = c;
+        h.r[29].d[0] = cfg_.interrupt_stack_top;
+        h.r[4].d[0] = ev;
+        h.r[5].d[0] = sd;
+        h.r[6].d[0] = s.opt;
+        h.budget = 1 << 30;
+        const u32 fnaddr = s.handler;
+        in_interrupt_ = true;
+        lk.unlock();
+        try {
+          call(h, fnaddr);
+        } catch (...) {
+          lk.lock();
+          in_interrupt_ = false;
+          throw;
+        }
+        lk.lock();
+        in_interrupt_ = false;
+      };
+      if (fn == 1 && params) {  // Open(protocol, opt, handler, ...): a socket number
+        Deci2Socket s;
+        s.protocol = mem_.rd<u32>(params);
+        s.opt = mem_.rd<u32>(params + 4);
+        s.handler = mem_.rd<u32>(params + 8);
+        const u32 sd = next_deci2_++;
+        deci2_[sd] = std::move(s);
+        ret(static_cast<s32>(sd));
+        return;
+      }
+      if (fn == 2 && params) {  // Close(socket)
+        ret(deci2_.erase(mem_.rd<u32>(params)) ? 0 : -1);
+        return;
+      }
+      if (fn == 3 && params) {  // ReqSend(socket, destination): the send is carried out by the next Poll
+        Deci2Socket* s = sock(mem_.rd<u32>(params));
+        if (!s) {
+          ret(-1);
+          return;
+        }
+        s->send_pending = true;
+        ret(1);
+        return;
+      }
+      if (fn == 4 && params) {  // Poll(socket): runs what the manager has to tell the handler, here the write and its completion
+        const u32 sd = mem_.rd<u32>(params);
+        Deci2Socket* s = sock(sd);
+        if (s && s->send_pending && s->handler) {
+          s->send_pending = false;
+          event(*s, sd, 3);  // DECI2_WRITE: the handler hands over its data with ExSend
+          if ((s = sock(sd)) != nullptr) event(*s, sd, 4);  // DECI2_WRITEDONE
+        }
+        ret(0);
+        return;
+      }
+      if (fn == -6 && params) {  // ExSend(socket, data, length): everything is taken
+        ret(static_cast<s32>(mem_.rd<u32>(params + 8) & 0xFFFF));
+        return;
+      }
+      if (fn == 0x10 && params) {
         const u32 str = mem_.rd<u32>(arg(1));
         std::string text;
         for (u32 i = 0; i < 1024; ++i) {

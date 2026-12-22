@@ -515,6 +515,10 @@ void mcserv(Iop& iop, RpcCall& c) {
       if (mc) {
         r = mc->detect(d_port, d_slot);
         type = mc->card_type(d_port, d_slot);
+        // XMCSERV reports the format in its own word (libmc reads `formatted` from the end parameter) and its detection answers "same
+        // card" for a present, unformatted one; only MCSERV, which has no such word, folds "unformatted" into the result (libmc derives
+        // `format` from -2 then). A program written for XMCSERV keeps asking until it sees a result that is not "no format".
+        if (!cmd.old_layout && r == MemCard::kNoFormat) r = MemCard::kOk;
         if (r >= MemCard::kChangedCard) {
           fre = mc->free_clusters(d_port, d_slot);
           fmt = mc->formatted(d_port, d_slot) ? 1 : 0;

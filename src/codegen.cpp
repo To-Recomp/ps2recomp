@@ -455,13 +455,26 @@ struct Helpers {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
   cfg.vblank_hz = 59.94;
   double timeout = 0;
   std::vector<std::pair<double, std::string>> shots;  // --screenshot SECONDS FILE.png, repeatable
+  struct MemDump {  // --dump-mem SECONDS ADDR BYTES FILE, repeatable: a raw copy of guest memory at a moment of the run
+    double at;
+    std::uint32_t addr, bytes;
+    std::string path;
+  };
+  std::vector<MemDump> dumps;
+  struct VramDump {  // --dump-vram SECONDS PSM BP BW X Y W H FILE.png: a rectangle of the GS local memory as a picture
+    double at;
+    int psm;
+    std::uint32_t bp, bw, x, y, w, h;
+    std::string path;
+  };
+  std::vector<VramDump> vram_dumps;
   struct Press { std::string button; double at, hold; };
   std::vector<Press> presses;  // --press BUTTON SECONDS HOLD: scripted pad input
   std::size_t trace_depth = 40;
@@ -513,6 +526,27 @@ int main(int argc, char** argv) {
     else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
     else if (a == "--timeout" && i + 1 < argc) timeout = std::atof(argv[++i]);
     else if (a == "--iso" && i + 1 < argc) iso = argv[++i];
+    else if (a == "--dump-vram" && i + 9 < argc) {
+      VramDump d;
+      d.at = std::atof(argv[++i]);
+      d.psm = static_cast<int>(std::strtol(argv[++i], nullptr, 0));
+      d.bp = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      d.bw = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      d.x = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      d.y = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      d.w = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      d.h = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      d.path = argv[++i];
+      vram_dumps.push_back(d);
+    }
+    else if (a == "--dump-mem" && i + 4 < argc) {
+      MemDump d;
+      d.at = std::atof(argv[++i]);
+      d.addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      d.bytes = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      d.path = argv[++i];
+      dumps.push_back(d);
+    }
     else if (a == "--screenshot" && i + 2 < argc) {
       const double at = std::atof(argv[++i]);
       shots.push_back({at, argv[++i]});
@@ -679,6 +713,34 @@ int main(int argc, char** argv) {
         iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit));
         helpers.sleep_unless_finished(press.hold);
         iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit);
+      });
+    }
+    for (const auto& d : vram_dumps) {
+      helpers.threads.emplace_back([&, d] {
+        helpers.sleep_unless_finished(d.at);
+        if (helpers.finished) return;
+        gif.flush();
+        std::vector<std::uint32_t> px;
+        gs.read_image(d.psm, d.bp, d.bw, d.x, d.y, d.w, d.h, px);
+        if (ps2rt::write_png(d.path, static_cast<int>(d.w), static_cast<int>(d.h), px)) std::fprintf(stderr, "%ux%u of the GS memory written to %s\n", d.w, d.h, d.path.c_str());
+      });
+    }
+    for (const auto& dump : dumps) {
+      helpers.threads.emplace_back([&, dump] {
+        helpers.sleep_unless_finished(dump.at);
+        if (helpers.finished) return;
+        std::FILE* f = std::fopen(dump.path.c_str(), "wb");
+        if (!f) {
+          std::fprintf(stderr, "cannot write %s\n", dump.path.c_str());
+          return;
+        }
+        try {
+          std::fwrite(mem->ptr(dump.addr, dump.bytes), 1, dump.bytes, f);
+          std::fprintf(stderr, "%u bytes at 0x%08x written to %s\n", dump.bytes, dump.addr, dump.path.c_str());
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "cannot read 0x%08x+%u: %s\n", dump.addr, dump.bytes, e.what());
+        }
+        std::fclose(f);
       });
     }
     for (const auto& shot : shots) {

@@ -180,6 +180,7 @@ public:
     npc = target + 4;
     delay_next_ = false;
   }
+  void discard_load() { ld_reg_ = 0; }  // forgets a load in flight (the caller keeps it in a Snapshot to give back later)
   void flush_load();  // lets a load still in flight land (before a context is saved)
   void save(Context& c) const;
   void load(const Context& c);  // also discards a pending load delay and branch state

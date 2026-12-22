@@ -184,7 +184,7 @@ s32 Kernel::suspend_thread(s32 id) {
   } else {
     return ke::kError;  // already suspended
   }
-  return ke::kOk;
+  return id;  // the BIOS answers the thread id (a program compares the answer with it to know the call took effect)
 }
 
 s32 Kernel::resume_thread(std::unique_lock<std::mutex>&, s32 id, bool) {
@@ -193,7 +193,7 @@ s32 Kernel::resume_thread(std::unique_lock<std::mutex>&, s32 id, bool) {
   if (t->state == ThreadState::Suspended) make_ready(*t);
   else if (t->state == ThreadState::WaitSuspended) t->state = ThreadState::Waiting;
   else return ke::kNotSuspended;
-  return ke::kOk;
+  return id;  // the thread id, as the BIOS does
 }
 
 s32 Kernel::release_wait(std::unique_lock<std::mutex>&, s32 id, bool) {

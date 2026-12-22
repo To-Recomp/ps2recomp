@@ -519,9 +519,10 @@ void test_blocks_against_reference() {
   RefParams pm = p;
   pm.matrix = mat;
   CHECK(run_intra_case(ctrl_word(0, 0, 0, 0, 0, 1), pm, 4, cs1, 4, &mz) <= 1);
-  // MPEG-1: /8 and forced odd values, 8-bit escape levels
+  // MPEG-1: /8 and forced odd values, 8-bit escape levels, and quantizer_scale equal to the code (ISO 11172-2), not twice the code
   RefParams p1 = p;
   p1.mpeg1 = true;
+  p1.qscale = 4;
   const std::vector<Coef> cs_m1 = {{0, 2}, {1, -3}, {5, 100}, {0, -127}};
   CHECK(run_intra_case(ctrl_word(0, 0, 0, 0, 1, 1), p1, 7, cs_m1, 4) <= 1);
 }
