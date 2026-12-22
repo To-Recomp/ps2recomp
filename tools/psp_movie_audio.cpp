@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // psp-movie-audio: runs the soundtrack of PSMF movies (.pmf) through the same MpegPlayer / ATRAC3plus path as sceMpegAtracDecode and
 // reports what comes out: streams, frame counts, peak and RMS per second, silent frames. Game independent.
-//   psp-movie-audio [--wav out.wav] [--seconds] movie.pmf...      (--wav takes one movie)
+//   psp-movie-audio [--wav out.wav] [--at3 out.at3] [--seconds] movie.pmf...      (--wav and --at3 take one movie)
+// --at3 writes the undecoded frames as an ATRAC3plus RIFF file, so another decoder (FFmpeg) can be compared with this one.
 // Exit status 1 when a movie has no audio stream, no decodable frame, or only silence.
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,32 @@
 
 using namespace psprt;
 
-static bool analyse(const std::string& path, const std::string& wav_path, bool per_second) {
+static void put16(std::vector<u8>& v, u32 x) { v.push_back(u8(x)); v.push_back(u8(x >> 8)); }
+static void put32(std::vector<u8>& v, u32 x) { put16(v, x & 0xffff); put16(v, x >> 16); }
+
+// RIFF/WAVE_FORMAT_EXTENSIBLE with the ATRAC3plus sub-format, as the .at3 files of the PSP.
+static bool write_at3(const std::string& path, const std::vector<std::vector<u8>>& frames, int channels) {
+  if (frames.empty()) return false;
+  static const u8 guid[16] = {0xbf, 0xaa, 0x23, 0xe9, 0x58, 0xcb, 0x71, 0x44, 0xa1, 0x19, 0xff, 0xfa, 0x01, 0xe4, 0xce, 0x62};
+  const u32 block = static_cast<u32>(frames[0].size());
+  std::vector<u8> fmt;
+  put16(fmt, 0xFFFE); put16(fmt, channels); put32(fmt, 44100); put32(fmt, block * 44100 / 2048); put16(fmt, block); put16(fmt, 0);
+  put16(fmt, 34); put16(fmt, 0); put32(fmt, channels == 2 ? 3 : 4);
+  fmt.insert(fmt.end(), guid, guid + 16);
+  put16(fmt, 1); put16(fmt, 0); put32(fmt, 0); put32(fmt, 0);  // version, parameter word (unused by FFmpeg), reserved
+  std::vector<u8> out;
+  const u32 data_size = static_cast<u32>(frames.size() * block);
+  out.insert(out.end(), {'R', 'I', 'F', 'F'}); put32(out, 4 + 8 + u32(fmt.size()) + 8 + data_size);
+  out.insert(out.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '}); put32(out, u32(fmt.size()));
+  out.insert(out.end(), fmt.begin(), fmt.end());
+  out.insert(out.end(), {'d', 'a', 't', 'a'}); put32(out, data_size);
+  for (const auto& f : frames) out.insert(out.end(), f.begin(), f.end());
+  std::ofstream o(path, std::ios::binary);
+  o.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
+  return bool(o);
+}
+
+static bool analyse(const std::string& path, const std::string& wav_path, const std::string& at3_path, bool per_second) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     std::printf("%s: cannot open\n", path.c_str());
@@ -53,8 +79,10 @@ static bool analyse(const std::string& path, const std::string& wav_path, bool p
   u64 samples = 0, sec_samples = 0;
   std::vector<s16> pcm(kMpegAtracOutBytes / 2);
   Psmf::AudioUnit au;
+  std::vector<std::vector<u8>> raw;
   while (player.next_audio(au)) {
     channels = au.channels;
+    if (!at3_path.empty()) raw.push_back(au.data);
     player.decode_audio(au, pcm.data());
     int fpeak = 0;
     for (s16 s : pcm) {
@@ -80,23 +108,28 @@ static bool analyse(const std::string& path, const std::string& wav_path, bool p
   }
   const double rms = samples ? std::sqrt(sum2 / double(samples)) : 0;
   std::printf("  %u frames (%d ch, %.1f s), %u silent, peak %d, rms %.1f\n", frames, channels, frames * 2048.0 / 44100, silent, peak, rms);
+  if (!at3_path.empty() && !write_at3(at3_path, raw, channels)) {
+    std::printf("  cannot write %s\n", at3_path.c_str());
+    return false;
+  }
   return frames != 0 && peak != 0;
 }
 
 int main(int argc, char** argv) {
-  std::string wav;
+  std::string wav, at3;
   bool per_second = false;
   std::vector<std::string> files;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--wav") && i + 1 < argc) wav = argv[++i];
+    else if (!std::strcmp(argv[i], "--at3") && i + 1 < argc) at3 = argv[++i];
     else if (!std::strcmp(argv[i], "--seconds")) per_second = true;
     else files.push_back(argv[i]);
   }
-  if (files.empty() || (!wav.empty() && files.size() != 1)) {
-    std::fprintf(stderr, "usage: psp-movie-audio [--wav out.wav] [--seconds] movie.pmf...   (--wav takes one movie)\n");
+  if (files.empty() || ((!wav.empty() || !at3.empty()) && files.size() != 1)) {
+    std::fprintf(stderr, "usage: psp-movie-audio [--wav out.wav] [--at3 out.at3] [--seconds] movie.pmf...   (--wav and --at3 take one movie)\n");
     return 2;
   }
   bool ok = true;
-  for (const auto& f : files) ok = analyse(f, wav, per_second) && ok;
+  for (const auto& f : files) ok = analyse(f, wav, at3, per_second) && ok;
   return ok ? 0 : 1;
 }
