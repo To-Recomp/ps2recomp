@@ -15,8 +15,11 @@ namespace ps2recomp::r3000 {
 //     that is a rewrite of the pair; for a load in a branch delay slot the instruction at each destination is copied with the load
 //     pending (the generator keeps going until the pending load has retired). A load in the delay slot of `jr ra` retires before the
 //     return (the caller's first instruction sees the loaded value, a case no compiler emits);
-//   * ps1rt::tick(c, n) runs at the start of every basic block (function entry, label, fall-through after a branch or call) with the
-//     number of its instructions, so the cycle counter equals the interpreter's at the end of every block (ADR 0003);
+//   * ps1rt::tick(c, n) runs when control enters a block (function entry, a jump or branch landing, the instruction after a branch
+//     or call: a block is the instructions up to the next branch or jump and its delay slot) with the number of its instructions. The
+//     interpreter charges the same blocks at the same moments, so the cycle counter, the time a device access sees and the moment the
+//     devices are ticked and interrupts delivered are identical in both engines (ADR 0006). A label in the middle of a block has two
+//     entries: `L_` for a jump (charges the rest of the block), `LB_` for the code falling into it (already charged);
 //   * there is no main program: the recompiled library is linked by the runner of the game.
 // Output is deterministic and is a translation of the player's executable: never commit or distribute it.
 std::vector<GenFile> generate(const Elf& elf, const Analysis& analysis, const GenOptions& options, GenStats* stats = nullptr);

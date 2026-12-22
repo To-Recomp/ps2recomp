@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <vector>
 
 #include "game.hpp"
@@ -47,21 +48,6 @@ State capture(Machine& m) {
   s.ram = m.ram;
   s.scratch = m.scratch;
   return s;
-}
-
-void restore(Machine& m, const State& s) {
-  std::memcpy(m.cpu.r, s.r, sizeof s.r);
-  m.cpu.hi = s.hi;
-  m.cpu.lo = s.lo;
-  m.cpu.cycles = s.cycles;
-  m.cpu.next_event = s.next_event;
-  std::memcpy(m.cpu.cop0, s.cop0, sizeof s.cop0);
-  std::memcpy(m.cpu.gte.data, s.gdata, sizeof s.gdata);
-  std::memcpy(m.cpu.gte.ctrl, s.gctrl, sizeof s.gctrl);
-  m.ram = s.ram;
-  m.scratch = s.scratch;
-  m.cpu.ram = m.ram.data();
-  m.cpu.scratch = m.scratch.data();
 }
 
 // Reports every difference (the first few of the memory ones) between two final states.
@@ -107,13 +93,18 @@ int main(int argc, char** argv) {
   const u32 text = le32(0x18), size = le32(0x1c), sp = le32(0x30);
   CHECK(le32(0x10) == kEntry && text == kEntry);
 
-  Machine m;
-  std::memcpy(m.ram.data() + (text & 0x1fffff), exe.data() + 0x800, size);
-  m.kernel.boot(sp, 0);
-  m.cpu.r[29] = sp;
-  m.cpu.r[31] = kRet;
-  const State start = capture(m);
+  // Every run gets a machine of its own: the devices (root counters) keep state that the CPU state alone does not restore.
+  auto boot = [&]() {
+    auto m = std::make_unique<Machine>();
+    std::memcpy(m->ram.data() + (text & 0x1fffff), exe.data() + 0x800, size);
+    m->kernel.boot(sp, 0);
+    m->cpu.r[29] = sp;
+    m->cpu.r[31] = kRet;
+    return m;
+  };
 
+  auto mp = boot();
+  Machine& m = *mp;
   interpret(m.cpu, kEntry);
   const State reference = capture(m);
   // The program must have done its work: spot-check what the interpreter produced (sum 1..10, 5!, the switch, the table's default).
@@ -127,13 +118,13 @@ int main(int argc, char** argv) {
 
   game::register_game();
 
-  restore(m, start);
-  game::f_80010000(m.cpu);
-  CHECK(same(reference, capture(m), "generated code"));
+  mp = boot();
+  game::f_80010000(mp->cpu);
+  CHECK(same(reference, capture(*mp), "generated code"));
 
-  restore(m, start);
-  call(m.cpu, kEntry);
-  CHECK(same(reference, capture(m), "call()"));
+  mp = boot();
+  call(mp->cpu, kEntry);
+  CHECK(same(reference, capture(*mp), "call()"));
 
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

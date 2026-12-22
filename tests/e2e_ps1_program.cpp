@@ -183,6 +183,29 @@ int main(int argc, char** argv) {
   out(t3);
   out(t2);
 
+  // 3b. The time a device access sees. The clock advances a whole block when control enters it, so a root counter read anywhere in a
+  // block returns the cycle count at the block's end; a label in the middle of a block (here a loop that jumps back into it) starts no
+  // block for the code falling into it, but a jump to it charges the rest of the block. Generated code and interpreter must agree.
+  a.li(t0, 0x1f801120u);  // root counter 2
+  a.move(t8, zero);
+  a.lw(t1, t0, 0);  // the first block: from here to the branch that is never taken
+  a.nop();
+  a.addu(t8, t8, t1);
+  a.bne(zero, zero, "tm_never");
+  a.nop();
+  a.addiu(t4, zero, 3);
+  a.addu(t8, t8, t8);
+  a.label("tm_mid");  // reached by falling through and by the loop below
+  a.lw(t2, t0, 0);
+  a.nop();
+  a.addu(t8, t8, t2);
+  a.addiu(t4, t4, -1);
+  a.bgtz(t4, "tm_mid");
+  a.nop();
+  a.label("tm_never");
+  out(t8);
+  out(t2);
+
   // 4. Multiply and divide.
   a.li(t0, 0xfffffff9u);  // -7
   a.li(t1, 2);
