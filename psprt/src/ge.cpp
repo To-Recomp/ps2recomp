@@ -379,10 +379,10 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
   }
 
   if (!hascol) {
-    col[0] = static_cast<float>(reg_[0x5c] & 0xff);
-    col[1] = static_cast<float>((reg_[0x5c] >> 8) & 0xff);
-    col[2] = static_cast<float>((reg_[0x5c] >> 16) & 0xff);
-    col[3] = static_cast<float>(reg_[0x5d] & 0xff);
+    col[0] = static_cast<float>(reg_[0x55] & 0xff);
+    col[1] = static_cast<float>((reg_[0x55] >> 8) & 0xff);
+    col[2] = static_cast<float>((reg_[0x55] >> 16) & 0xff);
+    col[3] = static_cast<float>(reg_[0x58] & 0xff);
   }
 
   if (L.through) {
@@ -467,7 +467,7 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
       for (int k = 0; k < 3; k++) res[k] += att * (la[k] * amb_m[k] + ld[k] * dif_m[k] * ndl);
     }
     for (int k = 0; k < 3; k++) col[k] = clamp01(res[k]) * 255.f;
-    col[3] = (hascol && (mu & 1)) ? col[3] : static_cast<float>(reg_[0x5d] & 0xff);
+    col[3] = (hascol && (mu & 1)) ? col[3] : static_cast<float>(reg_[0x58] & 0xff);
   }
 
   // Texture coordinates.
