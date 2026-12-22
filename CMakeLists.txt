@@ -106,6 +106,9 @@ target_link_libraries(psprt_runner PUBLIC psprt)
 if(PS2RT_SDL_TARGET)
   target_sources(psprt_runner PRIVATE psprt/runner/sdl_frontend.cpp)
   target_compile_definitions(psprt_runner PUBLIC PSPRT_SDL)
+  if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_definitions(psprt_runner PRIVATE __PRFCHWINTRIN_H)  # SDL_endian.h declares _m_prefetch for clang-cl; recent clang already does
+  endif()
   target_link_libraries(psprt_runner PUBLIC ${PS2RT_SDL_TARGET})
 endif()
 
@@ -116,6 +119,9 @@ target_link_libraries(ps1rt_runner PUBLIC ps1rt ps2rt)
 if(PS2RT_SDL_TARGET)
   target_sources(ps1rt_runner PRIVATE ps1rt/runner/sdl_frontend.cpp)
   target_compile_definitions(ps1rt_runner PUBLIC PS1RT_SDL)
+  if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_definitions(ps1rt_runner PRIVATE __PRFCHWINTRIN_H)  # SDL_endian.h declares _m_prefetch for clang-cl; recent clang already does
+  endif()
   target_link_libraries(ps1rt_runner PUBLIC ${PS2RT_SDL_TARGET})
 endif()
 

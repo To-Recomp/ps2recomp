@@ -156,6 +156,24 @@ void test_wav() {
   CHECK_EQ(f[45], 0x01);
 }
 
+// __sceSasCoreWithMix keeps what the game put in the buffer (a movie's audio decoded by the game) and adds the voices, then applies the volumes.
+void test_sas_with_mix() {
+  s16 io[8] = {100, -100, 20000, -20000, 5, 5, 7, 7};
+  const s16 voices[8] = {50, 50, 20000, -20000, 1, 2, 3, 4};
+  sas_mix_with_input(io, voices, 4, 0x1000, 0x1000);
+  CHECK_EQ(io[0], 150);
+  CHECK_EQ(io[1], -50);
+  CHECK_EQ(io[2], 32767);   // clamped
+  CHECK_EQ(io[3], -32768);
+  s16 half[4] = {1000, 1000, 1000, 1000};
+  const s16 none[4] = {};
+  sas_mix_with_input(half, none, 2, 0x800, 0x400);
+  CHECK_EQ(half[0], 500);
+  CHECK_EQ(half[1], 250);
+  CHECK_EQ(half[2], 500);
+  CHECK_EQ(half[3], 250);
+}
+
 // The imported functions: a voice that was never keyed on reads as ended (the game polls this), a keyed one does not.
 void test_hle() {
   Env e;
@@ -171,6 +189,12 @@ void test_hle() {
   CHECK_EQ((e.hle("sceSasCore", "__sceSasGetEndFlag", {core}) >> 3) & 1, 0);
   CHECK_EQ((e.hle("sceSasCore", "__sceSasGetEndFlag", {core}) >> 2) & 1, 1);
   CHECK_EQ(e.hle("sceSasCore", "__sceSasSetPitch", {core, 40, 0x1000}), kSasErrVoice);
+  // The mode given to __sceSasInit and the heights of all voices in one call (the same values as the single-voice query).
+  CHECK_EQ(e.hle("sceSasCore", "__sceSasGetOutputmode", {core}), 0);
+  constexpr u32 heights = 0x08930000;
+  CHECK_EQ(e.hle("sceSasCore", "__sceSasGetAllEnvelopeHeights", {core, heights}), 0);
+  const u32* hp = reinterpret_cast<const u32*>(e.m.host_ptr(heights, kSasMaxVoices * 4));
+  for (u32 v = 0; v < kSasMaxVoices; ++v) CHECK_EQ(hp[v], e.hle("sceSasCore", "__sceSasGetEnvelopeHeight", {core, v}));
   // A buffer that is not ATRAC3plus is refused with the format error, not an id.
   CHECK_EQ(e.hle("sceAtrac3plus", "sceAtracSetDataAndGetID", {pcm, 2048}), kAtracErrUnknownFormat);
   CHECK_EQ(e.hle("sceAtrac3plus", "sceAtracReleaseAtracID", {5}), kAtracErrBadId);
@@ -742,6 +766,7 @@ int main() {
   test_stream();
   test_wav();
   test_hle();
+  test_sas_with_mix();
   test_atrac_container();
   test_atrac_stream();
   test_atrac_loop();

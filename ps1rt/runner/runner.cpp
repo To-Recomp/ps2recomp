@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "runner.hpp"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -14,8 +17,8 @@
 #include "ps1rt/dispatch.hpp"
 #include "ps1rt/machine.hpp"
 #include "ps2rt/disc.hpp"
-#ifdef PS1RT_SDL
 #include <atomic>
+#ifdef PS1RT_SDL
 #include "sdl_frontend.hpp"
 #endif
 
@@ -28,9 +31,10 @@ struct Poke { u64 frame; u32 addr, value, bytes; };           // --poke FRAME:AD
 struct ShotAt { u64 frame; std::string path; };                // --shot-at FRAME:PATH
 
 struct Options {
-  std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram, hash_log, title = "PlayStation";
+  std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram, hash_log, wav, title = "PlayStation";
   u64 frames = 0, shot_every = 0, shot_from = 0;
-  bool realtime = false, window = true, trace = false, interpret = false;
+  int scale = 3;
+  bool realtime = false, window = true, fullscreen = false, trace = false, interpret = false;
   u32 cpi = 0;
   std::vector<Press> presses;
   std::vector<std::pair<u32, u32>> peeks;  // --peek ADDR[:WORDS]
@@ -69,6 +73,49 @@ bool parse_press(const std::string& s, Press& out) {
   return true;
 }
 
+// Streams 16-bit stereo 44.1 kHz PCM into a .wav file; the header is patched every second so a killed run still leaves a playable file.
+class WavFile {
+ public:
+  ~WavFile() { close(); }
+  bool open(const std::string& path) {
+    f_ = std::fopen(path.c_str(), "wb");
+    if (!f_) return false;
+    patch();
+    return true;
+  }
+  void write(const s16* stereo, u32 frames) {
+    if (!f_) return;
+    std::fwrite(stereo, 4, frames, f_);
+    frames_ += frames;
+    if (frames_ - patched_ >= 44100) patch();
+  }
+  void close() {
+    if (!f_) return;
+    patch();
+    std::fclose(f_);
+    f_ = nullptr;
+  }
+
+ private:
+  void patch() {
+    auto le = [](u32 v) { return std::array<unsigned char, 4>{static_cast<unsigned char>(v), static_cast<unsigned char>(v >> 8), static_cast<unsigned char>(v >> 16), static_cast<unsigned char>(v >> 24)}; };
+    const u32 bytes = static_cast<u32>(frames_ * 4);
+    unsigned char h[44] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0, 'd', 'a', 't', 'a'};
+    const auto riff = le(36 + bytes), rate = le(44100), brate = le(44100 * 4), data = le(bytes);
+    std::memcpy(h + 4, riff.data(), 4);
+    std::memcpy(h + 24, rate.data(), 4);
+    std::memcpy(h + 28, brate.data(), 4);
+    std::memcpy(h + 40, data.data(), 4);
+    const long at = std::ftell(f_);
+    std::fseek(f_, 0, SEEK_SET);
+    std::fwrite(h, 1, 44, f_);
+    std::fseek(f_, at, SEEK_SET);
+    patched_ = frames_;
+  }
+  std::FILE* f_ = nullptr;
+  u64 frames_ = 0, patched_ = 0;
+};
+
 bool parse(int argc, char** argv, Options& o) {
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -106,6 +153,9 @@ bool parse(int argc, char** argv, Options& o) {
       o.presses.push_back(p);
     } else if (a == "--realtime") o.realtime = true;
     else if (a == "--no-window") o.window = false;
+    else if (a == "--wav" && (v = next())) o.wav = v;
+    else if (a == "--scale" && (v = next())) o.scale = std::max(1, std::atoi(v));
+    else if (a == "--fullscreen") o.fullscreen = true;
     else if (a == "--trace") o.trace = true;
     else if (a == "--interpret") o.interpret = true;
     else if (a == "--hash-log" && (v = next())) o.hash_log = v;
@@ -154,7 +204,7 @@ bool parse(int argc, char** argv, Options& o) {
   }
   if (o.disc.empty()) {
     std::fputs("usage: <game> --disc IMAGE.cue [--exe NAME] [--memcard-a P] [--memcard-b P] [--frames N] [--shot PNG] [--shot-every N:PREFIX] [--swap-disc FRAME:IMAGE] [--next-disc IMAGE]\n"
-               "              [--press FRAME:BUTTONS:HOLD]... [--poke FRAME:ADDR:VALUE[:BYTES]]... [--shot-at FRAME:PNG]... [--dump-ram-at FRAME:PATH]... [--realtime]\n", stderr);
+               "              [--press FRAME:BUTTONS:HOLD]... [--poke FRAME:ADDR:VALUE[:BYTES]]... [--shot-at FRAME:PNG]... [--dump-ram-at FRAME:PATH]... [--realtime] [--wav OUT.wav] [--no-window] [--scale N] [--fullscreen]\n", stderr);
     return false;
   }
   return true;
@@ -183,8 +233,9 @@ u32 le32(const std::vector<std::uint8_t>& b, std::size_t at) { return b[at] | (b
 
 }  // namespace
 
-int run_game(int argc, char** argv, void (*register_game)()) {
+int run_game(int argc, char** argv, void (*register_game)(), const char* title) {
   Options o;
+  if (title) o.title = title;
   if (!parse(argc, argv, o)) return 2;
 
   ps2rt::Disc disc;
@@ -232,18 +283,24 @@ int run_game(int argc, char** argv, void (*register_game)()) {
 
   // Frame-driven work: input script, screenshots, frame limit, real-time pacing.
   u64 last_frame = 0;
+  std::atomic<bool> quit_requested{false};
   const auto start = std::chrono::steady_clock::now();
 #ifdef PS1RT_SDL
   std::unique_ptr<SdlFrontend> window;
   if (o.window) {
-    window = std::make_unique<SdlFrontend>(m, o.title.c_str(), 3, false);
+    window = std::make_unique<SdlFrontend>(m, o.title, o.scale, o.fullscreen);
     o.realtime = true;
   }
 #endif
   PcRing ring;
   std::vector<u32> pc_hist;
   if (!o.pc_rings.empty()) g_pc_ring = &ring;
-  std::FILE* hash_file = o.hash_log.empty() ? nullptr : std::fopen(o.hash_log.c_str(), "w");
+  WavFile wav;
+  if (!o.wav.empty() && !wav.open(o.wav)) {
+    std::fprintf(stderr, "cannot write %s\n", o.wav.c_str());
+    return 1;
+  }
+  std::FILE* hash_file = o.hash_log.empty() ? nullptr : std::fopen(o.hash_log.c_str(), "wb");
   if (!o.hash_log.empty() && !hash_file) {
     std::fprintf(stderr, "cannot write %s\n", o.hash_log.c_str());
     return 1;
@@ -333,17 +390,26 @@ int run_game(int argc, char** argv, void (*register_game)()) {
 #ifdef PS1RT_SDL
     if (window) window->publish_frame();
 #endif
-    if (hash_file) {
+    if (quit_requested) {  // the window was closed: leave between two frames so the memory card is written whole
+      m.sio.flush();
+      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      std::fprintf(stderr, "window closed after %llu frames (%.2f s, %.2f frames per second)\n", static_cast<unsigned long long>(f), secs, secs > 0 ? static_cast<double>(f) / secs : 0.0);
+      std::fflush(stderr);
+      std::_Exit(0);
+    }
+    if (hash_file || !o.wav.empty()) {
       // One line per frame: the picture, the 735 audio frames of the frame period, the cycle count and the CPU state.
       std::vector<u32> px;
       int w = 0, h = 0;
       u64 vh = 0xcbf29ce484222325ull;
-      if (m.gpu.display(px, w, h)) vh = fnv1a(reinterpret_cast<const u8*>(px.data()), px.size() * 4) ^ (static_cast<u64>(w) << 32 | static_cast<u32>(h));
+      if (hash_file && m.gpu.display(px, w, h)) vh = fnv1a(reinterpret_cast<const u8*>(px.data()), px.size() * 4) ^ (static_cast<u64>(w) << 32 | static_cast<u32>(h));
       std::vector<s16> audio(735 * 2);
       m.spu.render(audio.data(), 735);
-      std::fprintf(hash_file, "%llu video=%016llx audio=%016llx cycles=%llu pc_ra=%08x\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(vh),
+      if (!o.wav.empty()) wav.write(audio.data(), 735);
+      if (hash_file) std::fprintf(hash_file, "%llu video=%016llx audio=%016llx cycles=%llu pc_ra=%08x\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(vh),
                    static_cast<unsigned long long>(fnv1a(reinterpret_cast<const u8*>(audio.data()), audio.size() * 2)), static_cast<unsigned long long>(m.cpu.cycles), m.cpu.r[31]);
     }
+    if (f % 120 == 0) m.sio.flush();  // a save reaches the card file within two seconds, not only when the game ends (a kill or a crash must not lose it)
     if (o.shot_every && f >= o.shot_from && f % o.shot_every == 0) m.gpu.save_png(o.shot_prefix + std::to_string(f) + ".png");
     if (o.realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(f * 1000000 / 60));
     if (o.frames && f >= o.frames) {
@@ -360,7 +426,10 @@ int run_game(int argc, char** argv, void (*register_game)()) {
       }
       m.sio.flush();
       if (hash_file) std::fclose(hash_file);
-      std::fprintf(stderr, "stopped after %llu frames (%llu cycles)\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(m.cpu.cycles));
+      wav.close();
+      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      std::fprintf(stderr, "stopped after %llu frames (%llu cycles, %.2f s, %.2f frames per second)\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(m.cpu.cycles), secs,
+                   secs > 0 ? static_cast<double>(f) / secs : 0.0);
       std::exit(0);
     }
   };
@@ -374,6 +443,9 @@ int run_game(int argc, char** argv, void (*register_game)()) {
       game_done = true;
     });
     window->run(game_done);
+    // Window closed: the game thread stops between two frames (flushing the memory card); a game stuck inside a frame is cut off after a second.
+    quit_requested = true;
+    for (int i = 0; i < 200 && !game_done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     m.sio.flush();
     std::fflush(stderr);
     std::_Exit(0);

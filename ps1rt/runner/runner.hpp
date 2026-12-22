@@ -30,10 +30,13 @@ namespace ps1rt {
 //   --peek ADDR[:WORDS]       print WORDS words of memory at ADDR once per frame (repeatable)
 //   --interpret               do not register the generated code: everything runs in the interpreter
 //   --hash-log PATH           one line per frame (picture hash, audio hash of 735 frames, cycles, ra) for comparing two runs
-//   --title TEXT              window title
+//   --title TEXT              window title (default: `title` of run_game, else "PlayStation")
+//   --wav PATH                headless: write the sound the game makes (44.1 kHz stereo, 735 frames per video frame) as a .wav file
+//   --scale N                 window size is N times 320x240 (default 3); F11 or --fullscreen: full screen
+//   --fullscreen
 //   --cpi N                   cycles charged per instruction (default 3)
 //   --no-window               headless even when built with SDL2 (a window is the default when it is)
 // Returns the process exit status.
-int run_game(int argc, char** argv, void (*register_game)());
+int run_game(int argc, char** argv, void (*register_game)(), const char* title = nullptr);
 
 }  // namespace ps1rt

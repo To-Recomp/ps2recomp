@@ -26,7 +26,9 @@ void SasInit(Cpu& c) {
   RETV(g_sas.init(ARG(1), ARG(2), ARG(3), ARG(4)));
 }
 
-void SasCore(Cpu& c) {
+// __sceSasCore writes the mix of the voices to ARG(1); __sceSasCoreWithMix adds it to what the buffer already holds (the game puts the sound it
+// decodes itself there, e.g. the audio of a movie) and scales the sum by the left and right volumes (ARG(2), ARG(3); 0x1000 = unity).
+void SasCoreImpl(Cpu& c, bool with_mix) {
   const u32 grain = g_sas.grain();
   u8* out = c.m.host_ptr(ARG(1), grain * 4);
   if (!out) { RETV(kSasErrParameter); return; }
@@ -34,10 +36,18 @@ void SasCore(Cpu& c) {
   u32 playing = 0;
   for (u32 i = 0; i < kSasMaxVoices; ++i) playing += g_sas.voice(i).playing;
   g_sas.mix(buf.data(), [&](u32 addr, u32 len) -> const u8* { return c.m.host_ptr(addr, len); });
+  if (with_mix) {
+    std::vector<s16> in(buf.size());
+    std::memcpy(in.data(), out, in.size() * 2);
+    sas_mix_with_input(in.data(), buf.data(), grain, static_cast<s32>(ARG(2)), static_cast<s32>(ARG(3)));
+    buf.swap(in);
+  }
   std::memcpy(out, buf.data(), buf.size() * 2);
   c.m.block(WaitKind::Delay, 0, static_cast<s64>(kMixBaseUs + kMixVoiceUs * playing), false);
   RETV(0);
 }
+void SasCore(Cpu& c) { SasCoreImpl(c, false); }
+void SasCoreWithMix(Cpu& c) { SasCoreImpl(c, true); }
 
 void SasGetEndFlag(Cpu& c) { RETV(g_sas.end_flags()); }
 
@@ -138,6 +148,19 @@ void SasGetEnvelopeHeight(Cpu& c) {
   RETV(static_cast<u32>(g_sas.voice(ARG(1)).env.height()));
 }
 
+// The heights of all voices in one call: kSasMaxVoices words at ARG(1).
+void SasGetAllEnvelopeHeights(Cpu& c) {
+  u8* out = c.m.host_ptr(ARG(1), kSasMaxVoices * 4);
+  if (!out) { RETV(kSasErrParameter); return; }
+  for (u32 i = 0; i < kSasMaxVoices; ++i) {
+    const u32 h = static_cast<u32>(g_sas.voice(i).env.height());
+    std::memcpy(out + i * 4, &h, 4);
+  }
+  RETV(0);
+}
+
+void SasGetOutputmode(Cpu& c) { RETV(g_sas.output_mode()); }
+
 void SasRevType(Cpu& c) {
   const s32 type = static_cast<s32>(ARG(1));
   RETV(type < 0 || type > 6 ? kSasErrRevType : 0);
@@ -154,7 +177,7 @@ void Zero(Cpu& c) { RETV(0); }
 const HleEntry kTable[] = {
     {"sceSasCore", "__sceSasInit", SasInit},
     {"sceSasCore", "__sceSasCore", SasCore},
-    {"sceSasCore", "__sceSasCoreWithMix", SasCore},
+    {"sceSasCore", "__sceSasCoreWithMix", SasCoreWithMix},
     {"sceSasCore", "__sceSasGetEndFlag", SasGetEndFlag},
     {"sceSasCore", "__sceSasGetPauseFlag", Zero},
     {"sceSasCore", "__sceSasSetPause", Zero},
@@ -170,6 +193,8 @@ const HleEntry kTable[] = {
     {"sceSasCore", "__sceSasSetADSRmode", SasSetADSRmode},
     {"sceSasCore", "__sceSasSetSimpleADSR", SasSetSimpleADSR},
     {"sceSasCore", "__sceSasGetEnvelopeHeight", SasGetEnvelopeHeight},
+    {"sceSasCore", "__sceSasGetAllEnvelopeHeights", SasGetAllEnvelopeHeights},
+    {"sceSasCore", "__sceSasGetOutputmode", SasGetOutputmode},
     {"sceSasCore", "__sceSasRevType", SasRevType},
     {"sceSasCore", "__sceSasRevParam", SasRevParam},
     {"sceSasCore", "__sceSasRevEVOL", SasRevEVOL},

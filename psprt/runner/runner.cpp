@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "runner.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -49,9 +50,11 @@ bool parse_press(const std::string& s, Press& out) {
 
 }  // namespace
 
-int run_game(int argc, char** argv, void (*register_game)()) {
+int run_game(int argc, char** argv, void (*register_game)(), const char* title) {
   Options o;
-  bool window = true;
+  bool window = true, force_window = false, fullscreen = false;
+  int scale = 2;
+  std::string window_title = title ? title : "PlayStation Portable";
   std::string wav_path;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -81,6 +84,10 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     else if (a == "--interpret") o.interpret = true;
     else if (a == "--realtime") o.realtime = true;
     else if (a == "--no-window") window = false;
+    else if (a == "--window") force_window = true;
+    else if (a == "--fullscreen") fullscreen = true;
+    else if (a == "--scale" && (v = next())) scale = std::max(1, std::atoi(v));
+    else if (a == "--title" && (v = next())) window_title = v;
     else {
       std::fprintf(stderr, "unknown or incomplete argument: %s\n", a.c_str());
       return 2;
@@ -90,6 +97,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     std::fprintf(stderr, "usage: %s --disc GAME.iso [--frames N] [--shot out.png] [--press FRAME:BUTTONS:HOLD]...\n", argv[0]);
     return 2;
   }
+  const auto t0 = std::chrono::steady_clock::now();
   hle_init_all();
   register_game();
   // --wav: everything the game plays, mixed to 44.1 kHz stereo in virtual time, up to the machine's final clock.
@@ -97,9 +105,9 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   bool use_window = false;
 #ifdef PSPRT_SDL
   std::unique_ptr<SdlFrontend> ui;
-  if (window && !o.frames) {  // a run with a frame limit is a test run: no window
+  if (window && (!o.frames || force_window)) {  // a run with a frame limit is a test run: no window unless --window
     try {
-      ui = std::make_unique<SdlFrontend>("Tales of Eternia (PSP)", 2, false);
+      ui = std::make_unique<SdlFrontend>(window_title, scale, fullscreen);
       use_window = true;
       o.realtime = true;
     } catch (const std::exception& e) {
@@ -146,6 +154,11 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   } else
 #endif
     status = machine.run();
+  if (o.realtime) {
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "ran %.2f s, %llu frames (%.2f frames per second)\n", secs, static_cast<unsigned long long>(machine.frames_shown),
+                 secs > 0 ? static_cast<double>(machine.frames_shown) / secs : 0.0);
+  }
   if (!wav_path.empty()) {
     audio.update();
     wav.close();
