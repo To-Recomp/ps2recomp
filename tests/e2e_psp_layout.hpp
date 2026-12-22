@@ -40,6 +40,8 @@ inline const std::vector<Expect>& expectations() {
       {25, 1, "c.lt.s + bc1t"},
       {26, 0x55443322u, "lwr/lwl"},
       {27, 0xaabbccddu, "swr/swl read back through lw at the same address"},
+      {28, 0x1234, "double return: the caller's s0 is restored by the epilogue that ran twice"},
+      {29, 0, "double return: sp balanced"},
       {32, 0x40000000u, "vadd.q x"},
       {33, 0x40800000u, "vadd.q y"},
       {34, 0x40c00000u, "vadd.q z"},

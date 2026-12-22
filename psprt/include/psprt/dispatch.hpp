@@ -38,6 +38,11 @@ void call(Cpu& c, u32 addr);
 // The interpreter: runs the code at `entry` that no generated function covers, as a callee of the current caller: executes until a jump through
 // `ra` to the value `ra` held at entry (the return), then returns. Calls to addresses with generated code go through call().
 void interpret(Cpu& c, u32 entry);
+// As interpret(), but the run ends at the first `jr ra` to `ra_entry` (instead of the caller's ra).
+void interpret_until(Cpu& c, u32 entry, u32 ra_entry);
+// A generated function reached its `jr ra` with ra different from the one it was called with (the code returns through a rewritten return address,
+// e.g. a patch hook that makes its caller's epilogue run twice): continue at ra in the interpreter until the code returns to `expected_ra`.
+void interpret_return(Cpu& c, u32 expected_ra);
 extern u64 g_interpreted_instructions;  // how many instructions the interpreter has run (statistics)
 
 }  // namespace psprt

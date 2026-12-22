@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
   const std::vector<std::uint32_t> generated = run(argv[1], false, gen_interp);
   const std::vector<std::uint32_t> interpreted = run(argv[1], true, int_interp);
   CHECK(generated == interpreted);
-  CHECK(gen_interp == 0);   // every function of the program was generated
+  CHECK(gen_interp > 0 && gen_interp < 100);  // every function was generated; only the second pass of the double-return epilogue (a jump to the middle of a function) is interpreted
   CHECK(int_interp > 100);  // and the second run really interpreted
   for (const Expect& e : expectations()) {
     if (e.index == 1) { CHECK(generated[1] != 0 && !(generated[1] & 0x80000000u)); continue; }
