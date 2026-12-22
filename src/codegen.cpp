@@ -478,7 +478,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -535,7 +535,7 @@ int main(int argc, char** argv) {
   std::string iso;
   std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
   std::string wav_path;  // headless: the sound the machine produces, 48 kHz 16-bit stereo, kept valid while it grows
-  bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false;
+  bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false, gs_sync = false;
   int scale = 1;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
@@ -548,6 +548,7 @@ int main(int argc, char** argv) {
     else if (a == "--iop-log") iop_log = true;
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
+    else if (a == "--gs-sync") gs_sync = true;
     else if (a == "--realtime") realtime = true;
     else if (a == "--watch-store" && i + 2 < argc) {
       wlo = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
@@ -680,11 +681,12 @@ int main(int argc, char** argv) {
     iop.set_cpu_enabled(true);  // the program's own IOP modules (sound, streaming) run on the emulated IOP processor
     iop.attach(kernel);
     ps2rt::Gs gs;
-    ps2rt::Gif gif(gs, realtime);  // in real time the GS draws on a thread of its own, behind a bounded queue; on guest time it runs in step
+    // The GS draws on a thread of its own, behind a bounded queue, unless --gs-sync asks for it in step (the program sees the same either
+    // way: the picture and the hashes are identical).
+    ps2rt::Gif gif(gs, !gs_sync && std::thread::hardware_concurrency() > 1);
     ps2rt::Vif1 vif1(*mem, gif);
     ps2rt::EeHardware hardware(*mem, kernel, iop, gs, gif, vif1);
     hardware.log = hw_log;
-    gif.set_interrupt_callback([&kernel] { kernel.raise_intc(0); });
     mem->hardware = &hardware;
     struct StoreWatch {
       ps2rt::Kernel* kernel;

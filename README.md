@@ -78,13 +78,16 @@ The generated project builds a `game_run` target (when `ps2recomp` is part of th
 
 ```
 game_run <executable.elf> --iso GAME.ISO [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen]
-         [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--control FIFO]
+         [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO]
+         [--hash-at SECONDS] [--stop-at SECONDS] [--realtime] [--gs-sync] [--ns-per-poll NS]
          [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png]
          [--trace] [--trace-depth N] [--trace-first N] [--watch ADDR] [--watch-mem ADDR] [--profile] [--profile-thread N]
          [--iop-log] [--iop-cpu-log] [--sys-log] [--hw-log] [--peek ADDR WORDS]
 ```
 
-With SDL2 the game opens a window and reads the keyboard and a game controller (arrows, X/C/Z/S for cross/circle/square/triangle, Enter = start, Backspace = select, Q/W/E/R = L1/R1/L2/R2; F11 toggles full screen); without SDL2, or with `--headless`, it runs without one. `--press`, `--screenshot` and `--timeout` script a run (a screenshot also writes the video memory as `FILE.png.vram.png`); `--control FIFO` reads commands while the game runs, one per line (`press BUTTON SECONDS`, `screenshot FILE.png`, `peek ADDR`), so a driver can look at each picture before it chooses the next input (create the FIFO with `mkfifo`, run with `--headless`); the debugging options print what the program does: calls, system calls, IOP and DMA traffic, where each thread spends its time, and the state of every thread when `--timeout` stops it.
+With SDL2 the game opens a window and reads the keyboard and a game controller (arrows, X/C/Z/S for cross/circle/square/triangle, Enter = start, Backspace = select, Q/W/E/R = L1/R1/L2/R2; F11 toggles full screen); without SDL2, or with `--headless`, it runs without one. `--press`, `--script`, `--screenshot` and `--timeout` script a run (a screenshot also writes the video memory as `FILE.png.vram.png`); `--control FIFO` reads commands while the game runs, one per line (`press BUTTON SECONDS`, `screenshot FILE.png`, `peek ADDR`), so a driver can look at each picture before it chooses the next input (create the FIFO with `mkfifo`, run with `--headless`); the debugging options print what the program does: calls, system calls, IOP and DMA traffic, where each thread spends its time, and the state of every thread when `--timeout` stops it.
+
+**Scripts and reproducibility.** Without `--realtime` (or with `--headless`) the machine runs on guest time: times on the command line are seconds (or frames, `300f`, a frame being 1/59.94 s) of the program's own clock, so a command line gives the same run on every machine, whatever its load, and `--hash-at SECONDS` prints a hash of main memory and of the GS's local memory at that moment (two builds that print the same hashes drew and computed the same). `--script FILE` reads timed pad input from a text file, one event per line, in the format of the 3DS runner: `press BUTTON AT DURATION`, `stick X Y AT DURATION` and `rstick X Y AT DURATION` (X and Y are -128..127 from the middle, y up), each optionally followed by `every PERIOD until END` (repeats from AT while the start is not after END; use it for a tap that must survive a load). `#` starts a comment. Overlapping holds of a button are OR-ed. A file may be given several times, and merges with `--press`. The GS draws on a thread of its own, behind a bounded queue, and the triangles of a batch on several threads; `--gs-sync` draws in step on the calling thread instead (slower, the same picture and hashes).
 
 ## Limits
 

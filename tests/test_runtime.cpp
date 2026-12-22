@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unit tests of the run-time semantics. Expected values are worked out by hand from the EE manuals.
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 
 #include "ps2rt/fpu.hpp"
@@ -474,6 +476,55 @@ void setv(Cpu& c, unsigned r, float x, float y, float z, float w) {
   c.vu.vf[r].f[0] = x; c.vu.vf[r].f[1] = y; c.vu.vf[r].f[2] = z; c.vu.vf[r].f[3] = w;
 }
 
+// The conversion of a double result to the FPU's float (truncation toward zero, saturation, flush of denormals) against the plain
+// formulation: round to nearest, step down when that rounded up.
+u32 out_reference(double d, u32& flags) {
+  const u32 sign = std::signbit(d) ? 0x80000000u : 0;
+  const double a = std::fabs(d);
+  if (a > static_cast<double>(fpu::as_float(fpu::kFmax))) {
+    flags |= fpu::kO | fpu::kSO;
+    return sign | fpu::kFmax;
+  }
+  float f = static_cast<float>(a);
+  if (static_cast<double>(f) > a) f = std::nextafter(f, 0.0f);
+  const u32 bits = fpu::as_bits(f);
+  if ((bits & 0x7F800000) == 0) {
+    if (a != 0.0) flags |= fpu::kU | fpu::kSU;
+    return sign;
+  }
+  return sign | bits;
+}
+
+void test_fpu_out() {
+  std::uint64_t seed = 88172645463325252ull;
+  const auto next = [&seed] { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
+  const auto check = [&](double d) {
+    u32 f1 = 0, f2 = 0;
+    const u32 a = fpu::out(d, f1), b = out_reference(d, f2);
+    if (a != b || f1 != f2) {
+      std::fprintf(stderr, "%s:%d: out(%.17g) = %08x flags %x, reference %08x flags %x\n", __FILE__, __LINE__, d, a, f1, b, f2);
+      ++g_failures;
+    }
+  };
+  for (int i = 0; i < 2000000; ++i) {
+    std::uint64_t bits = next();
+    if (i & 1) {  // around the float range: exponents -160 .. 140
+      const std::uint64_t e = 1023 - 160 + next() % 300;
+      bits = (bits & 0x800FFFFFFFFFFFFFull) | (e << 52);
+    }
+    double d;
+    std::memcpy(&d, &bits, 8);
+    if (d != d || std::isinf(d)) continue;  // the FPU never produces these
+    check(d);
+  }
+  // exact edges: the smallest normal, the largest value, one step either side, zeros
+  for (const double d : {0.0, -0.0, 1.1754943508222875e-38, 1.1754943508222874e-38, 1.1754943508222876e-38, 3.4028234663852886e38,
+                         3.4028234663852889e38, 3.4028235677973366e38, 1.0, 1.0000000596046448, 1.0000000596046447, 5e-324}) {
+    check(d);
+    check(-d);
+  }
+}
+
 void test_vu0() {
   Machine m;
   Cpu& c = m.cpu;
@@ -614,6 +665,7 @@ int main() {
   test_ram_aliases();
   test_mmi();
   test_fpu();
+  test_fpu_out();
   test_vu0();
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);

@@ -37,51 +37,91 @@ float lane_out(Pending& o, int i, double d, bool flags) {
   throw Fault(b);
 }
 
-void arith(Core& c, Pending& o, Kind k, u32 dest, unsigned fs, Src s, unsigned ft, bool to_acc, unsigned fd) {
+// The instruction's kind and operand form are compile-time here: one instantiation per pair, so the lane loop is straight-line code.
+template <Kind K, Src S>
+void arith_t(Core& c, Pending& o, u32 dest, unsigned fs, unsigned ft, bool to_acc, unsigned fd) {
+  constexpr bool kBroadcast = S >= Src::X && S <= Src::W;
+  constexpr bool kUsesAcc = K == Kind::Madd || K == Kind::Msub;  // the accumulator is forwarded inside the FMAC: no stall
+  constexpr bool kFlags = K != Kind::Max && K != Kind::Mini;
   c.need_vf(fs, dest);
-  if (s == Src::Vec) c.need_vf(ft, dest);
-  else if (s >= Src::X && s <= Src::W) c.need_vf(ft, 8u >> (static_cast<int>(s) - 1));
-  const bool uses_acc = k == Kind::Madd || k == Kind::Msub;  // the accumulator is forwarded inside the FMAC: no stall
-  double bq = 0;
-  if (s == Src::Q) bq = fpu::in(fpu::as_bits(c.read_q()));
-  if (s == Src::I) bq = fpu::in(fpu::as_bits(c.i));
-  const bool flags = k != Kind::Max && k != Kind::Mini;
+  if constexpr (S == Src::Vec) c.need_vf(ft, dest);
+  else if constexpr (kBroadcast) c.need_vf(ft, 8u >> (static_cast<int>(S) - 1));
+  float scalar_raw = 0;
+  double scalar = 0;
+  if constexpr (S == Src::Q) {
+    scalar_raw = c.read_q();
+    scalar = din(scalar_raw);
+  } else if constexpr (S == Src::I) {
+    scalar_raw = c.i;
+    scalar = din(scalar_raw);
+  } else if constexpr (kBroadcast) {
+    scalar_raw = c.vf[ft].f[static_cast<int>(S) - 1];
+    scalar = din(scalar_raw);
+  }
   for (int i = 0; i < 4; ++i) {
     if (!lane(dest, i)) continue;
-    const double a = din(c.vf[fs].f[i]);
-    double b = bq;
-    float braw = s == Src::Q ? c.read_q() : c.i;
-    if (s == Src::Vec) braw = c.vf[ft].f[i];
-    else if (s >= Src::X && s <= Src::W) braw = c.vf[ft].f[static_cast<int>(s) - 1];
-    if (s == Src::Vec || (s >= Src::X && s <= Src::W)) b = din(braw);
-    const double ac = uses_acc ? din(c.acc[i]) : 0.0;
-    double r = 0;
-    switch (k) {
-      case Kind::Add: r = a + b; break;
-      case Kind::Sub: r = a - b; break;
-      case Kind::Mul: r = a * b; break;
-      case Kind::Madd: r = ac + a * b; break;
-      case Kind::Msub: r = ac - a * b; break;
-      case Kind::Max: r = a > b ? a : b; break;
-      case Kind::Mini: r = a < b ? a : b; break;
+    const float araw = c.vf[fs].f[i];
+    const double a = din(araw);
+    float braw = scalar_raw;
+    double b = scalar;
+    if constexpr (S == Src::Vec) {
+      braw = c.vf[ft].f[i];
+      b = din(braw);
     }
-    if (k == Kind::Max || k == Kind::Mini) {
+    if constexpr (K == Kind::Max || K == Kind::Mini) {
       // The comparison flushes denormals, the result is the winning operand's own bits: MAXi against an integer constant
       // loaded with LOI is how programs move small integers into vector registers.
-      const float araw = c.vf[fs].f[i];
-      o.v[i] = (k == Kind::Max ? a > b : a < b) ? araw : braw;
+      o.v[i] = (K == Kind::Max ? a > b : a < b) ? araw : braw;
       continue;
     }
-    o.v[i] = lane_out(o, i, r, flags);
+    double r = 0;
+    if constexpr (K == Kind::Add) r = a + b;
+    else if constexpr (K == Kind::Sub) r = a - b;
+    else if constexpr (K == Kind::Mul) r = a * b;
+    else if constexpr (K == Kind::Madd) r = din(c.acc[i]) + a * b;
+    else r = din(c.acc[i]) - a * b;
+    (void)kUsesAcc;
+    o.v[i] = lane_out(o, i, r, kFlags);
   }
   o.dest = dest;
-  o.flags = flags;
+  o.flags = kFlags;
   if (to_acc) {
     o.acc = true;
   } else {
     o.vf = true;
     o.fd = fd;
   }
+}
+
+using ArithFn = void (*)(Core&, Pending&, u32, unsigned, unsigned, bool, unsigned);
+
+template <Kind K>
+constexpr void fill_row(ArithFn* row) {
+  row[static_cast<int>(Src::Vec)] = &arith_t<K, Src::Vec>;
+  row[static_cast<int>(Src::X)] = &arith_t<K, Src::X>;
+  row[static_cast<int>(Src::Y)] = &arith_t<K, Src::Y>;
+  row[static_cast<int>(Src::Z)] = &arith_t<K, Src::Z>;
+  row[static_cast<int>(Src::W)] = &arith_t<K, Src::W>;
+  row[static_cast<int>(Src::Q)] = &arith_t<K, Src::Q>;
+  row[static_cast<int>(Src::I)] = &arith_t<K, Src::I>;
+}
+
+struct ArithTable {
+  ArithFn fn[7][7];
+  ArithTable() {
+    fill_row<Kind::Add>(fn[static_cast<int>(Kind::Add)]);
+    fill_row<Kind::Sub>(fn[static_cast<int>(Kind::Sub)]);
+    fill_row<Kind::Mul>(fn[static_cast<int>(Kind::Mul)]);
+    fill_row<Kind::Madd>(fn[static_cast<int>(Kind::Madd)]);
+    fill_row<Kind::Msub>(fn[static_cast<int>(Kind::Msub)]);
+    fill_row<Kind::Max>(fn[static_cast<int>(Kind::Max)]);
+    fill_row<Kind::Mini>(fn[static_cast<int>(Kind::Mini)]);
+  }
+};
+
+void arith(Core& c, Pending& o, Kind k, u32 dest, unsigned fs, Src s, unsigned ft, bool to_acc, unsigned fd) {
+  static const ArithTable table;
+  table.fn[static_cast<int>(k)][static_cast<int>(s)](c, o, dest, fs, ft, to_acc, fd);
 }
 
 constexpr int kFsLane[3] = {1, 2, 0};
@@ -134,6 +174,57 @@ void clip_op(Core& c, Pending& o, unsigned fs, unsigned ft) {
 constexpr int kShift[4] = {0, 4, 12, 15};
 
 }  // namespace
+
+void Core::decode(Dec& d, u64 word) {
+  const u32 lo = static_cast<u32>(word), hi = static_cast<u32>(word >> 32);
+  d = Dec();
+  d.raw = word;
+  d.unop = (hi & 0x7FFu) == 0x2FFu;
+  d.lnop = lo == 0x8000033Cu;
+  d.lfcset = (lo >> 25) == 0x11;
+  d.lvf = static_cast<u8>(lower_vf_dest(lo));
+  // the arithmetic instructions whose operands are simply dest, fs, ft, fd
+  const u32 dest = (hi >> 21) & 0xF;
+  const unsigned ft = (hi >> 16) & 31, fs = (hi >> 11) & 31, fd = (hi >> 6) & 31, f = hi & 63;
+  d.udest = static_cast<u8>(dest); d.ufs = static_cast<u8>(fs); d.uft = static_cast<u8>(ft); d.ufd = static_cast<u8>(fd);
+  static const ArithTable table;
+  const auto pick = [&](Kind k, Src s, bool acc) {
+    d.ufn = table.fn[static_cast<int>(k)][static_cast<int>(s)];
+    d.uacc = acc;
+  };
+  static const Kind kBc[7] = {Kind::Add, Kind::Sub, Kind::Madd, Kind::Msub, Kind::Max, Kind::Mini, Kind::Mul};
+  if (f < 0x1C) {
+    pick(kBc[f >> 2], bc(f), false);
+  } else if (f < 0x30) {
+    if (f == 0x2E) return;  // OPMSUB
+    static const Kind kK[0x14] = {Kind::Mul, Kind::Max, Kind::Mul, Kind::Mini, Kind::Add, Kind::Madd, Kind::Add, Kind::Madd,
+                                  Kind::Sub, Kind::Msub, Kind::Sub, Kind::Msub, Kind::Add, Kind::Madd, Kind::Mul, Kind::Max,
+                                  Kind::Sub, Kind::Msub, Kind::Sub, Kind::Mini};
+    static const Src kS[0x14] = {Src::Q, Src::I, Src::I, Src::I, Src::Q, Src::Q, Src::I, Src::I, Src::Q, Src::Q, Src::I, Src::I,
+                                 Src::Vec, Src::Vec, Src::Vec, Src::Vec, Src::Vec, Src::Vec, Src::Vec, Src::Vec};
+    pick(kK[f - 0x1C], kS[f - 0x1C], false);
+  } else if (f >= 0x3C) {
+    const unsigned idx = (fd << 2) | (f & 3);
+    d.ufd = 0;
+    if (idx < 16) {
+      static const Kind k4[4] = {Kind::Add, Kind::Sub, Kind::Madd, Kind::Msub};
+      pick(k4[idx >> 2], bc(idx), true);
+    } else if (idx >= 24 && idx <= 27) {
+      pick(Kind::Mul, bc(idx), true);
+    } else if (idx == 28) {
+      pick(Kind::Mul, Src::Q, true);
+    } else if (idx == 30) {
+      pick(Kind::Mul, Src::I, true);
+    } else if (idx >= 32 && idx <= 45 && idx != 43) {
+      static const Kind kA[14] = {Kind::Add, Kind::Madd, Kind::Add, Kind::Madd, Kind::Sub, Kind::Msub, Kind::Sub, Kind::Msub,
+                                  Kind::Add, Kind::Madd, Kind::Mul, Kind::Mul, Kind::Sub, Kind::Msub};
+      static const Src kT[14] = {Src::Q, Src::Q, Src::I, Src::I, Src::Q, Src::Q, Src::I, Src::I,
+                                 Src::Vec, Src::Vec, Src::Vec, Src::Vec, Src::Vec, Src::Vec};
+      if (idx == 43) return;
+      pick(kA[idx - 32], kT[idx - 32], true);
+    }
+  }
+}
 
 void Core::upper(u32 raw, Pending& o) {
   const u32 dest = (raw >> 21) & 0xF;

@@ -143,7 +143,7 @@ void EeHardware::timers_advance(u64 now, std::vector<std::pair<int, u32>>* raise
 u64 EeHardware::timers_tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
   u64 next = ~0ull;
   for (std::size_t i = 0; i < dma_done_.size();) {
-    if (dma_done_[i].due_ns <= now && gif_.reached(dma_done_[i].gif_mark) && ipu_in_taken_.load() >= dma_done_[i].ipu_in_mark &&
+    if (dma_done_[i].due_ns <= now && ipu_in_taken_.load() >= dma_done_[i].ipu_in_mark &&
         ipu_out_delivered_.load() >= dma_done_[i].ipu_out_mark) {
       regs_[dma_done_[i].base] &= ~0x100u;
       dma_stat_ |= 1u << dma_done_[i].channel;
@@ -702,9 +702,7 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
   }
   const u64 now = kernel_.now_ns();
   std::lock_guard<std::mutex> g(mu_);
-  // Only the channels that feed the GIF (VIF1, GIF) are over when the GS has taken their data: a scratchpad or IPU transfer does not
-  // wait for the drawing queue (a movie's polling of the scratchpad DMA stalled behind the whole frame otherwise).
-  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base, (channel == 1 || channel == 2) ? gif_.mark() : 0,
+  dma_done_.push_back({now + 3000 + static_cast<u64>(moved_qwords) * 12, channel, base,
                        channel == 3 ? ipu_out_requested_.load() : 0, channel == 4 ? ipu_in_queued_.load() : 0, moved_qwords});
 }
 

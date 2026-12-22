@@ -94,6 +94,46 @@ void Core::commit(const Pending& pd) {
   if (pd.clip) push_flag(1, pd.clipbits, 0);
 }
 
+// The lower instructions that make up most of a program (loads, stores, the loop counter and its branches), written as lower() has
+// them, without its set-up for the rest. Everything else goes to lower().
+inline void Core::lower_fast(u32 raw) {
+  const u32 op = raw >> 25;
+  const unsigned ft = (raw >> 16) & 31, fs = (raw >> 11) & 31, it = ft & 15, is = fs & 15;
+  const s32 imm11 = static_cast<s32>(raw << 21) >> 21;
+  switch (op) {
+    case 0x00: {  // LQ
+      const u32 dest = (raw >> 21) & 0xF;
+      u8 m[16];
+      std::memcpy(m, data + ((static_cast<u32>(vi[is]) + static_cast<u32>(imm11)) & 0x3FF) * 16, 16);
+      if (ft) {
+        for (int k = 0; k < 4; ++k)
+          if ((dest >> (3 - k)) & 1) std::memcpy(&vf[ft].w[k], m + 4 * k, 4);
+      }
+      vf_written(ft, dest);
+      return;
+    }
+    case 0x01: {  // SQ: vf in the fs field, base in the ft field
+      const u32 dest = (raw >> 21) & 0xF;
+      need_vf(fs, dest);
+      u8* p = data + ((static_cast<u32>(vi[it]) + static_cast<u32>(imm11)) & 0x3FF) * 16;
+      for (int k = 0; k < 4; ++k)
+        if ((dest >> (3 - k)) & 1) std::memcpy(p + 4 * k, &vf[fs].w[k], 4);
+      return;
+    }
+    case 0x08:  // IADDIU
+      vi_backup(it);
+      if (it) vi[it] = static_cast<u16>(vi[is] + (((raw >> 10) & 0x7800) | (raw & 0x7FF)));
+      return;
+    case 0x28: case 0x29: {  // IBEQ / IBNE
+      need_branch_vi(is);
+      need_branch_vi(it);
+      if ((branch_vi(it) == branch_vi(is)) == (op == 0x28)) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF);
+      return;
+    }
+    default: lower(raw); return;
+  }
+}
+
 void Core::run(u32 start) {
   pc = start & 0x7FF;
   vi_bk_reg = -1;
@@ -114,17 +154,19 @@ void Core::run(u32 start) {
     std::memcpy(&w, micro + pc * 8, 8);
     const u32 lo = static_cast<u32>(w), hi = static_cast<u32>(w >> 32);
     const bool ibit = (hi & 0x80000000u) != 0;
+    Dec& dc = dec[pc];
+    if (dc.raw != w) decode(dc, w);
     flush_flags();
     Pending pd;
-    upper(hi, pd);
-    if (!ibit) {
+    if (dc.ufn) dc.ufn(*this, pd, dc.udest, dc.ufs, dc.uft, dc.uacc, dc.ufd);
+    else if (!dc.unop) upper(hi, pd);
+    if (!ibit && !dc.lnop) {
       // A pair whose halves write the same vf register, or both the clip flag, keeps the upper result only.
-      const unsigned lw = lower_vf_dest(lo);
-      const bool both_vf = pd.vf && pd.fd && lw == pd.fd;
-      const bool both_clip = pd.clip && ((lo >> 25) == 0x11);  // FCSET
-      if (!both_vf && !both_clip) lower(lo);
+      const bool both_vf = pd.vf && pd.fd && dc.lvf == pd.fd;
+      const bool both_clip = pd.clip && dc.lfcset;
+      if (!both_vf && !both_clip) lower_fast(lo);
     }
-    commit(pd);
+    if (pd.vf | pd.acc | pd.flags | pd.clip) commit(pd);
     if (ibit) std::memcpy(&i, &lo, 4);  // LOI: the immediate reaches I after this pair; the upper instruction used the old value
     ++cycle;
     if (hi & 0x40000000u) e_hit = true;

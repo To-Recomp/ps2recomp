@@ -18,13 +18,41 @@ Gs::~Gs() { delete impl_; }
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Drawing registers
 
-void Impl::write_reg(u8 reg, u64 v) {
-  if (batch_has) {  // vertex data and PRIM do not change what a queued sprite looks like, the rest of the drawing state does
-    switch (reg) {
-      case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x0A: case 0x0C: case 0x0D: break;
-      case 0x00: break;  // a queued sprite carries the attributes it was kicked with
-      default: flush_batch(); break;
+void Impl::event(u8 reg, u64 v) {
+  std::lock_guard<std::mutex> pg(pmu);
+  switch (reg) {
+    case 0x60: {  // SIGNAL: SIGID = (SIGID & ~mask) | (id & mask)
+      const u32 id = static_cast<u32>(v), mask = static_cast<u32>(v >> 32);
+      u32 cur = static_cast<u32>(siglblid);
+      cur = (cur & ~mask) | (id & mask);
+      siglblid = (siglblid & 0xFFFFFFFF00000000ull) | cur;
+      csr |= 1;
+      if (!(imr & 0x100)) irq = true;
+      break;
     }
+    case 0x61:  // FINISH
+      csr |= 2;
+      if (!(imr & 0x200)) irq = true;
+      break;
+    default: {  // LABEL
+      const u32 id = static_cast<u32>(v), mask = static_cast<u32>(v >> 32);
+      u32 cur = static_cast<u32>(siglblid >> 32);
+      cur = (cur & ~mask) | (id & mask);
+      siglblid = (siglblid & 0xFFFFFFFFull) | (static_cast<u64>(cur) << 32);
+      break;
+    }
+  }
+}
+
+void Impl::write_reg(u8 reg, u64 v) {
+  // Vertex data and PRIM do not change what a queued primitive looks like (it carries the attributes it was kicked with), the rest of
+  // the drawing state does.
+  switch (reg) {
+    case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x0A: case 0x0C: case 0x0D: break;
+    default:
+      if (pending()) flush_batch();
+      ++state_ver;
+      break;
   }
   switch (reg) {
     case 0x00: prim = v & 0x7FF; vn = 0; break;
@@ -77,30 +105,7 @@ void Impl::write_reg(u8 reg, u64 v) {
       host_write(b, 8);
       break;
     }
-    case 0x60: {  // SIGNAL: SIGID = (SIGID & ~mask) | (id & mask)
-      u32 id = static_cast<u32>(v), mask = static_cast<u32>(v >> 32);
-      u32 cur = static_cast<u32>(siglblid);
-      cur = (cur & ~mask) | (id & mask);
-      std::lock_guard<std::mutex> pg(pmu);
-      siglblid = (siglblid & 0xFFFFFFFF00000000ull) | cur;
-      csr |= 1;
-      if (!(imr & 0x100)) irq = true;
-      break;
-    }
-    case 0x61: {  // FINISH
-      std::lock_guard<std::mutex> pg(pmu);
-      csr |= 2;
-      if (!(imr & 0x200)) irq = true;
-      break;
-    }
-    case 0x62: {  // LABEL
-      u32 id = static_cast<u32>(v), mask = static_cast<u32>(v >> 32);
-      std::lock_guard<std::mutex> pg(pmu);
-      u32 cur = static_cast<u32>(siglblid >> 32);
-      cur = (cur & ~mask) | (id & mask);
-      siglblid = (siglblid & 0xFFFFFFFFull) | (static_cast<u64>(cur) << 32);
-      break;
-    }
+    case 0x60: case 0x61: case 0x62: event(reg, v); break;
     default: break;
   }
 }
@@ -110,6 +115,45 @@ void Gs::write_reg(u8 reg, u64 value) {
   ++stat_regs_[reg & 0x7F];
   stat_last_[reg & 0x7F] = value;
   impl_->write_reg(reg, value);
+}
+void Gs::set_raster_threads(int n) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  impl_->flush_batch();
+  impl_->raster_threads = n;
+}
+void Gs::write_event(u8 reg, u64 value) {
+  ++stat_regs_[reg & 0x7F];  // the drawing thread never writes these registers, so it does not touch these two elements
+  stat_last_[reg & 0x7F] = value;
+  impl_->event(reg, value);
+}
+void Gs::execute(const Op* ops, std::size_t count) {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  u8 run[4096];  // consecutive image quadwords reach the transfer as one write
+  std::size_t run_bytes = 0;
+  const auto put_run = [&] {
+    if (run_bytes) impl_->host_write(run, run_bytes);
+    run_bytes = 0;
+  };
+  for (std::size_t i = 0; i < count; ++i) {
+    const Op& op = ops[i];
+    if (op.kind == Op::kImage) {
+      std::memcpy(run + run_bytes, &op.a, 8);
+      std::memcpy(run + run_bytes + 8, &op.b, 8);
+      run_bytes += 16;
+      stat_image_bytes_ += 16;
+      if (run_bytes == sizeof run) put_run();
+      continue;
+    }
+    put_run();
+    if (op.kind == Op::kSetQ) {
+      impl_->q_bits = static_cast<u32>(op.a);
+    } else {
+      ++stat_regs_[op.reg & 0x7F];
+      stat_last_[op.reg & 0x7F] = op.a;
+      impl_->write_reg(op.reg, op.a);
+    }
+  }
+  put_run();
 }
 void Gs::write_image(const u8* data, std::size_t bytes) {
   std::lock_guard<std::recursive_mutex> g(mu_);
@@ -132,6 +176,7 @@ std::string Gs::stats() const {
   return out + "\n";
 }
 void Gs::read_image(u8* out, std::size_t bytes) {
+  if (drain_) drain_();
   std::lock_guard<std::recursive_mutex> g(mu_);
   impl_->host_read(out, bytes);
 }
@@ -290,7 +335,7 @@ Gs::u64 Gs::priv_read(u32 offset) {
 
 void Gs::priv_write(u32 offset, u64 value) {
   Impl& s = *impl_;
-  // a RESET also stops a transfer in progress: the drawing state is the worker's
+  if (offset == 0x1000 && (value & 0x100) && drain_) drain_();  // a RESET also stops a transfer in progress: the drawing state is the worker's
   std::unique_lock<std::recursive_mutex> dg(mu_, std::defer_lock);
   if (offset == 0x1000 && (value & 0x100)) dg.lock();
   std::lock_guard<std::mutex> g(s.pmu);
@@ -438,12 +483,14 @@ bool Impl::frame_compose(Frame& out) {
 }
 
 Gs::u8* Gs::vram() {
+  if (drain_) drain_();
   std::lock_guard<std::recursive_mutex> g(mu_);
   impl_->flush_batch();
   return vram_.data();
 }
 
 void Gs::read_image(int psm, u32 bp, u32 bw, u32 x, u32 y, u32 w, u32 h, std::vector<u32>& rgba) {
+  if (drain_) drain_();
   std::lock_guard<std::recursive_mutex> g(mu_);
   impl_->flush_batch();
   rgba.assign(static_cast<std::size_t>(w) * h, 0);

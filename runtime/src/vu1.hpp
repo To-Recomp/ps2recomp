@@ -82,9 +82,26 @@ public:
   void finish_pipes();
   void upper(u32 raw, Pending& out);
   void lower(u32 raw);
+  void lower_fast(u32 raw);
   void commit(const Pending& pd);
   void efu(unsigned idx, u32 raw);
   void xgkick(unsigned vis);
+
+  // A pair decoded once: the FMAC instructions (the commonest by far) as a function and its operands, and what run() needs to know
+  // about the lower half. An entry is valid for the micro memory word it was made from (`raw`), so a program upload needs no
+  // invalidation; a word that was never decoded takes the generic paths, which is always right.
+  using ArithFn = void (*)(Core&, Pending&, u32 dest, unsigned fs, unsigned ft, bool to_acc, unsigned fd);
+  struct Dec {
+    u64 raw = 0;
+    ArithFn ufn = nullptr;  // null: upper() decodes the instruction (and does nothing at all for a NOP)
+    u8 udest = 0, ufs = 0, uft = 0, ufd = 0;
+    bool uacc = false, unop = false;
+    bool lnop = false;      // `move vf0,vf0`: the lower half does nothing
+    bool lfcset = false;    // FCSET: it and an upper half that sets the clip flag cannot both act
+    u8 lvf = 0;             // the vf register the lower half writes (0: none)
+  };
+  Dec dec[2048];
+  void decode(Dec& d, u64 word);
 };
 
 }  // namespace vu1

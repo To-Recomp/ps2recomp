@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -31,6 +32,25 @@ public:
   void write_image(const u8* data, std::size_t bytes);
   // Local-to-host transfer (TRXDIR 1): the next `bytes` bytes of the area selected by BITBLTBUF/TRXPOS/TRXREG.
   void read_image(u8* out, std::size_t bytes);
+
+  // One step of a GIF packet stream, as the GIF hands it to a GS that draws on another thread (see execute()).
+  struct Op {
+    enum Kind : u8 { kReg, kImage, kSetQ };
+    u64 a = 0, b = 0;  // kReg: a is the value; kImage: the 16 bytes (a low, b high); kSetQ: a is the Q bits
+    u8 kind = kReg, reg = 0;
+  };
+  // Runs write_reg / write_image / set_q for each op, in order, under one lock.
+  void execute(const Op* ops, std::size_t count);
+  // SIGNAL, FINISH and LABEL (0x60-0x62) only change the interrupt state the EE reads (CSR, SIGLBLID), never the drawing state: a GIF
+  // that queues the rest of the stream for another thread applies these at once, in stream order, so what the EE sees does not
+  // depend on how far the drawing has got. Does not take the drawing lock.
+  void write_event(u8 reg, u64 value);
+  // How many threads draw the triangles of a batch: -1 the host's share (default), 0 none: every primitive is drawn the moment it
+  // is kicked, on the calling thread. The picture is the same either way (tests draw random scenes both ways and compare memory).
+  void set_raster_threads(int n);
+  // Called before any access that needs the drawing to have caught up (reading local memory back, RESET, vram()). Set by a Gif that
+  // queues its stream; never called with the drawing lock held.
+  void set_drain(std::function<void()> fn) { drain_ = std::move(fn); }
 
   // RGBAQ.Q (IEEE float bits). The GIF's packed ST format carries Q, and the packed RGBAQ format takes the Q written last: the GIF
   // reads and writes it through these (addition to the interface).
@@ -76,6 +96,7 @@ private:
   std::uint64_t stat_last_[128] = {};  // the last value written to each register
   std::uint64_t stat_image_bytes_ = 0;
   std::vector<u8> vram_;
+  std::function<void()> drain_;
   Impl* impl_;
 public:
   ~Gs();
