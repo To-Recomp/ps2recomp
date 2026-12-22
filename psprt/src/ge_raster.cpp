@@ -156,13 +156,29 @@ bool Ge::setup_tex() {
       X.vrows = static_cast<int>(r);
     }
   }
-  return X.mem != nullptr;
+  if (!X.mem) return false;
+  X.levels[0] = {X.bufw, X.w, X.h, X.vrows, X.mem};
+  X.min_filter = static_cast<int>(reg_[0xc6] & 7);
+  X.lod_mode = static_cast<int>(reg_[0xc8] & 3);
+  X.lod_bias = static_cast<float>(static_cast<int8_t>((reg_[0xc8] >> 16) & 0xff)) / 16.0f;
+  const int maxl = std::min<int>(static_cast<int>((reg_[0xc2] >> 16) & 7), 7);
+  for (int k = 1; k <= maxl; k++) {
+    TexLevel& L = X.levels[k];
+    L.bufw = static_cast<int>(reg_[0xa8 + k] & 0x7ff);
+    L.w = 1 << std::min<u32>(reg_[0xb8 + k] & 15, 10);
+    L.h = 1 << std::min<u32>((reg_[0xb8 + k] >> 8) & 15, 10);
+    L.vrows = X.fmt >= 8 ? (L.h + 3) & ~3 : L.h;
+    L.mem = mem((reg_[0xa0 + k] & 0x00ffffffu) | ((reg_[0xa8 + k] & 0x00ff0000u) << 8), static_cast<u32>(L.bufw) * static_cast<u32>(L.vrows) * bits / 8);
+    if (!L.mem) break;
+    X.levels_n = k + 1;
+  }
+  return true;
 }
 
-u32 Ge::tex_texel(int x, int y) const {
+u32 Ge::tex_texel(const TexLevel& L, int x, int y) const {
   const Tex& T = tex_;
-  if (y >= T.vrows && T.vrows > 0) y = T.vrows - 1;
-  const u8* m = T.mem;
+  if (y >= L.vrows && L.vrows > 0) y = L.vrows - 1;
+  const u8* m = L.mem;
   auto off = [&](u32 bx, u32 rowbytes) -> u32 {
     if (!T.swizzle) return static_cast<u32>(y) * rowbytes + bx;
     return ((static_cast<u32>(y) >> 3) * (rowbytes >> 4) + (bx >> 4)) * 128 + ((static_cast<u32>(y) & 7) << 4) + (bx & 15);
@@ -172,7 +188,7 @@ u32 Ge::tex_texel(int x, int y) const {
     if (T.clut_fmt == 3) return detail::load<u32>(clut_raw_ + (e & 0xff) * 4);
     return unpack16(detail::load<u16>(clut_raw_ + (e & 0x1ff) * 2), T.clut_fmt);
   };
-  const u32 bw = static_cast<u32>(T.bufw);
+  const u32 bw = static_cast<u32>(L.bufw);
   switch (T.fmt) {
     case 0: case 1: case 2: return unpack16(detail::load<u16>(m + off(static_cast<u32>(x) * 2, bw * 2)), T.fmt);
     case 3: return detail::load<u32>(m + off(static_cast<u32>(x) * 4, bw * 4));
@@ -233,17 +249,22 @@ u32 Ge::tex_texel(int x, int y) const {
   return r;
 }
 
-u32 Ge::tex_sample(float u, float v) const {
+// Bilinear or nearest sample of one mipmap level; u and v are in texels of the base image.
+u32 Ge::tex_level_sample(int level, float u, float v) const {
   const Tex& T = tex_;
+  const TexLevel& L = T.levels[level];
+  u *= static_cast<float>(L.w) / static_cast<float>(T.w);
+  v *= static_cast<float>(L.h) / static_cast<float>(T.h);
   auto wrap = [](int i, int n, bool clamp) { return clamp ? clampi(i, 0, n - 1) : (i & (n - 1)); };
-  if (!T.linear) {
-    return tex_texel(wrap(static_cast<int>(std::floor(u)), T.w, T.clamp_u), wrap(static_cast<int>(std::floor(v)), T.h, T.clamp_v));
+  const bool linear = !t_.through && (lod_ > 0 ? (T.min_filter & 1) != 0 : T.linear);
+  if (!linear) {
+    return tex_texel(L, wrap(static_cast<int>(std::floor(u)), L.w, T.clamp_u), wrap(static_cast<int>(std::floor(v)), L.h, T.clamp_v));
   }
   const float fu = u - 0.5f, fv = v - 0.5f;
   const int x0 = static_cast<int>(std::floor(fu)), y0 = static_cast<int>(std::floor(fv));
   const float ax = fu - static_cast<float>(x0), ay = fv - static_cast<float>(y0);
-  const u32 t[4] = {tex_texel(wrap(x0, T.w, T.clamp_u), wrap(y0, T.h, T.clamp_v)), tex_texel(wrap(x0 + 1, T.w, T.clamp_u), wrap(y0, T.h, T.clamp_v)),
-                    tex_texel(wrap(x0, T.w, T.clamp_u), wrap(y0 + 1, T.h, T.clamp_v)), tex_texel(wrap(x0 + 1, T.w, T.clamp_u), wrap(y0 + 1, T.h, T.clamp_v))};
+  const u32 t[4] = {tex_texel(L, wrap(x0, L.w, T.clamp_u), wrap(y0, L.h, T.clamp_v)), tex_texel(L, wrap(x0 + 1, L.w, T.clamp_u), wrap(y0, L.h, T.clamp_v)),
+                    tex_texel(L, wrap(x0, L.w, T.clamp_u), wrap(y0 + 1, L.h, T.clamp_v)), tex_texel(L, wrap(x0 + 1, L.w, T.clamp_u), wrap(y0 + 1, L.h, T.clamp_v))};
   u32 o = 0;
   for (int s = 0; s < 32; s += 8) {
     const float top = static_cast<float>((t[0] >> s) & 255) * (1 - ax) + static_cast<float>((t[1] >> s) & 255) * ax;
@@ -253,8 +274,30 @@ u32 Ge::tex_sample(float u, float v) const {
   return o;
 }
 
+// Level selection: magnified textures (lod <= 0) and textures without mipmaps use level 0; a minified one with a mipmap filter (min filter >= 4) uses
+// the nearest level (modes 4, 5) or blends the two levels around the lod (modes 6, 7).
+u32 Ge::tex_sample(float u, float v) const {
+  const Tex& T = tex_;
+  if (T.levels_n <= 1 || T.min_filter < 4 || lod_ <= 0) return tex_level_sample(0, u, v);
+  const float lod = std::min(lod_, static_cast<float>(T.levels_n - 1));
+  if (T.min_filter < 6) return tex_level_sample(static_cast<int>(lod + 0.5f), u, v);
+  const int l0 = static_cast<int>(lod);
+  const float f = lod - static_cast<float>(l0);
+  if (f == 0 || l0 + 1 >= T.levels_n) return tex_level_sample(l0, u, v);
+  const u32 a = tex_level_sample(l0, u, v), b = tex_level_sample(l0 + 1, u, v);
+  u32 o = 0;
+  for (int s = 0; s < 32; s += 8) o |= static_cast<u32>(static_cast<float>((a >> s) & 255) * (1 - f) + static_cast<float>((b >> s) & 255) * f + 0.5f) << s;
+  return o;
+}
+
+// `rho` is the number of base-image texels one pixel spans; the constant mode ignores it.
+void Ge::set_lod(float rho) {
+  const Tex& T = tex_;
+  lod_ = T.lod_mode == 1 ? T.lod_bias : std::log2(std::max(rho, 1e-6f)) + T.lod_bias;
+}
+
 // ---- Pixel pipeline -------------------------------------------------------------------------------------------------------------------
-void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float* col, float fog) {
+void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float* col, const float* sc, float fog) {
   const Target& T = t_;
   if (x < T.sx1 || x >= T.sx2 || y < T.sy1 || y >= T.sy2) return;
   int r = clampi(static_cast<int>(col[0] + 0.5f), 0, 255), g = clampi(static_cast<int>(col[1] + 0.5f), 0, 255),
@@ -310,6 +353,12 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
       nb = std::min(nb * 2, 255);
     }
     r = nr; g = ng; b = nb; a = na;
+  }
+
+  if (sc) {
+    r = std::min(r + static_cast<int>(sc[0] + 0.5f), 255);
+    g = std::min(g + static_cast<int>(sc[1] + 0.5f), 255);
+    b = std::min(b + static_cast<int>(sc[2] + 0.5f), 255);
   }
 
   if (T.fog) {
@@ -431,10 +480,24 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
     std::swap(b, c);
     area = -area;
   }
+  if (t_.tex) {
+    auto texel_uv = [&](const Vtx& p, float& tu, float& tv) {
+      tu = t_.through ? p.u : p.u / p.iw * static_cast<float>(tex_.w);
+      tv = t_.through ? p.v : p.v / p.iw * static_cast<float>(tex_.h);
+    };
+    float au, av, bu, bv, cu, cv;
+    texel_uv(a, au, av);
+    texel_uv(b, bu, bv);
+    texel_uv(c, cu, cv);
+    set_lod(std::sqrt(std::fabs((bu - au) * (cv - av) - (cu - au) * (bv - av)) / area));
+  }
   if (t_.flat) {
     std::memcpy(a.c, c0.c, sizeof a.c);
     std::memcpy(b.c, c0.c, sizeof b.c);
     std::memcpy(c.c, c0.c, sizeof c.c);
+    std::memcpy(a.sc, c0.sc, sizeof a.sc);
+    std::memcpy(b.sc, c0.sc, sizeof b.sc);
+    std::memcpy(c.sc, c0.sc, sizeof c.sc);
   }
   const int minx = std::max(t_.sx1, static_cast<int>(std::floor(std::min({a.x, b.x, c.x})))),
             maxx = std::min(t_.sx2 - 1, static_cast<int>(std::ceil(std::max({a.x, b.x, c.x})))),
@@ -451,9 +514,10 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
       const float e0 = edge(b.x, b.y, c.x, c.y, px, py), e1 = edge(c.x, c.y, a.x, a.y, px, py), e2 = edge(a.x, a.y, b.x, b.y, px, py);
       if (!(e0 > 0 || (e0 == 0 && t0)) || !(e1 > 0 || (e1 == 0 && t1)) || !(e2 > 0 || (e2 == 0 && t2))) continue;
       const float l0 = e0 * inv, l1 = e1 * inv, l2 = e2 * inv;
-      float col[4];
+      float col[4], sc[3];
       for (int i = 0; i < 4; i++) col[i] = l0 * a.c[i] + l1 * b.c[i] + l2 * c.c[i];
-      fragment(x, y, l0 * a.z + l1 * b.z + l2 * c.z, l0 * a.iw + l1 * b.iw + l2 * c.iw, l0 * a.u + l1 * b.u + l2 * c.u, l0 * a.v + l1 * b.v + l2 * c.v, col,
+      for (int i = 0; i < 3; i++) sc[i] = l0 * a.sc[i] + l1 * b.sc[i] + l2 * c.sc[i];
+      fragment(x, y, l0 * a.z + l1 * b.z + l2 * c.z, l0 * a.iw + l1 * b.iw + l2 * c.iw, l0 * a.u + l1 * b.u + l2 * c.u, l0 * a.v + l1 * b.v + l2 * c.v, col, sc,
                l0 * a.fog + l1 * b.fog + l2 * c.fog);
     }
   }
@@ -468,11 +532,12 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
   const bool through = t_.through;
   const float au = through ? a.u : a.u / a.iw, av = through ? a.v : a.v / a.iw, bu = through ? b.u : b.u / b.iw, bv = through ? b.v : b.v / b.iw;
   const float du = (bu - au) / (b.x - a.x), dv = (bv - av) / (b.y - a.y);
+  if (t_.tex) set_lod(std::max(std::fabs(du) * (through ? 1.0f : static_cast<float>(tex_.w)), std::fabs(dv) * (through ? 1.0f : static_cast<float>(tex_.h))));
   for (int y = iy0; y < iy1; y++) {
     const float v = av + (static_cast<float>(y) + 0.5f - a.y) * dv;
     for (int x = ix0; x < ix1; x++) {
       const float u = au + (static_cast<float>(x) + 0.5f - a.x) * du;
-      fragment(x, y, b.z, 1.0f, u, v, b.c, b.fog);
+      fragment(x, y, b.z, 1.0f, u, v, b.c, b.sc, b.fog);
     }
   }
 }
@@ -485,12 +550,16 @@ void Ge::line(const Vtx& a, const Vtx& b) {
     const float t = n ? static_cast<float>(i) / static_cast<float>(n) : 0.0f;
     float col[4];
     for (int k = 0; k < 4; k++) col[k] = t_.flat ? b.c[k] : a.c[k] + (b.c[k] - a.c[k]) * t;
+    if (t_.tex) set_lod(1.0f);
     fragment(static_cast<int>(std::floor(a.x + dx * t)), static_cast<int>(std::floor(a.y + dy * t)), a.z + (b.z - a.z) * t, a.iw + (b.iw - a.iw) * t,
-             a.u + (b.u - a.u) * t, a.v + (b.v - a.v) * t, col, a.fog + (b.fog - a.fog) * t);
+             a.u + (b.u - a.u) * t, a.v + (b.v - a.v) * t, col, b.sc, a.fog + (b.fog - a.fog) * t);
   }
 }
 
-void Ge::point(const Vtx& a) { fragment(static_cast<int>(std::floor(a.x)), static_cast<int>(std::floor(a.y)), a.z, a.iw, a.u, a.v, a.c, a.fog); }
+void Ge::point(const Vtx& a) {
+  if (t_.tex) set_lod(1.0f);
+  fragment(static_cast<int>(std::floor(a.x)), static_cast<int>(std::floor(a.y)), a.z, a.iw, a.u, a.v, a.c, a.sc, a.fog);
+}
 
 // Clips against the near plane (when the clip is enabled) and w > 0, then converts to screen space.
 void Ge::tri3d(const Vtx& a, const Vtx& b, const Vtx& c) {
@@ -510,7 +579,7 @@ void Ge::tri3d(const Vtx& a, const Vtx& b, const Vtx& c) {
       float* mf = &m.x;
       const float* pf = &p.x;
       const float* qf = &q.x;
-      static_assert(sizeof(Vtx) == 11 * sizeof(float), "Vtx must be plain floats");
+      static_assert(sizeof(Vtx) == 14 * sizeof(float), "Vtx must be plain floats");
       for (size_t k = 0; k < sizeof(Vtx) / sizeof(float); k++) mf[k] = pf[k] + (qf[k] - pf[k]) * t;
       poly[n++] = m;
     }
