@@ -71,6 +71,8 @@ int run_game(int argc, char** argv, void (*register_game)()) {
       if (c == std::string::npos) { std::fprintf(stderr, "bad --shot-every\n"); return 2; }
       o.shot_every = std::strtoull(s.substr(0, c).c_str(), nullptr, 10);
       o.shot_prefix = s.substr(c + 1);
+    } else if (a == "--shot-from" && (v = next())) {
+      o.shot_from = std::strtoull(v, nullptr, 10);
     } else if (a == "--press" && (v = next())) {
       Press p;
       if (!parse_press(v, p)) { std::fprintf(stderr, "bad --press %s\n", v); return 2; }

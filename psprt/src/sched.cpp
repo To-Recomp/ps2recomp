@@ -336,7 +336,7 @@ void Machine::on_vblank() {
   }
   ge->on_vblank();
   ++frames_shown;
-  if (opt.shot_every && frames_shown % opt.shot_every == 0 && !opt.shot_prefix.empty()) {
+  if (opt.shot_every && frames_shown >= opt.shot_from && frames_shown % opt.shot_every == 0 && !opt.shot_prefix.empty()) {
     char name[512];
     std::snprintf(name, sizeof name, "%s%06llu.png", opt.shot_prefix.c_str(), static_cast<unsigned long long>(frames_shown));
     write_shot(name);

@@ -147,7 +147,7 @@ struct Options {
   bool trace = false;
   u32 clock_per_us = 111;        // instructions the machine clock counts per microsecond of guest time
   std::string shot, shot_prefix, dump_ram;
-  u64 shot_every = 0;
+  u64 shot_every = 0, shot_from = 0;  // --shot-every writes pictures only from frame `shot_from` on
   bool hash_log = false;
   bool interpret = false;        // run everything in the interpreter
   std::vector<Press> presses;    // scripted input: hold `mask` (PSP button bits) for `hold` frames from `frame`
