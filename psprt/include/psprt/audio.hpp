@@ -234,6 +234,10 @@ struct SasVoice {
   bool primed = false;
 };
 
+// __sceSasCoreWithMix: `io` (interleaved stereo, `frames` frames) holds the sound the game put there; the mix of the voices is added, then each
+// channel is scaled by its volume (0x1000 = unity) and clamped.
+void sas_mix_with_input(s16* io, const s16* voices, u32 frames, s32 vol_l, s32 vol_r);
+
 class SasEngine {
  public:
   SasEngine();

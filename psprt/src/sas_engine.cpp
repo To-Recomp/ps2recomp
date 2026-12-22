@@ -328,6 +328,12 @@ bool SasEngine::fetch(SasVoice& v, const SasMemory& mem, s32* out) {
   return true;
 }
 
+void sas_mix_with_input(s16* io, const s16* voices, u32 frames, s32 vol_l, s32 vol_r) {
+  const s64 vol[2] = {vol_l, vol_r};
+  for (size_t i = 0; i < static_cast<size_t>(frames) * 2; ++i)
+    io[i] = static_cast<s16>(std::clamp<s64>((static_cast<s64>(io[i]) + voices[i]) * vol[i & 1] / 0x1000, -32768, 32767));
+}
+
 void SasEngine::mix(s16* out, const SasMemory& mem) {
   std::fill(acc_.begin(), acc_.end(), 0);
   for (SasVoice& v : voices_) {

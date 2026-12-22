@@ -20,7 +20,12 @@ namespace psprt {
 //   --interpret               run everything in the interpreter instead of the generated code
 //   --realtime                pace to 59.94 frames per second (always on with a window)
 //   --no-window               headless even when built with SDL2
+//   --window                  a window even with --frames (the run ends when the frame limit is reached or the window is closed)
+//   --title TEXT              window title (default: `title` of run_game)
+//   --scale N                 window size is N times 480x272 (default 2); F11 or --fullscreen: full screen
+//   --fullscreen
+//   --wav PATH                write everything the game plays (44.1 kHz stereo, virtual time) as a .wav file
 // Returns the process exit status.
-int run_game(int argc, char** argv, void (*register_game)());
+int run_game(int argc, char** argv, void (*register_game)(), const char* title = nullptr);
 
 }  // namespace psprt

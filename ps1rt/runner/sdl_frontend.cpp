@@ -28,6 +28,11 @@ const PadMap kPad[] = {
     {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 11}, {SDL_CONTROLLER_BUTTON_START, 3}, {SDL_CONTROLLER_BUTTON_BACK, 0},
     {SDL_CONTROLLER_BUTTON_LEFTSTICK, 1}, {SDL_CONTROLLER_BUTTON_RIGHTSTICK, 2},
 };
+SDL_GameController* open_pad(int index) {
+  SDL_GameController* pad = SDL_GameControllerOpen(index);
+  if (pad) std::fprintf(stderr, "controller: %s\n", SDL_GameControllerName(pad));
+  return pad;
+}
 }  // namespace
 
 struct SdlFrontend::Impl {
@@ -84,7 +89,7 @@ SdlFrontend::SdlFrontend(Machine& machine, std::string title, int scale, bool fu
   if (impl_->audio) SDL_PauseAudioDevice(impl_->audio, 0);
   else std::fprintf(stderr, "SDL audio: %s (continuing without sound)\n", SDL_GetError());
   for (int i = 0; i < SDL_NumJoysticks(); ++i) {
-    if (SDL_IsGameController(i) && (impl_->pad = SDL_GameControllerOpen(i))) break;
+    if (SDL_IsGameController(i) && (impl_->pad = open_pad(i))) break;
   }
 }
 
@@ -119,6 +124,17 @@ void SdlFrontend::run(const std::atomic<bool>& stop) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
       if (e.type == SDL_QUIT || (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE)) return;
+      if (e.type == SDL_CONTROLLERDEVICEADDED && !s.pad) s.pad = open_pad(e.cdevice.which);  // a pad plugged in while the game runs
+      if (e.type == SDL_CONTROLLERDEVICEREMOVED && s.pad && e.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(s.pad))) {
+        SDL_GameControllerClose(s.pad);
+        s.pad = nullptr;
+        for (int i = 0; i < SDL_NumJoysticks() && !s.pad; ++i)
+          if (SDL_IsGameController(i)) s.pad = open_pad(i);
+      }
+      if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) {
+        const Uint32 f = SDL_GetWindowFlags(s.window);
+        SDL_SetWindowFullscreen(s.window, (f & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+      }
       if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F9) swap_requested = true;
     }
     // Pad state: held keys and controller buttons (active low).

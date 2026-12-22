@@ -28,6 +28,11 @@ const PadMap kPad[] = {
     {SDL_CONTROLLER_BUTTON_X, 0x8000},       {SDL_CONTROLLER_BUTTON_Y, 0x1000},        {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, 0x100},
     {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 0x200}, {SDL_CONTROLLER_BUTTON_START, 0x8},  {SDL_CONTROLLER_BUTTON_BACK, 0x1},
 };
+SDL_GameController* open_pad(int index) {
+  SDL_GameController* pad = SDL_GameControllerOpen(index);
+  if (pad) std::fprintf(stderr, "controller: %s\n", SDL_GameControllerName(pad));
+  return pad;
+}
 }  // namespace
 
 struct SdlFrontend::Impl {
@@ -40,7 +45,12 @@ struct SdlFrontend::Impl {
   std::vector<u32> frame;
   bool fresh = false;
   std::deque<s16> samples;  // interleaved stereo waiting for the device
+  bool playing = false;     // false until kPrebuffer frames are queued (and again after an underrun): the device gets silence meanwhile
 };
+
+// The game thread delivers one video frame of sound (~735 frames) per presented frame; a late frame must not leave holes in the sound, so playing
+// starts only with ~70 ms in the queue.
+constexpr size_t kPrebuffer = 3072 * 2;
 
 SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen) : impl_(new Impl) {
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
@@ -59,7 +69,7 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen) : impl_(
   s.texture = SDL_CreateTexture(s.renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, 480, 272);
   s.frame.assign(480 * 272, 0xff000000u);
   for (int i = 0; i < SDL_NumJoysticks(); ++i)
-    if (SDL_IsGameController(i) && (s.pad = SDL_GameControllerOpen(i))) break;
+    if (SDL_IsGameController(i) && (s.pad = open_pad(i))) break;
   SDL_AudioSpec want{};
   want.freq = 44100;
   want.format = AUDIO_S16SYS;
@@ -71,9 +81,11 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen) : impl_(
     std::lock_guard<std::mutex> lk(im.mu);
     s16* o = reinterpret_cast<s16*>(out);
     const int n = len / 2;
+    if (!im.playing && im.samples.size() >= kPrebuffer) im.playing = true;
     for (int i = 0; i < n; ++i) {
-      if (im.samples.empty()) {
+      if (!im.playing || im.samples.empty()) {
         o[i] = 0;
+        if (im.playing) im.playing = false;  // underrun: refill before playing on
       } else {
         o[i] = im.samples.front();
         im.samples.pop_front();
@@ -119,6 +131,13 @@ void SdlFrontend::run(const std::function<bool()>& stop, const std::function<voi
     while (SDL_PollEvent(&e)) {
       if (e.type == SDL_QUIT) quit = true;
       if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) quit = true;
+      if (e.type == SDL_CONTROLLERDEVICEADDED && !s.pad) s.pad = open_pad(e.cdevice.which);  // a pad plugged in while the game runs
+      if (e.type == SDL_CONTROLLERDEVICEREMOVED && s.pad && e.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(s.pad))) {
+        SDL_GameControllerClose(s.pad);
+        s.pad = nullptr;
+        for (int i = 0; i < SDL_NumJoysticks() && !s.pad; ++i)
+          if (SDL_IsGameController(i)) s.pad = open_pad(i);
+      }
       if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) {
         const Uint32 f = SDL_GetWindowFlags(s.window);
         SDL_SetWindowFullscreen(s.window, (f & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
