@@ -1249,6 +1249,17 @@ void test_dma_progress_stop_resume() {
     CHECK((rd(kDStat) & 0x10) != 0);
     CHECK_EQ(rd(kChcr4 + 0x20), 0);
     CHECK_EQ(rd(kChcr4 + 0x30), kChain + 0x30);
+
+    // The end position is shown once: what the program writes for its next transfer stays when the IPU is used again (a second
+    // movie sets up MADR and TADR before it starts the channel).
+    wr(kChcr4 + 0x10, 0x00123450);
+    wr(kChcr4 + 0x20, 0);
+    wr(kChcr4 + 0x30, 0x00234560);
+    wr(kCmd, cmd_bclr(0));
+    wr(kCmd, cmd_fdec(8));
+    delay();
+    CHECK_EQ(rd(kChcr4 + 0x10), 0x00123450);
+    CHECK_EQ(rd(kChcr4 + 0x30), 0x00234560);
   });
 }
 

@@ -432,6 +432,7 @@ void EeHardware::ipu_stop() {
   std::uint64_t left = 0;
   for (const IpuSegment& s : ipu_to_) left += s.qwords;
   ipu_to_.clear();
+  ipu_final_.set = false;  // the registers keep the position the transfer stopped at
   ipu_in_queued_.fetch_sub(left);
   std::lock_guard<std::mutex> g(mu_);
   for (std::size_t i = 0; i < dma_done_.size();) {
@@ -457,6 +458,10 @@ void EeHardware::ipu_stop_from() {
   }
 }
 
+// The registers of channels 3 and 4 show the progress of a transfer while one runs and where it ended once it has (a program reads
+// MADR/TADR after a transfer to learn how far the IPU got). They are published once: after that they are plain registers again, so
+// what the program writes for its next transfer stays (a movie started after another one set up D4_MADR and D4_TADR and had them
+// overwritten with the previous movie's end position on the next IPU activity, which sent its stream through stale tags).
 void EeHardware::ipu_sync_regs() {
   if (ipu_out_final_.set) {
     std::lock_guard<std::mutex> g(mu_);
@@ -467,6 +472,7 @@ void EeHardware::ipu_sync_regs() {
     } else {
       regs_[base + 0x10] = ipu_out_final_.madr;
       regs_[base + 0x20] = 0;
+      ipu_out_final_.set = false;
     }
   }
   if (!ipu_final_.set) return;
@@ -484,6 +490,7 @@ void EeHardware::ipu_sync_regs() {
     regs_[base + 0x10] = ipu_final_.madr;
     regs_[base + 0x20] = 0;
     if (ipu_final_.chained) regs_[base + 0x30] = ipu_final_.tadr;
+    ipu_final_.set = false;
   }
 }
 
@@ -626,6 +633,7 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
       std::lock_guard<std::mutex> ig(ipu_mu_);
       ipu_final_.chained = true;
       ipu_final_.tadr = tadr;
+      ipu_final_.set = true;  // the end of the chain is published by the caller (the queue may have drained already)
     }
     std::lock_guard<std::mutex> g(mu_);
     regs_[base] = chcr;
@@ -659,12 +667,13 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
     if (((chcr >> 2) & 3) == 1) {
       moved_qwords = chain(channel, base);
     } else {
-      dma_feed(channel, madr, qwc);
-      moved_qwords = qwc;
       if (channel == 4) {
         std::lock_guard<std::mutex> ig(ipu_mu_);
-        ipu_final_.chained = false;
-      } else if (channel != 3) {  // channel 3 shows its progress (ipu_sync_regs)
+        ipu_final_.chained = false;  // before the feed: it may drain the queue, which publishes the end position
+      }
+      dma_feed(channel, madr, qwc);
+      moved_qwords = qwc;
+      if (channel != 3 && channel != 4) {  // channel 3 shows its progress (ipu_sync_regs)
         std::lock_guard<std::mutex> g(mu_);
         regs_[base + 0x10] = madr + qwc * 16;
         regs_[base + 0x20] = 0;
