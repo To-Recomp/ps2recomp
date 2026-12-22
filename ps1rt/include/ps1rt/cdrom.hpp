@@ -24,6 +24,11 @@ public:
   // Opens `path` (.cue or a single .bin/.iso). False with a message in `error` when it cannot be read.
   bool open(const std::string& path, std::string* error = nullptr);
   bool has_disc() const;
+  // Disc change, as the player does it: open_lid() stops the motor and removes the disc (every command that needs a disc then fails with
+  // "no disc"); close_lid() inserts another image, spins it up and leaves the "shell was opened" status bit set until the next Getstat, which
+  // is how games notice a swap. The two calls are separated by the caller (a few seconds on the console).
+  void open_lid();
+  bool close_lid(const std::string& path, std::string* error = nullptr);
 
   void dma_read(u32* out, u32 count);  // DMA channel 3: words of the sector data buffer
 
