@@ -2,7 +2,7 @@
 // VU / EE User's Manuals (the comment next to each case says how).
 #include <cstdio>
 
-#include "vu1_cases_d.hpp"
+#include "vu1_cases_e.hpp"
 
 int main() {
   try {
@@ -32,6 +32,14 @@ int main() {
     t::test_transform_end_to_end();
     t::test_double_buffer();
     t::test_split_streams();
+    t::test_lane_interlock();
+    t::test_accumulator_forwarding();
+    t::test_load_latency();
+    t::test_div_status_with_q();
+    t::test_waitp_release();
+    t::test_branch_vi_delay();
+    t::test_ilw_branch_stall();
+    t::test_pair_writes_same_register();
   } catch (const std::exception& e) {
     std::printf("FAIL: unexpected exception: %s\n", e.what());
     return 1;

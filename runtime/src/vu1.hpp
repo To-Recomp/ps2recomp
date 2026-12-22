@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// VU1 microprogram interpreter state (not installed). Timing model, in short: one instruction pair issues per cycle; a pair stalls
-// until the vf/ACC registers it reads are written back (FMAC latency 4); MAC/status/clip flags written by an FMAC op become visible
-// to instructions issued 4 cycles or more after it; DIV/SQRT/RSQRT (Q: 7/7/13 cycles) and the EFU ops (P) show their old value
-// until the latency has passed, WAITQ/WAITP stall for them. Integer ops, loads and stores take effect immediately.
+// VU1 microprogram interpreter state (not installed). Timing model (PCSX2's VU interpreter; the VU1 has the same register interlocks
+// in micro mode): one instruction pair issues per cycle. A pair stalls until the vf lanes it reads have been written back (FMAC and
+// load/move results: 4 cycles; the accumulator is forwarded and never stalls). MAC/status/clip flags written by an FMAC op become
+// visible to instructions issued 4 cycles or more after it; DIV/SQRT/RSQRT (Q: 7/7/13 cycles, the D and I status bits with it) and the
+// EFU ops (P) show their old value until the latency has passed, WAITQ/WAITP stall for them. Integer ops take effect at once, except
+// that a branch reads a VI register written by the instruction right before it as it stood before that write, and waits 4 cycles for
+// an ILW/ILWR result. When both halves of a pair write the same vf register (or the clip flag) the lower half is dropped.
 #pragma once
 
 #include <cstddef>
@@ -42,19 +45,36 @@ public:
 
   // Used by the instruction files.
   u64 cycle = 0;
-  u64 vf_ready[32] = {};
-  u64 acc_ready = 0;
+  u64 vf_ready[32][4] = {};  // per lane: the cycle a result written to the lane can be read
+  u64 ialu_ready[16] = {};   // ILW/ILWR results: only a branch waits for them
   bool q_pend = false, p_pend = false;
   float q_new = 0, p_new = 0;
+  u32 q_status = 0;          // D/I status bits that arrive with Q
   u64 q_ready = 0, p_ready = 0;
+  int vi_bk_reg = -1;        // VI register whose value before the last write(s) a branch reads, see vi_backup()
+  u16 vi_bk_old = 0;
+  u64 vi_bk_cycle = 0;
   struct FlagEv { u64 ready; u32 kind, a, b; } fev[16];
   unsigned fev_head = 0, fev_n = 0;
   int taken = -1;   // branch target set by the lower instruction being executed
   bool e_hit = false;
   u32 pc = 0;
 
-  void need_vf(unsigned r) { if (r && vf_ready[r] > cycle) cycle = vf_ready[r]; }
-  void need_acc() { if (acc_ready > cycle) cycle = acc_ready; }
+  // Lane masks use the instruction's dest layout: bit 3 = x ... bit 0 = w.
+  void need_vf(unsigned r, unsigned mask = 0xF) {
+    if (!r) return;
+    for (int k = 0; k < 4; ++k) if (((mask >> (3 - k)) & 1) && vf_ready[r][k] > cycle) cycle = vf_ready[r][k];
+  }
+  void vf_written(unsigned r, unsigned mask) {
+    if (!r) return;
+    for (int k = 0; k < 4; ++k) if ((mask >> (3 - k)) & 1) vf_ready[r][k] = cycle + 4;
+  }
+  void vi_backup(unsigned r);                // called before an integer op writes VI register r
+  void need_branch_vi(unsigned r) { if (r && ialu_ready[r] > cycle) cycle = ialu_ready[r]; }
+  u16 branch_vi(unsigned r) const { return (static_cast<int>(r) == vi_bk_reg && cycle - vi_bk_cycle < 2) ? vi_bk_old : vi[r]; }
+  static unsigned lower_vf_dest(u32 raw);    // the vf register a lower instruction writes (0: none)
+  void wait_p();  // WAITP and a following EFU op: released one cycle before P is visible, as PCSX2 does
+  void settle_q();
   float read_q();
   float read_p();
   void flush_flags();

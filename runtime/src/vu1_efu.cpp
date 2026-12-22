@@ -11,8 +11,14 @@ namespace ps2rt::vu1 {
 
 void Core::efu(unsigned idx, u32 raw) {
   const unsigned fs = (raw >> 11) & 31, fsf = (raw >> 21) & 3;
-  need_vf(fs);
-  if (p_pend) { if (p_ready > cycle) cycle = p_ready; read_p(); }
+  // The vf lanes the instruction reads; a new EFU instruction waits for the one before.
+  unsigned lanes = 8u >> fsf;
+  if (idx >= 112 && idx <= 115) lanes = 0xE;
+  else if (idx == 116) lanes = 0xC;
+  else if (idx == 117) lanes = 0xA;
+  else if (idx == 118) lanes = 0xF;
+  need_vf(fs, lanes);
+  wait_p();
   auto in = [&](int k) { return fpu::in(fpu::as_bits(vf[fs].f[k])); };
   const double x = in(0), y = in(1), z = in(2), w = in(3), s = in(static_cast<int>(fsf));
   const double len2 = x * x + y * y + z * z;
