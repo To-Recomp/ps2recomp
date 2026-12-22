@@ -475,7 +475,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--hash-at SECONDS] [--stop-at SECONDS] [--realtime] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--hash-at SECONDS] [--stop-at SECONDS] [--realtime] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -542,6 +542,7 @@ int main(int argc, char** argv) {
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
     else if (a == "--realtime") realtime = true;
+    else if (a == "--ns-per-poll" && i + 1 < argc) cfg.ns_per_poll = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     else if (a == "--hash-at" && i + 1 < argc) hashes.push_back(parse_time(argv[++i]));
     else if (a == "--stop-at" && i + 1 < argc) stop_at = parse_time(argv[++i]);
     else if (a == "--memcard" && i + 1 < argc) memcard = argv[++i];
@@ -814,6 +815,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "stopped at %.3f s of the program's time:\n%s", stop_at, kernel.describe_threads().c_str());
         stats();
         std::fputs(hardware.stats().c_str(), stderr);
+        std::fputs(iop.describe().c_str(), stderr);
         dump_peeks();
         std::fflush(stderr);
         std::_Exit(0);

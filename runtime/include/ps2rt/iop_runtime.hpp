@@ -120,8 +120,10 @@ public:
   bool rpc_enqueue(const RpcRequest& req);
   std::function<void(u32 sid, u32 buf, u32 cbuf)> on_rpc_registered;
   std::function<void(u64 token, std::vector<u8> reply)> on_rpc_done;
-  // A SIF command packet at IOP address `pkt` whose command id a module registered a handler for (sceSifAddCmdHandler).
-  bool sif_command(u32 cid, u32 pkt);
+  // A SIF command packet of `size` bytes at IOP address `pkt` whose command id a module registered a handler for
+  // (sceSifAddCmdHandler). The handler runs when the IOP next takes interrupts; by then the EE may have sent more commands into the same
+  // receive buffer, so the packet is copied first and the handler is given the copy.
+  bool sif_command(u32 cid, u32 pkt, u32 size);
 
   // ---- diagnostics ----
   void set_trace_calls(bool on) { trace_calls_ = on; }  // every kernel call a module makes, to stderr
@@ -246,6 +248,7 @@ public:
   u8* mem(u32 addr, u32 len) { return bus_.ram_at(addr, len); }
   std::string cstr(u32 addr, u32 max = 256);
   u32 sysmem_alloc(u32 size);
+  u32 cmd_ring_ = 0, cmd_slot_ = 0;  // copies of SIF command packets waiting for their handler (see sif_command)
   bool sysmem_free(u32 addr);
   u32 sysmem_block_size(u32 addr);
 
