@@ -139,6 +139,8 @@ struct Audio {
 };
 
 struct Press { u64 frame; u32 mask; u64 hold; };
+// --poke FRAME:ADDR:HEXBYTES: write bytes into guest memory once, when frame FRAME starts (a test aid: cheats, forced game states).
+struct Poke { u64 frame; u32 addr; std::vector<u8> bytes; };
 
 struct Options {
   std::string disc, module_path = "PSP_GAME/SYSDIR/BOOT.BIN", ms_root;
@@ -154,6 +156,7 @@ struct Options {
   // --alias FROM=TO: a disc file named by the guest with a path ending in FROM is served as the disc file TO (a test aid: reaches a file
   // that the game would only ask for much later, e.g. one movie in place of another).
   std::vector<std::pair<std::string, std::string>> aliases;
+  std::vector<Poke> pokes;
   std::vector<Press> presses;    // scripted input: hold `mask` (PSP button bits) for `hold` frames from `frame`
   std::function<void(int ch, const s16* samples, u32 frames, s32 vol_l, s32 vol_r)> audio_sink;  // called for every buffer the game plays
 };

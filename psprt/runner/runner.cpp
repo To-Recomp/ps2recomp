@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -28,6 +29,20 @@ u32 button_bit(const std::string& n) {
   for (const auto& e : k)
     if (n == e.name) return e.bit;
   return 0;
+}
+
+bool parse_poke(const std::string& s, Poke& out) {
+  const auto a = s.find(':'), b = s.rfind(':');
+  if (a == std::string::npos || a == b || b + 1 >= s.size() || (s.size() - b - 1) % 2) return false;
+  out.frame = std::strtoull(s.substr(0, a).c_str(), nullptr, 10);
+  out.addr = static_cast<u32>(std::strtoul(s.substr(a + 1, b - a - 1).c_str(), nullptr, 0));
+  out.bytes.clear();
+  for (std::size_t i = b + 1; i < s.size(); i += 2) {
+    const std::string h = s.substr(i, 2);
+    if (!std::isxdigit(static_cast<unsigned char>(h[0])) || !std::isxdigit(static_cast<unsigned char>(h[1]))) return false;
+    out.bytes.push_back(static_cast<u8>(std::strtoul(h.c_str(), nullptr, 16)));
+  }
+  return !out.bytes.empty();
 }
 
 bool parse_press(const std::string& s, Press& out) {
@@ -80,6 +95,10 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       Press p;
       if (!parse_press(v, p)) { std::fprintf(stderr, "bad --press %s\n", v); return 2; }
       o.presses.push_back(p);
+    } else if (a == "--poke" && (v = next())) {
+      Poke k;
+      if (!parse_poke(v, k)) { std::fprintf(stderr, "bad --poke %s\n", v); return 2; }
+      o.pokes.push_back(std::move(k));
     } else if (a == "--alias" && (v = next())) {
       const std::string s = v;
       const auto eq = s.find('=');

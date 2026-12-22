@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 
 #include "psprt/ge.hpp"
 #include "psprt/machine.hpp"
@@ -316,6 +317,9 @@ void Machine::process_events() {
 void Machine::on_vblank() {
   ++vcount;
   ++display.frame_count;
+  for (const Poke& k : opt.pokes)
+    if (k.frame == frames_shown)
+      if (u8* host = host_ptr(k.addr, static_cast<u32>(k.bytes.size()))) std::memcpy(host, k.bytes.data(), k.bytes.size());
   if (!opt.presses.empty()) {
     u32 buttons = 0;
     for (const Press& p : opt.presses)
