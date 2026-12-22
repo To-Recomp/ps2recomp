@@ -371,7 +371,8 @@ private:
     count(i);
     if (!i.has_delay_slot()) {
       const Stmt s = plain(i, y);
-      return "tick(c, 1); " + s.text + " " + continue_to(pc + 4, s.out, depth + 1);
+      // straight-line code always ends (the address only grows): only branches count towards the depth that bounds the copying
+      return "tick(c, 1); " + s.text + " " + continue_to(pc + 4, s.out, depth);
     }
     const auto sit = r_->insns.find(pc + 4);
     if (sit == r_->insns.end() || !sit->second.valid() || sit->second.has_delay_slot())
