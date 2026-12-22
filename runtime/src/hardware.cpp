@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/hardware.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -36,6 +37,12 @@ int channel_of(u32 addr) {
 u32 resolve(u32 a) {
   if ((a & 0x80000000u) || (a & 0xF0000000u) == 0x70000000u) return 0x70000000u | (a & 0x3FF0u);
   return a & 0x0FFFFFF0u;
+}
+
+// A transfer that runs off the end of the scratchpad continues at its start: the DMA address counter of the scratchpad is 14 bits wide
+// (a stream buffer there is a ring that the program refills behind the reader).
+void wrap_scratchpad(u32& addr) {
+  if (addr == 0x70000000u + Memory::kScratchSize) addr = 0x70000000u;
 }
 
 // Quadwords from `addr` (a resolved address) to the end of the memory it lies in; 0 when it is not plain memory.
@@ -361,7 +368,12 @@ void EeHardware::ipu_pump() {
       }
       while (ipu_spill_.empty() && !ipu_to_.empty()) {
         IpuSegment& s = ipu_to_.front();
-        const u32 took = ipu_.dma_to_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(s.qwords) * 16), s.qwords);
+        wrap_scratchpad(s.addr);
+        // As for channel 3: a program may hand over more than lies in memory from the address (a stream buffer in the scratchpad) and stop
+        // the channel when it has what it needs; only what the IPU reads has to be there.
+        const u32 room = quadwords_to_end(s.addr);
+        if (room == 0) throw Fault("channel 4 address is not memory");
+        const u32 took = ipu_.dma_to_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(std::min(s.qwords, room)) * 16), std::min(s.qwords, room));
         if (!took) break;
         ipu_in_taken_.fetch_add(took);
         s.addr += took * 16;
@@ -377,6 +389,7 @@ void EeHardware::ipu_pump() {
       while (!ipu_from_.empty()) {
         IpuSegment& s = ipu_from_.front();
         if (ipu_.output_qwords() == 0) break;
+        wrap_scratchpad(s.addr);
         // A program often asks for far more than it will ever receive (a stream's whole buffer, up to 1 MB) and stops the channel when
         // it has enough: only what the IPU delivers has to fit. The data moves as long as it lies in memory; the rest is a bus error.
         const u32 room = quadwords_to_end(s.addr);

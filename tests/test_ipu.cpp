@@ -1281,6 +1281,28 @@ void test_dma3_large_requests() {
     std::memcpy(mem.ptr(kSrc, mb.size()), mb.data(), mb.size());
     const u32 mb_qw = static_cast<u32>(mb.size() / 16);
 
+    // 0. Channel 4 asked for 1 MB from 256 bytes below the end of the scratchpad: those 16 quadwords reach the IPU, then it goes on at the
+    //    start of the scratchpad (a ring), and the channel waits for more.
+    std::vector<u8> pat(256);
+    for (std::size_t i = 0; i < pat.size(); ++i) pat[i] = static_cast<u8>(i * 11 + 1);
+    std::memcpy(mem.ptr(0x70003F00u, 256), pat.data(), 256);
+    std::vector<u8> pat2(64);  // what follows once the transfer has run off the end of the scratchpad: its start
+    for (std::size_t i = 0; i < pat2.size(); ++i) pat2[i] = static_cast<u8>(i * 5 + 9);
+    std::memcpy(mem.ptr(0x70000000u, 64), pat2.data(), 64);
+    wr(kCmd, cmd_bclr(0));
+    wr(kChcr4 + 0x10, 0x70003F00u);
+    wr(kChcr4 + 0x20, 0xFFFF);
+    wr(kChcr4, 0x101);
+    delay();
+    for (int i = 0; i < 30; ++i) wr(kCmd, cmd_fdec(63));  // 1890 bits
+    CHECK_EQ(rd(kCmd), stream_bits(pat, 1890, 32));
+    for (int i = 0; i < 2; ++i) wr(kCmd, cmd_fdec(63));  // 2016 bits
+    wr(kCmd, cmd_fdec(32));                              // 2048: the end of the 16 quadwords
+    pat.insert(pat.end(), pat2.begin(), pat2.end());
+    CHECK_EQ(rd(kCmd), stream_bits(pat, 2048, 32));      // continues at 0x70000000
+    CHECK((rd(kChcr4) & 0x100) != 0);
+    wr(kChcr4, rd(kChcr4) & ~0x100u);
+
     // 1. A 1 MB request into the scratchpad (address 0x70000000): one decoded macroblock (64 quadwords) arrives.
     wr(kCtrl, ctrl_word(0, 0, 0, 0, 0, 1));
     wr(kCmd, cmd_bclr(0));
