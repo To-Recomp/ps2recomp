@@ -638,7 +638,7 @@ std::vector<GenFile> generate(const Elf& elf, const Analysis& analysis, const Ge
   };
   for (std::uint32_t e : entries) {
     const std::uint32_t before = stats.instructions;
-    body += g.function(e) + "\n";
+    body += name_comment(options, e) + g.function(e) + "\n";
     ++stats.functions;
     body_insns += stats.instructions - before;
     if (body_insns >= options.instructions_per_file) flush();

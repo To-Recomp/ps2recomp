@@ -2,6 +2,7 @@
 // ps1-gen: turns a PlayStation 1 executable into C++ that runs on the ps1rt library.
 //   ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--dispatch-calls] [--trace-blocks] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]... [--slot NAME=0xLO-0xHI]...
 //   ps1-gen - <out-dir> --iso GAME.cue --config GAME.cfg
+// --names FILE adds a `// name` comment above each function listed in FILE: lines `ADDRESS<TAB>NAME`, or `OVERLAY:ADDRESS<TAB>NAME` for an overlay.
 // The second form reads the executable and the overlays named in the config from the player's disc image. Config lines (`#` starts a
 // comment):
 //   exe NAME                 the PS-X EXE on the disc (also written to <out-dir>/NAME for the runner)
@@ -69,7 +70,7 @@ void write_if_changed(const std::filesystem::path& p, const std::string& text) {
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fputs("usage: ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--dispatch-calls] [--trace-blocks] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]... [--slot NAME=LO-HI]...\n"
+      std::fputs("usage: ps1-gen <executable.exe> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--dispatch-calls] [--trace-blocks] [--base 0xADDR] [--overlay NAME=FILE[@ADDRESS]]... [--slot NAME=LO-HI]... [--names FILE]\n"
                  "       ps1-gen - <out-dir> --iso GAME.cue --config GAME.cfg\n", stderr);
       return 2;
     }
@@ -77,7 +78,7 @@ int main(int argc, char** argv) {
     bool stats = false, have_default_base = false;
     std::uint32_t default_base = 0;
     std::vector<std::string> overlay_args, slot_args;
-    std::string iso_path, config_path;
+    std::string iso_path, config_path, names_path;
     for (int i = 3; i < argc; ++i) {
       const std::string a = argv[i];
       if (a == "--namespace" && i + 1 < argc) opt.ns = argv[++i];
@@ -90,6 +91,7 @@ int main(int argc, char** argv) {
       else if (a == "--slot" && i + 1 < argc) slot_args.push_back(argv[++i]);
       else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
       else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
+      else if (a == "--names" && i + 1 < argc) names_path = argv[++i];
       else {
         std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
         return 2;
@@ -242,6 +244,8 @@ int main(int argc, char** argv) {
         collect(analyses[i]);
       }
     }
+    NameTable names;
+    if (!names_path.empty()) names = read_name_table(names_path);
     for (std::size_t i = 0; i < overlays.size(); ++i) {
       const OverlaySource& o = overlays[i];
       GenOptions oo;
@@ -249,6 +253,7 @@ int main(int argc, char** argv) {
       oo.instructions_per_file = opt.instructions_per_file;
       oo.dispatch_calls = opt.dispatch_calls;
       oo.trace_blocks = opt.trace_blocks;
+      if (const auto it = names.overlays.find(o.name); it != names.overlays.end()) oo.names = it->second;
       oo.overlay_base = o.base;
       oo.overlay_size = static_cast<std::uint32_t>(o.bytes.size());
       GenStats os;
@@ -262,6 +267,7 @@ int main(int argc, char** argv) {
     for (const Slot& sl : slots) {
       for (auto it = an.functions.lower_bound(sl.lo); it != an.functions.end() && it->first < sl.hi;) it = an.functions.erase(it);
     }
+    if (!names_path.empty()) opt.names = names.program;
     for (GenFile& f : r3000::generate(exe, an, opt, &st)) files.push_back(std::move(f));
     for (const GenFile& f : files) write_if_changed(out / f.name, f.text);
     std::printf("%u functions, %u instructions in %zu files; %u tail calls, %u indirect jumps, %u invalid words\n", st.functions, st.instructions, files.size(),
