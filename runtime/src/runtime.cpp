@@ -164,8 +164,11 @@ Hooks& hooks() {
   return h;
 }
 
+thread_local int* running_budget = nullptr;
+
 void preempt_slow(Cpu& c) {
   c.budget = 4096;
+  running_budget = &c.budget;
   if (hooks().preempt) hooks().preempt(c);
 }
 

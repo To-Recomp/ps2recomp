@@ -3,6 +3,7 @@
 // operations complete at once; their result waits in the file object until sceIoWaitAsync / sceIoPollAsync collects it.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 
@@ -45,6 +46,20 @@ u32 new_fd(Machine& m) {
   return fd;
 }
 
+// A file of the disc by name, or by logical block as "sce_lbn0xLBA_size0xSIZE" (the games read big archives that way).
+bool disc_entry(Machine& m, const std::string& p, ps2rt::Disc::Entry& e) {
+  std::size_t at = p.find("sce_lbn");
+  if (at != std::string::npos) {
+    char* end = nullptr;
+    e.lsn = static_cast<u32>(std::strtoul(p.c_str() + at + 7, &end, 16));
+    const char* sz = std::strstr(end, "size");
+    e.size = sz ? static_cast<u32>(std::strtoul(sz + 4, nullptr, 16)) : 0;
+    e.directory = false;
+    return true;
+  }
+  return m.disc && m.disc->find(p, e);
+}
+
 s32 do_open(Machine& m, const std::string& path, u32 flags) {
   bool on_disc = false;
   std::string p;
@@ -53,7 +68,7 @@ s32 do_open(Machine& m, const std::string& path, u32 flags) {
   f.path = path;
   if (on_disc) {
     ps2rt::Disc::Entry e;
-    if (!m.disc || !m.disc->find(p, e)) return kErrIoNoEnt;
+    if (!disc_entry(m, p, e)) return kErrIoNoEnt;
     f.disc = true;
     f.lsn = e.lsn;
     f.size = e.size;
@@ -264,7 +279,43 @@ void sceIoRename(Cpu& c) {
   RETV(ec ? kErrIoNoEnt : 0);
 }
 
+// sceIoGetstat: an 88-byte SceIoStat {mode, attr, size(8), ctime, atime, mtime (16 each), st_private[6]}. On the UMD st_private[0] is the first sector of
+// the file: the games read their archives by logical block. (The game packs these structs back to back: never write more than 88 bytes.)
+void sceIoGetstat(Cpu& c) {
+  Machine& m = M(c);
+  const std::string path = m.cstr(ARG(0), 256);
+  bool on_disc = false;
+  std::string p;
+  if (!resolve(m, path, on_disc, p)) { RETV(kErrIoNoEnt); return; }
+  u64 size = 0;
+  u32 lba = 0;
+  bool dir = false;
+  if (on_disc) {
+    ps2rt::Disc::Entry e;
+    if (!disc_entry(m, p, e)) { RETV(kErrIoNoEnt); return; }
+    size = e.size;
+    lba = e.lsn;
+    dir = e.directory;
+  } else {
+    std::error_code ec;
+    if (!fs::exists(p, ec)) { RETV(kErrIoNoEnt); return; }
+    dir = fs::is_directory(p, ec);
+    if (!dir) size = fs::file_size(p, ec);
+  }
+  if (std::getenv("PSPRT_TRACE_IO")) std::fprintf(stderr, "[io] getstat %s -> size %llu lba %u\n", path.c_str(), static_cast<unsigned long long>(size), lba);
+  u8* out = m.host_ptr(ARG(1), 88);
+  if (!out) { RETV(kErrIllegalAddr); return; }
+  std::memset(out, 0, 88);
+  const u32 mode = (dir ? 0x1000u : 0x2000u) | 0x1ff, attr = dir ? 0x10u : 0x20u;
+  std::memcpy(out, &mode, 4);
+  std::memcpy(out + 4, &attr, 4);
+  std::memcpy(out + 8, &size, 8);
+  std::memcpy(out + 64, &lba, 4);
+  RETV(0);
+}
+
 const HleEntry kTable[] = {
+    {"IoFileMgrForUser", "sceIoGetstat", sceIoGetstat},
     {"IoFileMgrForUser", "sceIoOpen", sceIoOpen},
     {"IoFileMgrForUser", "sceIoOpenAsync", sceIoOpenAsync},
     {"IoFileMgrForUser", "sceIoClose", sceIoClose},

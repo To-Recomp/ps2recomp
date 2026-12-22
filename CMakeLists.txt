@@ -88,6 +88,7 @@ if(MSVC)
 else()
   target_compile_options(psprt PRIVATE -Wall -Wextra)
 endif()
+include(CTest)  # BUILD_TESTING is defined by CTest: this block comes before the later include
 if(BUILD_TESTING)
   file(GLOB PSPRT_TESTS CONFIGURE_DEPENDS psprt/tests/test_*.cpp)
   foreach(t ${PSPRT_TESTS})
@@ -102,6 +103,11 @@ endif()
 add_library(psprt_runner STATIC psprt/runner/runner.cpp)
 target_include_directories(psprt_runner PUBLIC psprt/runner)
 target_link_libraries(psprt_runner PUBLIC psprt)
+if(PS2RT_SDL_TARGET)
+  target_sources(psprt_runner PRIVATE psprt/runner/sdl_frontend.cpp)
+  target_compile_definitions(psprt_runner PUBLIC PSPRT_SDL)
+  target_link_libraries(psprt_runner PUBLIC ${PS2RT_SDL_TARGET})
+endif()
 
 # The runner of a generated PS1 game (headless; see ps1rt/runner/runner.hpp): link it with the generated library and call run_game().
 add_library(ps1rt_runner STATIC ps1rt/runner/runner.cpp)
@@ -224,4 +230,27 @@ if(BUILD_TESTING)
   target_include_directories(ps1_e2e PRIVATE ${E2E1_DIR}/game)
   target_link_libraries(ps1_e2e PRIVATE ps1rt)
   add_test(NAME ps1_e2e COMMAND ps1_e2e ${E2E1_DIR}/e2e.exe)
+
+  # Overlays of a PlayStation 1 program: a code slot in the executable, a second image for it and an overlay in another window; the
+  # test loads them as the game does and checks which code runs (tests/e2e_ps1_overlay_run.cpp).
+  set(E2E1O_DIR ${CMAKE_CURRENT_BINARY_DIR}/e2e_ps1_overlay)
+  add_executable(e2e_ps1_overlay_program tests/e2e_ps1_overlay_program.cpp)
+  add_custom_command(OUTPUT ${E2E1O_DIR}/e2e.exe ${E2E1O_DIR}/slot2.bin ${E2E1O_DIR}/eng.bin
+    COMMAND e2e_ps1_overlay_program ${E2E1O_DIR}
+    DEPENDS e2e_ps1_overlay_program)
+  set(E2E1O_SOURCES game.hpp game_000.cpp game_table.cpp ov_slot0_000.cpp ov_slot0_table.cpp ov_slot2_000.cpp ov_slot2_table.cpp ov_eng_000.cpp ov_eng_table.cpp)
+  set(E2E1O_GENERATED)
+  foreach(f ${E2E1O_SOURCES})
+    list(APPEND E2E1O_GENERATED ${E2E1O_DIR}/game/${f})
+  endforeach()
+  add_custom_command(OUTPUT ${E2E1O_GENERATED}
+    COMMAND ps1-gen ${E2E1O_DIR}/e2e.exe ${E2E1O_DIR}/game --slot slot0=0x80010400-0x80010500
+            --overlay slot2=${E2E1O_DIR}/slot2.bin@0x80010400 --overlay eng=${E2E1O_DIR}/eng.bin@0x80020000
+    DEPENDS ps1-gen ${E2E1O_DIR}/e2e.exe ${E2E1O_DIR}/slot2.bin ${E2E1O_DIR}/eng.bin)
+  set(E2E1O_CPP ${E2E1O_GENERATED})
+  list(FILTER E2E1O_CPP INCLUDE REGEX "\\.cpp$")
+  add_executable(ps1_overlay_e2e tests/e2e_ps1_overlay_run.cpp ${E2E1O_CPP})
+  target_include_directories(ps1_overlay_e2e PRIVATE ${E2E1O_DIR}/game)
+  target_link_libraries(ps1_overlay_e2e PRIVATE ps1rt)
+  add_test(NAME ps1_overlay_e2e COMMAND ps1_overlay_e2e ${E2E1O_DIR}/e2e.exe ${E2E1O_DIR}/slot2.bin ${E2E1O_DIR}/eng.bin)
 endif()
