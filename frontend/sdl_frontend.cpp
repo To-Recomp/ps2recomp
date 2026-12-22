@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "sdl_frontend.hpp"
 
+// The runner has its own main(): SDL must not rename it to SDL_main (Windows), and SDL_Init must be told main ran.
+#define SDL_MAIN_HANDLED
 #include <SDL.h>
 
 #include <algorithm>
@@ -153,6 +155,7 @@ struct SdlFrontend::Impl {
 
 SdlFrontend::SdlFrontend(Gs& gs, PadInput& pad, FrontendOptions options) : impl_(new Impl(gs, pad, std::move(options))) {
   Impl& s = *impl_;
+  SDL_SetMainReady();
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
     const std::string msg = std::string("SDL_Init: ") + SDL_GetError();
     delete impl_;

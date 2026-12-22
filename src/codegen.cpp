@@ -1075,7 +1075,7 @@ std::string cmake_text(const GenOptions& o, const std::vector<std::string>& sour
   c << ")\ntarget_include_directories(" << o.ns << "_recomp PUBLIC ${CMAKE_CURRENT_LIST_DIR})\ntarget_link_libraries(" << o.ns
     << "_recomp PUBLIC ps2rt)\nif(MSVC)\n  target_compile_options(" << o.ns << "_recomp PRIVATE /bigobj /MP)\nendif()\n"
     << "if(TARGET ps2recomp)\n  add_executable(" << o.ns << "_run ${CMAKE_CURRENT_LIST_DIR}/" << o.ns << "_main.cpp)\n  target_link_libraries(" << o.ns
-    << "_run PRIVATE " << o.ns << "_recomp ps2recomp)\n  if(TARGET ps2rt_sdl)\n    target_link_libraries(" << o.ns << "_run PRIVATE ps2rt_sdl)\n    target_compile_definitions(" << o.ns
+    << "_run PRIVATE " << o.ns << "_recomp ps2recomp)\n  if(COMMAND ps2rt_utf8_manifest)\n    ps2rt_utf8_manifest(" << o.ns << "_run)\n  endif()\n  if(TARGET ps2rt_sdl)\n    target_link_libraries(" << o.ns << "_run PRIVATE ps2rt_sdl)\n    target_compile_definitions(" << o.ns
     << "_run PRIVATE PS2RT_SDL=1)\n  endif()\nendif()\n";
   return c.str();
 }
