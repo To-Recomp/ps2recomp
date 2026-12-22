@@ -590,12 +590,90 @@ void test_real_hle(const char* path) {
   }
 }
 
+// The YCbCr path: AvcDecodeYCbCr + AvcCsc must give the same pixels as AvcDecode, for the whole picture and for a rectangle.
+void test_ycbcr() {
+  static const FuncEntry fe[] = {{0x08900000u, ring_callback}};
+  static const ModuleDesc md = {"test", 0x08900000u, 0x08900000u, 0x08900010u, 0, 0, 0, 0, 0, 0, fe, 1, nullptr, 0};
+  register_module(md);
+  Env env;
+  Machine& m = env.m;
+  g_machine = &m;
+  Cpu& c = env.c;
+  Movie movie = make_movie(5, 3, 2);
+  g_movie = &movie;
+  g_file_pos = 0x800;
+  const u32 ring = 0x08c00000, ring_data = 0x08d00000, mpeg_data = 0x08e00000, mpeg_ptr = 0x08c01000, tmp = 0x08c03000, au_v = 0x08c04000,
+            attr = 0x08c04200, mode = 0x08c04300, status = 0x08c04400, bufptr = 0x08c04500, range = 0x08c04600, ycc = 0x08c20000;
+  const u32 rgb_buf = 0x04100000, csc_buf = 0x04180000, kPackets = 20;
+  CHECK(hle(c, "sceMpegRingbufferConstruct", ring, kPackets, ring_data, kPackets * 2048, 0x08900000, 0) == 0);
+  CHECK(hle(c, "sceMpegCreate", mpeg_ptr, mpeg_data, 0x10000, ring, 512, 0, 0) == 0);
+  const u32 handle = rd(c, mpeg_ptr);
+  const u32 vid = hle(c, "sceMpegRegistStream", handle, 0, 0);
+  hle(c, "sceMpegInitAu", handle, 0x08c30000, au_v);
+
+  CHECK(hle(c, "sceMpegAvcQueryYCbCrSize", handle, 0, 480, 272, tmp) == 0 && rd(c, tmp) == 240 * 136 * 6 + 128);
+  CHECK(hle(c, "sceMpegAvcQueryYCbCrSize", handle, 0, 481, 272, tmp) == 0x806101fe);
+  CHECK(hle(c, "sceMpegAvcInitYCbCr", handle, 0, kW, kH, ycc) == 0);
+
+  for (u32 format = 0; format < 4; ++format) {
+    wr(c, mode, 0);
+    wr(c, mode + 4, format);
+    CHECK(hle(c, "sceMpegAvcDecodeMode", handle, mode) == 0);
+    // two pictures: the first through AvcDecode, the same one again through YCbCr (the player restarts with the ring)
+    for (int pass = 0; pass < 2; ++pass) {
+      g_file_pos = 0x800;
+      hle(c, "sceMpegRingbufferConstruct", ring, kPackets, ring_data, kPackets * 2048, 0x08900000, 0);
+      hle(c, "sceMpegCreate", mpeg_ptr, mpeg_data, 0x10000, ring, 512, 0, 0);
+      const u32 h2 = rd(c, mpeg_ptr);
+      hle(c, "sceMpegAvcDecodeMode", h2, mode);
+      const u32 v2 = hle(c, "sceMpegRegistStream", h2, 0, 0);
+      bool have = false;
+      for (int i = 0; i < 100 && !have; ++i) {
+        const u32 avail = hle(c, "sceMpegRingbufferAvailableSize", ring);
+        if (avail) hle(c, "sceMpegRingbufferPut", ring, avail, avail);
+        have = hle(c, "sceMpegGetAvcAu", h2, v2, au_v, attr) == 0;
+      }
+      CHECK(have);
+      const u32 bpp = format == 3 ? 4 : 2;
+      std::memset(m.host_ptr(pass ? csc_buf : rgb_buf, 512 * 4 * kH), 0, 512 * 4 * kH);
+      if (pass == 0) {
+        wr(c, bufptr, rgb_buf);
+        CHECK(hle(c, "sceMpegAvcDecode", h2, au_v, 512, bufptr, status) == 0 && rd(c, status) == 1);
+      } else {
+        wr(c, status, 77);
+        CHECK(hle(c, "sceMpegAvcDecodeYCbCr", h2, au_v, ycc, status) == 0 && rd(c, status) == 1);
+        wr(c, range, 0);
+        wr(c, range + 4, 0);
+        wr(c, range + 8, kW);
+        wr(c, range + 12, kH);
+        CHECK(hle(c, "sceMpegAvcCsc", h2, ycc, range, 512, csc_buf) == 0);
+        for (int y = 0; y < kH; ++y)
+          CHECK(std::memcmp(m.host_ptr(rgb_buf + y * 512 * bpp, kW * bpp), m.host_ptr(csc_buf + y * 512 * bpp, kW * bpp), kW * bpp) == 0);
+        // a rectangle lands at the top left of the destination
+        std::memset(m.host_ptr(csc_buf, 512 * 4 * kH), 0, 512 * 4 * kH);
+        wr(c, range, 16);
+        wr(c, range + 4, 8);
+        wr(c, range + 8, 32);
+        wr(c, range + 12, 16);
+        CHECK(hle(c, "sceMpegAvcCsc", h2, ycc, range, 512, csc_buf) == 0);
+        for (int y = 0; y < 16; ++y)
+          CHECK(std::memcmp(m.host_ptr(rgb_buf + ((8 + y) * 512 + 16) * bpp, 32 * bpp), m.host_ptr(csc_buf + y * 512 * bpp, 32 * bpp), 32 * bpp) == 0);
+        wr(c, range + 8, kW);  // outside the picture
+        CHECK(hle(c, "sceMpegAvcCsc", h2, ycc, range, 512, csc_buf) == 0x806101fe);
+        CHECK(hle(c, "sceMpegAvcDecodeStopYCbCr", h2, ycc, status) == 0 && rd(c, status) == 0);
+      }
+    }
+  }
+  (void)vid;
+}
+
 }  // namespace
 
 int main() {
   test_convert();
   test_player();
   test_hle();
+  test_ycbcr();
   if (const char* real = std::getenv("TOE_MPEG")) test_real_hle(real);
   return finish();
 }
