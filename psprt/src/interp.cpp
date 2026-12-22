@@ -205,11 +205,10 @@ bool cond_of(Cpu& c, const Insn& i) {
 
 u64 g_interpreted_instructions = 0;
 
-void interpret(Cpu& c, u32 entry) { interpret_until(c, entry, c.r[31]); }
+void interpret(Cpu& c, u32 entry) { interpret_until(c, entry, c.r[31], function_start(entry)); }
 
-void interpret_return(Cpu& c, u32 expected_ra) { interpret_until(c, c.r[31], expected_ra); }
-
-void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
+void interpret_until(Cpu& c, u32 entry, u32 ra_entry, u32 host_fn) {
+  host_fn &= 0x1fffffffu;
   u32 pc = entry;
   for (;;) {
     if (c.m.quitting) throw GameQuit{};
@@ -285,7 +284,10 @@ void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
         const u32 t = c.r[i.rs()];
         exec(c, pc + 4, slot);
         c.r[0] = 0;
-        if (t == ra_entry && i.rs() == 31) return;
+        if (i.rs() == 31) {
+          if (t == ra_entry) return;
+          if (const u32 owner = function_start(t); owner && owner != host_fn) { c.xfer = t; return; }
+        }
         pc = t;
         break;
       }
@@ -294,7 +296,14 @@ void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
         c.r[31] = pc + 8;
         exec(c, pc + 4, slot);
         c.r[0] = 0;
-        if (taken) call(c, target);
+        if (taken) {
+          call(c, target);
+          if (PSPRT_UNLIKELY(c.xfer != 0)) {
+            if (const u32 owner = function_start(c.xfer); owner && owner != host_fn) return;
+            pc = c.xfer; c.xfer = 0;
+            break;
+          }
+        }
         pc += 8;
         break;
       }
@@ -304,6 +313,11 @@ void interpret_until(Cpu& c, u32 entry, u32 ra_entry) {
         exec(c, pc + 4, slot);
         c.r[0] = 0;
         call(c, t);
+        if (PSPRT_UNLIKELY(c.xfer != 0)) {
+          if (const u32 owner = function_start(c.xfer); owner && owner != host_fn) return;
+          pc = c.xfer; c.xfer = 0;
+          break;
+        }
         pc += 8;
         break;
       }

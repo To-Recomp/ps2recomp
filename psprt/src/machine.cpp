@@ -189,7 +189,7 @@ void Machine::call_guest(Cpu& c, u32 addr, u32 a0, u32 a1, u32 a2, u32 a3) {
   c.r[6] = a2;
   c.r[7] = a3;
   c.r[31] = 0x08000000u;  // returns to the kernel: generated code returns through C++, the interpreter stops at this value
-  call(c, addr);
+  call_top(c, addr);
 }
 
 // ---- Display -----------------------------------------------------------------------------------------------------------------------
