@@ -274,10 +274,10 @@ void Ge::prim(u32 data) {
   ++prims;
   static const char* const trace_env = std::getenv("PSPRT_GE_TRACE");
   if (trace_env && m_.frames_shown >= static_cast<u64>(std::strtoull(trace_env, nullptr, 10)))
-    std::fprintf(stderr, "[ge] f%llu prim type %u count %u vtype %06x fb %08x/%u z %08x tex %u@%08x fmt %u size %02x blend %u/%08x atest %u/%08x ztest %u clear %u vaddr %08x clutfmt %06x texmode %x func %06x filter %x\n",
+    std::fprintf(stderr, "[ge] f%llu prim type %u count %u vtype %06x fb %08x/%u z %08x tex %u@%08x fmt %u size %02x blend %u/%08x atest %u/%08x ztest %u clear %u vaddr %08x clutfmt %06x texmode %x func %06x filter %x mask %06x/%02x sten %u/%06x/%06x ctest %u/%x/%06x/%06x\n",
                  static_cast<unsigned long long>(m_.frames_shown), type, count, vt, kVramBase | (reg_[0x9c] & 0x1fffffu), reg_[0xd2] & 3, kVramBase | (reg_[0x9e] & 0x1fffffu), reg_[0x1e] & 1,
                  (reg_[0xa0] & 0xffffff) | ((reg_[0xa8] & 0xf0000) << 8), reg_[0xc3] & 15, reg_[0xb8] & 0xffff, reg_[0x21] & 1, reg_[0xdf], reg_[0x22] & 1, reg_[0xdb], reg_[0x23] & 1, reg_[0xd3] & 1,
-                 vaddr_, reg_[0xc5], reg_[0xc2], reg_[0xc9], reg_[0xc6]);
+                 vaddr_, reg_[0xc5], reg_[0xc2], reg_[0xc9], reg_[0xc6], reg_[0xe8], reg_[0xe9], reg_[0x24] & 1, reg_[0xdc], reg_[0xdd], reg_[0x27] & 1, reg_[0xd8], reg_[0xd9], reg_[0xda]);
   VLayout& L = vl_;
   L = VLayout();
   L.tfmt = vt & 3;
@@ -328,12 +328,18 @@ void Ge::prim(u32 data) {
     }
     iaddr_ += count * isz;
   }
+  if (trace_env && m_.frames_shown >= static_cast<u64>(std::strtoull(trace_env, nullptr, 10))) {
+    std::fprintf(stderr, "[ge]   shade %u fixA %06x fixB %06x:", reg_[0x50] & 1, reg_[0xe0], reg_[0xe1]);
+    for (u32 i = 0; i < count && i < 4; i++) std::fprintf(stderr, " (%g,%g,%g c %.0f/%.0f/%.0f/%.0f uv %g,%g)", verts[i].x, verts[i].y, verts[i].z, verts[i].c[0], verts[i].c[1], verts[i].c[2], verts[i].c[3], verts[i].u, verts[i].v);
+    std::fprintf(stderr, "\n");
+  }
   if (!setup_target()) return;
   if (!setup_tex()) return;
   draw(static_cast<int>(type), verts.data(), static_cast<int>(count));
 }
 
 void Ge::decode_vertex(const u8* p, Vtx& o) const {
+  o.sc[0] = o.sc[1] = o.sc[2] = 0;
   const VLayout& L = vl_;
   float w[8] = {};
   for (int i = 0; i < L.nw && i < 8; i++) w[i] = comp(p + L.wo + i * esize(L.wfmt), L.wfmt, false, 1.0f / 128, 1.0f / 32768);
@@ -379,6 +385,7 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
   }
 
   if (!hascol) {
+    // Without vertex colours the fragment colour is the material ambient colour and alpha (sceGuAmbientColor: commands 0x55 and 0x58).
     col[0] = static_cast<float>(reg_[0x55] & 0xff);
     col[1] = static_cast<float>((reg_[0x55] >> 8) & 0xff);
     col[2] = static_cast<float>((reg_[0x55] >> 16) & 0xff);
@@ -435,7 +442,9 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
     rgb(0x5c, scene);
     if (hascol && (mu & 1)) std::memcpy(amb_m, vc, sizeof vc);
     if (hascol && (mu & 2)) std::memcpy(dif_m, vc, sizeof vc);
-    float res[3];
+    float res[3], spec[3] = {0, 0, 0}, spec_m[3];
+    rgb(0x57, spec_m);
+    if (hascol && (mu & 4)) std::memcpy(spec_m, vc, sizeof vc);
     for (int k = 0; k < 3; k++) res[k] = emi[k] + scene[k] * amb_m[k];
     for (int i = 0; i < 4; i++) {
       if (!(reg_[0x18 + i] & 1)) continue;
@@ -465,6 +474,20 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
       rgb(0x8f + 3 * i, la);
       rgb(0x90 + 3 * i, ld);
       for (int k = 0; k < 3; k++) res[k] += att * (la[k] * amb_m[k] + ld[k] * dif_m[k] * ndl);
+      if ((reg_[0x5f + i] & 3) == 1 && ndl > 0) {  // diffuse and specular component: half vector between the light and the eye looking down -z
+        float h[3] = {L3[0], L3[1], L3[2] + 1};
+        const float hl = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+        const float ndh = hl > 0 ? std::max((nn[0] * h[0] + nn[1] * h[1] + nn[2] * h[2]) / hl, 0.0f) : 0.0f;
+        const float sp = std::pow(ndh, fl(0x5b));
+        float ls[3];
+        rgb(0x91 + 3 * i, ls);
+        for (int k = 0; k < 3; k++) spec[k] += att * ls[k] * spec_m[k] * sp;
+      }
+    }
+    if (reg_[0x5e] & 1) {  // separate specular colour: added after the texture function
+      for (int k = 0; k < 3; k++) o.sc[k] = clamp01(spec[k]) * 255.f;
+    } else {
+      for (int k = 0; k < 3; k++) res[k] += spec[k];
     }
     for (int k = 0; k < 3; k++) col[k] = clamp01(res[k]) * 255.f;
     col[3] = (hascol && (mu & 1)) ? col[3] : static_cast<float>(reg_[0x58] & 0xff);

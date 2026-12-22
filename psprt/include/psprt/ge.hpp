@@ -71,6 +71,10 @@ class Ge {
     std::vector<u32> calls;
     int state;
   };
+  struct TexLevel {
+    int bufw = 0, w = 0, h = 0, vrows = 0;
+    const u8* mem = nullptr;
+  };
   struct Tex {
     u32 addr = 0;
     int bufw = 0, w = 0, h = 0, fmt = 0;
@@ -78,11 +82,18 @@ class Ge {
     int vrows = 0;
     int clut_fmt = 0, clut_shift = 0, clut_mask = 0xff, clut_start = 0;
     const u8* mem = nullptr;
+    // Mipmaps: levels[0] is the base image (the fields above); `levels_n` counts the levels the hardware may use (TEXMODE bits 16..18 + 1).
+    TexLevel levels[8];
+    int levels_n = 1;
+    int min_filter = 0;       // TEXFILTER bits 0..2: 0 nearest, 1 linear, 4 nearest/mip-nearest, 5 linear/mip-nearest, 6 nearest/mip-linear, 7 linear/mip-linear
+    int lod_mode = 0;         // TEXLEVEL bits 0..1: 0 auto, 1 constant, 2 slope
+    float lod_bias = 0;       // TEXLEVEL bits 16..23, signed, in sixteenths
   };
   struct Vtx {
     float x, y, z, iw;   // screen position (pixels, depth in 0..65535), 1/w (1 in through mode)
     float u, v;          // texture coordinates (texels in through mode; multiplied by iw otherwise)
     float c[4];          // colour 0..255 (r, g, b, a)
+    float sc[3];         // secondary (separate specular) colour 0..255, added after the texture function
     float fog;           // 0..1, 1 = no fog
   };
 
@@ -106,11 +117,13 @@ class Ge {
   void rect(const Vtx& a, const Vtx& b);
   void line(const Vtx& a, const Vtx& b);
   void point(const Vtx& a);
-  void fragment(int x, int y, float z, float iw, float u, float v, const float* col, float fog);
+  void fragment(int x, int y, float z, float iw, float u, float v, const float* col, const float* sc, float fog);
   bool setup_target();
   bool setup_tex();
-  u32 tex_texel(int x, int y) const;
+  u32 tex_texel(const TexLevel& L, int x, int y) const;
+  u32 tex_level_sample(int level, float u, float v) const;
   u32 tex_sample(float u, float v) const;
+  void set_lod(float texels_per_pixel);
   void signal_event(bool finish, const List& l, u32 value);
   u32 rel_addr(u32 data) const;
   float fl(u32 idx) const;
@@ -135,6 +148,7 @@ class Ge {
     bool talpha = false, tdouble = false;
   } t_;
   Tex tex_;
+  float lod_ = 0;  // level of detail (log2 of texels per pixel plus the bias) of the primitive being drawn
   Machine& m_;
 
   std::vector<List> queue_;

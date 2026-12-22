@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 #include "psprt/ge.hpp"
@@ -433,6 +434,189 @@ void test_3d_triangle() {
   CHECK_EQ(draw_3d_triangle(1, 0), 0u);
 }
 
+// Vertices without colours take the material ambient colour (0x55) and alpha (0x58), not the scene ambient light (0x5c, 0x5d).
+void test_no_vertex_colour() {
+  GeEnv e;
+  e.put16(kVerts, 0);
+  e.put16(kVerts + 2, 0);
+  e.put16(kVerts + 4, 0);
+  e.put16(kVerts + 6, 2);
+  e.put16(kVerts + 8, 2);
+  e.put16(kVerts + 10, 0);
+  List l(e);
+  l.target().cmd(0x55, 0x112233).cmd(0x58, 0x80).cmd(0x5c, 0xffffff).cmd(0x5d, 0xff).cmd(0x12, 2 << 7 | 1u << 23).prim(6, 2, kVerts).end();
+  e.ge.enqueue(kList, 0, 0, 0, false);
+  CHECK_EQ(e.px(0, 0), 0x80112233u);  // 0xAABBGGRR
+}
+
+// Stencil (the alpha byte of an 8888 buffer): every operation on a pixel holding 0x81, then a failing test.
+void test_stencil() {
+  GeEnv e;
+  rect_col(e, kVerts, 0x81000000, 0, 0, 8, 1);  // the clear colour: alpha 0x81
+  for (int i = 0; i < 6; i++) rect_col(e, kVerts + 0x100 + i * 24, 0xff0000ff, i, 0, i + 1, 1);
+  rect_col(e, kVerts + 0x300, 0xff00ff00, 6, 0, 7, 1);
+  List l(e);
+  l.target().cmd(0x12, kVtCol).cmd(0xd3, 1 | 0x200).prim(6, 2, kVerts).cmd(0xd3, 0);
+  l.cmd(0x24, 1).cmd(0xdc, 1 | 0x33 << 8 | 0xff << 16);  // stencil test on: ALWAYS, ref 0x33
+  for (u32 op = 0; op < 6; op++) l.cmd(0xdd, op << 16).prim(6, 2, kVerts + 0x100 + op * 24);  // zpass: keep, zero, replace, invert, incr, decr
+  // EQUAL against 0x81 with ref 0x33 fails: the colour stays, the fail operation (incr) runs.
+  l.cmd(0xdc, 2 | 0x33 << 8 | 0xff << 16).cmd(0xdd, 4).prim(6, 2, kVerts + 0x300).end();
+  e.ge.enqueue(kList, 0, 0, 0, false);
+  CHECK_EQ(e.px(0, 0), 0x810000ffu);
+  CHECK_EQ(e.px(1, 0), 0x000000ffu);
+  CHECK_EQ(e.px(2, 0), 0x330000ffu);
+  CHECK_EQ(e.px(3, 0), 0x7e0000ffu);
+  CHECK_EQ(e.px(4, 0), 0x820000ffu);
+  CHECK_EQ(e.px(5, 0), 0x800000ffu);
+  CHECK_EQ(e.px(6, 0), 0x82000000u);
+  CHECK_EQ(e.px(7, 0), 0x81000000u);
+}
+
+// DXT3: explicit 4 bit alpha, colours from the two RGB565 end points.
+void test_dxt3() {
+  GeEnv e;
+  const u8 blk[16] = {0x21, 0x43, 0, 0, 0, 0, 0xf0, 0xff,  // alpha rows: 1 2 3 4 / 0 0 0 0 / 0 0 0 0 / 0 0 15 15
+                      0x00, 0xf8, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00};  // c0 = red, c1 = blue, every index 0
+  std::memcpy(e.p(kTex), blk, 16);
+  vtex(e, kVerts, 0, 0, 0xffffffff, 10, 10);
+  vtex(e, kVerts + 16, 4, 4, 0xffffffff, 14, 14);
+  List l(e);
+  l.target();
+  tex_state(l, kTex, 4, 2, 2, 9, 3 | 1 << 8);  // DXT3, replace with the texture alpha
+  l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+  e.ge.enqueue(kList, 0, 0, 0, false);
+  CHECK_EQ(e.px(10, 10), 0x110000ffu);
+  CHECK_EQ(e.px(13, 10), 0x440000ffu);
+  CHECK_EQ(e.px(10, 11), 0x000000ffu);
+  CHECK_EQ(e.px(13, 13), 0xff0000ffu);
+}
+
+// Float vertices for the 3D tests: [u v] colour normal position, identity world/view/projection and a viewport that maps clip space to a 480x272 screen.
+void vert3d(GeEnv& e, u32 at, bool tex, u32 color, const float n[3], const float p[3]) {
+  u32 o = at;
+  if (tex) {
+    const float uv[2] = {0, 0};
+    std::memcpy(e.p(o), uv, 8);
+    o += 8;
+  }
+  e.put32(o, color);
+  std::memcpy(e.p(o + 4), n, 12);
+  std::memcpy(e.p(o + 16), p, 12);
+}
+void setup_3d(List& l) {
+  l.target();
+  identity(l);
+  l.f(0x42, 240).f(0x43, -136).f(0x44, 32767).f(0x45, 2048).f(0x46, 2048).f(0x47, 32767);
+  l.cmd(0x4c, (2048 - 240) * 16).cmd(0x4d, (2048 - 136) * 16);
+}
+// A big triangle covering pixel (240, 136), drawn with `setup` run on the list first; returns that pixel.
+u32 draw_lit(bool tex, u32 tex_texel, const std::function<void(List&)>& setup) {
+  GeEnv e;
+  const float n[3] = {0, 0, 1};
+  const float pos[3][3] = {{0, 0.9f, 0}, {0.9f, -0.9f, 0}, {-0.9f, -0.9f, 0}};
+  const u32 stride = tex ? 36 : 28;
+  for (int i = 0; i < 3; i++) vert3d(e, kVerts + i * stride, tex, 0xff0000ff, n, pos[i]);
+  e.put32(kTex, tex_texel);
+  List l(e);
+  setup_3d(l);
+  if (tex) l.f(0x48, 1).f(0x49, 1).cmd(0xa0, kTex & 0xffffff).cmd(0xa8, 0x080000 | 1).cmd(0xb8, 0).cmd(0xc3, 3).cmd(0xc9, 0).cmd(0x1e, 1).cmd(0xcb);
+  setup(l);
+  l.cmd(0x12, (tex ? 3 : 0) | 7 << 2 | 3 << 5 | 3 << 7).prim(3, 3, kVerts).end();
+  e.ge.enqueue(kList, 0, 0, 0, false);
+  return e.px(240, 130);
+}
+
+// Fog: the fragment colour moves towards the fog colour by 1 - (end - w) / (end - start); w = 1 here.
+void test_fog() {
+  auto fogged = [](float end, float start) {
+    return draw_lit(false, 0, [&](List& l) {
+      l.cmd(0x1f, 1).f(0xcd, end).f(0xce, 1.0f / (end - start)).cmd(0xcf, 0x00ff00);
+    });
+  };
+  const u32 half = fogged(2, 0);  // factor 0.5: red and green halves
+  CHECK_EQ(half >> 24, 0xffu);
+  CHECK(std::abs(static_cast<int>(half & 255) - 128) <= 1 && std::abs(static_cast<int>((half >> 8) & 255) - 128) <= 1 && ((half >> 16) & 255) == 0);
+  CHECK_EQ(fogged(2, 1) & 0xffffff, 0x0000ffu);   // w = start: no fog yet
+  CHECK_EQ(fogged(1, 0) & 0xffffff, 0x00ff00u);   // w = end: all fog
+  CHECK_EQ(fogged(0.5f, 0) & 0xffffff, 0x00ff00u);  // beyond the end the factor clamps to 0
+}
+
+// Lighting: a directional light with the normal facing it, at a right angle, and the specular component.
+void test_lighting() {
+  auto lit = [&](float lx, float ly, float lz) {
+    return draw_lit(false, 0, [&](List& l) {
+      l.cmd(0x17, 1).cmd(0x18, 1).cmd(0x5f, 0 << 8 | 0).f(0x63, lx).f(0x64, ly).f(0x65, lz);
+      l.cmd(0x8f, 0).cmd(0x90, 0x0000ff).cmd(0x55, 0xffffff).cmd(0x56, 0xffffff).cmd(0x53, 0).cmd(0x5c, 0).cmd(0x58, 0xff);
+    });
+  };
+  CHECK_EQ(lit(0, 0, 1) & 0xffffff, 0x0000ffu);  // N.L = 1: the full diffuse colour (red)
+  CHECK_EQ(lit(0, 1, 0) & 0xffffff, 0u);         // N.L = 0
+  CHECK_EQ(lit(0, 0, -1) & 0xffffff, 0u);        // facing away
+  const u32 half = lit(0, 0.7071068f, 0.7071068f);
+  CHECK(std::abs(static_cast<int>(half & 255) - 180) <= 1);  // 0.7071 * 255
+  // Ambient light times the material ambient, plus the scene ambient times it.
+  const u32 amb = draw_lit(false, 0, [&](List& l) {
+    l.cmd(0x17, 1).cmd(0x18, 1).cmd(0x5f, 0).f(0x63, 0).f(0x64, 0).f(0x65, 1);
+    l.cmd(0x8f, 0x400000).cmd(0x90, 0).cmd(0x55, 0xffffff).cmd(0x56, 0xffffff).cmd(0x53, 0).cmd(0x5c, 0x000020).cmd(0x58, 0xff);
+  });
+  CHECK_EQ(amb & 0xffffff, 0x400020u);
+}
+
+void test_specular() {
+  auto spec = [&](bool separate) {
+    return draw_lit(true, 0xff000000, [&](List& l) {  // a black texture, modulated
+      l.cmd(0x17, 1).cmd(0x18, 1).cmd(0x5f, 0 << 8 | 1).f(0x63, 0).f(0x64, 0).f(0x65, 1).cmd(0x5e, separate ? 1 : 0);
+      l.cmd(0x8f, 0).cmd(0x90, 0).cmd(0x91, 0x0000ff).cmd(0x55, 0).cmd(0x56, 0).cmd(0x57, 0xffffff).f(0x5b, 4).cmd(0x53, 0).cmd(0x5c, 0).cmd(0x58, 0xff);
+    });
+  };
+  CHECK_EQ(spec(false) & 0xffffff, 0u);         // in the primary colour the specular term is multiplied by the black texture
+  CHECK_EQ(spec(true) & 0xffffff, 0x0000ffu);  // the separate specular colour is added after the texture function
+  // No specular component (kind 0): nothing.
+  const u32 none = draw_lit(false, 0, [&](List& l) {
+    l.cmd(0x17, 1).cmd(0x18, 1).cmd(0x5f, 0).f(0x63, 0).f(0x64, 0).f(0x65, 1);
+    l.cmd(0x8f, 0).cmd(0x90, 0).cmd(0x91, 0x0000ff).cmd(0x55, 0).cmd(0x56, 0).cmd(0x57, 0xffffff).f(0x5b, 4).cmd(0x53, 0).cmd(0x5c, 0).cmd(0x58, 0xff);
+  });
+  CHECK_EQ(none & 0xffffff, 0u);
+  // Light at 45 degrees: H = normalize(L + (0,0,1)) makes N.H = cos(22.5 deg) = 0.9239, ^4 = 0.7286 of the red specular colour.
+  const u32 off = draw_lit(false, 0, [&](List& l) {
+    l.cmd(0x17, 1).cmd(0x18, 1).cmd(0x5f, 1).f(0x63, 0).f(0x64, 0.7071068f).f(0x65, 0.7071068f);
+    l.cmd(0x8f, 0).cmd(0x90, 0).cmd(0x91, 0x0000ff).cmd(0x55, 0).cmd(0x56, 0).cmd(0x57, 0xffffff).f(0x5b, 4).cmd(0x53, 0).cmd(0x5c, 0).cmd(0x58, 0xff);
+  });
+  CHECK(std::abs(static_cast<int>(off & 255) - 186) <= 2);
+}
+
+// Mipmaps: a 4x4 red base image, a 2x2 green level 1 and a 1x1 blue level 2; sprites that shrink the texture pick the level by texels per pixel.
+void test_mipmaps() {
+  GeEnv e;
+  for (int i = 0; i < 16; i++) e.put32(kTex + i * 4, 0xff0000ff);
+  for (int i = 0; i < 4; i++) e.put32(kTex + 0x100 + i * 4, 0xff00ff00);
+  e.put32(kTex + 0x200, 0xffff0000);
+  auto draw = [&](int dest, u32 filter, u32 level_cmd) {
+    GeEnv g;
+    std::memcpy(g.p(kTex), e.p(kTex), 0x204);
+    vtex(g, kVerts, 0, 0, 0xffffffff, 0, 0);
+    vtex(g, kVerts + 16, 4, 4, 0xffffffff, dest, dest);
+    List l(g);
+    l.target();
+    tex_state(l, kTex, 4, 2, 2, 3);
+    l.cmd(0xa1, (kTex + 0x100) & 0xffffff).cmd(0xa9, ((kTex + 0x100) >> 8 & 0xff0000) | 2).cmd(0xb9, 1 | 1 << 8);
+    l.cmd(0xa2, (kTex + 0x200) & 0xffffff).cmd(0xaa, ((kTex + 0x200) >> 8 & 0xff0000) | 1).cmd(0xba, 0);
+    l.cmd(0xc2, 2 << 16).cmd(0xc6, filter).cmd(0xc8, level_cmd);
+    l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
+    g.ge.enqueue(kList, 0, 0, 0, false);
+    return g.px(0, 0);
+  };
+  CHECK_EQ(draw(4, 4, 0), 0xff0000ffu);   // 1:1: the base image
+  CHECK_EQ(draw(8, 4, 0), 0xff0000ffu);   // magnified: the base image
+  CHECK_EQ(draw(2, 4, 0), 0xff00ff00u);   // 2 texels per pixel: level 1
+  CHECK_EQ(draw(1, 4, 0), 0xffff0000u);   // 4 texels per pixel: level 2
+  CHECK_EQ(draw(1, 0, 0), 0xff0000ffu);   // no mipmap filter: the base image
+  CHECK_EQ(draw(4, 4, 1 | 16 << 16), 0xff00ff00u);  // constant level mode, bias 1.0
+  CHECK_EQ(draw(2, 4, 0xf0 << 16), 0xff0000ffu);   // auto mode with bias -1 moves the level down to the base image
+  const u32 mix = draw(3, 6, 0);  // 4/3 texels per pixel: lod 0.415 blends levels 0 and 1
+  CHECK(std::abs(static_cast<int>(mix & 255) - 149) <= 2 && std::abs(static_cast<int>((mix >> 8) & 255) - 106) <= 2 && ((mix >> 16) & 255) == 0);
+}
+
 void test_flow() {
   // JUMP skips a draw, CALL/RET draw blue then green; uncached list address, BASE-relative targets.
   GeEnv e;
@@ -605,6 +789,13 @@ int main() {
   test_through_negative();
   test_gouraud_triangle();
   test_3d_triangle();
+  test_no_vertex_colour();
+  test_stencil();
+  test_dxt3();
+  test_fog();
+  test_lighting();
+  test_specular();
+  test_mipmaps();
   test_flow();
   test_events();
   test_transfer();
