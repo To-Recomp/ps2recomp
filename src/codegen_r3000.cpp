@@ -550,6 +550,9 @@ struct CodeIdentity {
 CodeIdentity code_identity(const Elf& elf, const Analysis& an) {
   CodeIdentity id;
   for (const auto& [e, f] : an.functions) {  // ordered by entry
+    // A leaf guessed from a pointer without a prologue can be data that happens to decode (the engine of Tales of Phantasia holds a 110 KB
+    // work buffer that does): what changes at run time must not be part of the identity.
+    if (const auto o = an.origins.find(e); o != an.origins.end() && o->second == Origin::Leaf) continue;
     if (!id.ranges.empty() && e <= id.ranges.back().second) id.ranges.back().second = std::max(id.ranges.back().second, f.end);
     else id.ranges.emplace_back(e, f.end);
   }
