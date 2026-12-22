@@ -559,6 +559,26 @@ void test_dispatch_and_ticks() {
   const u64 before = cpu().cycles;
   run(r);
   CHECK_EQ(cpu().cycles - before, (1 + 9 + 2) * cpu().cycles_per_instruction);
+
+  // A device access sees the time of the end of its block: the clock advances a block (up to a branch and its slot) when control enters
+  // it. Root counter 2 counts system clock cycles: the first read is in the block lui, lw, nop, jr, nop (five instructions), the second
+  // one in the block entered by the jump back.
+  reset();
+  const u64 start = cpu().cycles;
+  Asm t(kCode);
+  t.lui(t0, 0x1f80);
+  t.lw(t1, t0, 0x1120);
+  t.nop();
+  t.beq(zero, zero, "again");
+  t.nop();
+  t.label("again");
+  t.lw(t2, t0, 0x1120);  // one block of its own: lw, nop, jr, nop
+  t.nop();
+  end(t);
+  run(t);
+  const u32 cpi = cpu().cycles_per_instruction;
+  CHECK_EQ(cpu().r[9], (start + 5 * cpi) & 0xffff);
+  CHECK_EQ(cpu().r[10], (start + (5 + 4) * cpi) & 0xffff);
 }
 
 void test_cop() {

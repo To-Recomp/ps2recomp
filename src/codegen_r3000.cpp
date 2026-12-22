@@ -29,7 +29,10 @@ std::string fmt(const char* f, ...) {
 }
 
 std::string func_name(std::uint32_t a) { return fmt("f_%08x", a); }
+// The two labels of an instruction that control can land on: `L_` is where a jump or branch goes (it charges the block's time, see
+// Generator::block_len), `LB_` the instruction itself, where straight-line code whose block is already charged falls in.
 std::string label(std::uint32_t a) { return fmt("L_%08x", a); }
+std::string body_label(std::uint32_t a) { return fmt("LB_%08x", a); }
 std::string addr(std::uint32_t a) { return fmt("0x%08xu", a); }
 
 bool is(const Insn& i, const char* name) { return std::strcmp(i.name, name) == 0; }
@@ -305,15 +308,16 @@ private:
     return r;
   }
 
-  // Instructions executed from `pc` up to and including the next control transfer and its slot, or up to the next label (which has a tick
-  // of its own): what a tick accounts for. Every instruction is charged exactly once on every path, so the cycle counter is the
-  // interpreter's, only advanced a block at a time.
+  // Instructions executed from `pc` up to and including the next control transfer and its slot: what a tick accounts for. The clock
+  // advances a whole block at a time, at the moment control enters it (by a jump, a branch, a call's return or the fall-through after a
+  // branch), and the devices are ticked and interrupts delivered only then. The interpreter does the same (ps1rt/src/interp.cpp), so the
+  // cycle counter and the time a device access sees are identical in both engines. A label in the middle of a block does not start
+  // one: a jump to it charges the rest of the block, the code falling into it from above has paid already.
   unsigned block_len(const Reach& r, std::uint32_t pc) const {
     unsigned n = 0;
     for (;;) {
       const auto it = r.insns.find(pc);
-      if (it == r.insns.end() || !it->second.valid() || n >= 256) break;
-      if (n && labels_.count(pc)) break;
+      if (it == r.insns.end() || !it->second.valid()) break;
       ++n;
       if (it->second.has_delay_slot()) {
         ++n;
@@ -348,22 +352,26 @@ private:
 
   // Moves control to `target` once the slot has run; `y` is the load the slot left in flight.
   std::string transfer(std::uint32_t entry, std::uint32_t target, unsigned y, int depth) {
-    if (local_target(entry, target)) return y ? "{ " + peel(target, y, depth) + " }" : "goto " + label(target) + ";";
+    if (local_target(entry, target)) return y ? "{ " + peel(target, y, depth, true) + " }" : "goto " + label(target) + ";";
     ++stats_.tail_calls;
     return "{ " + invoke(target, y) + " return; }";
   }
 
-  // What follows an instruction that leaves the load of `carry` in flight, at address `next`.
-  std::string continue_to(std::uint32_t next, unsigned carry, int depth) {
+  // What follows an instruction that leaves the load of `carry` in flight, at address `next`. `fresh`: `next` starts a block (the
+  // instruction before was a branch or a call), whose time is not charged yet.
+  std::string continue_to(std::uint32_t next, unsigned carry, int depth, bool fresh) {
     if (!r_->insns.count(next)) return commit(carry) + " bad_code(c, " + addr(next) + ", \"execution runs off the recompiled code\");";
-    if (carry) return peel(next, carry, depth);
+    if (carry) return peel(next, carry, depth, fresh);
     request(next);
-    return "goto " + label(next) + ";";
+    return "goto " + (fresh ? label(next) : body_label(next)) + ";";
   }
+
+  // The tick of the block that starts at `pc` (nothing when the instruction is in the middle of a block that is already charged).
+  std::string charge(std::uint32_t pc, bool fresh) const { return fresh ? fmt("tick(c, %u); ", block_len(*r_, pc)) : std::string(); }
 
   // The instruction at `pc` as the one executed while the load of `y` is in flight, followed (until the load has retired) by the
   // instructions after it; ends with a jump to the label of the first instruction that runs with nothing pending.
-  std::string peel(std::uint32_t pc, unsigned y, int depth) {
+  std::string peel(std::uint32_t pc, unsigned y, int depth, bool fresh) {
     if (depth > 64) return "bad_code(c, " + addr(pc) + ", \"load delay chain too deep to recompile\");";
     const auto it = r_->insns.find(pc);
     if (it == r_->insns.end() || !it->second.valid()) return commit(y) + " bad_code(c, " + addr(pc) + ", \"execution runs off the recompiled code\");";
@@ -372,7 +380,7 @@ private:
     if (!i.has_delay_slot()) {
       const Stmt s = plain(i, y);
       // straight-line code always ends (the address only grows): only branches count towards the depth that bounds the copying
-      return "tick(c, 1); " + s.text + " " + continue_to(pc + 4, s.out, depth);
+      return charge(pc, fresh) + s.text + " " + continue_to(pc + 4, s.out, depth, false);
     }
     const auto sit = r_->insns.find(pc + 4);
     if (sit == r_->insns.end() || !sit->second.valid() || sit->second.has_delay_slot())
@@ -380,9 +388,9 @@ private:
     count(sit->second);
     std::string text;
     const unsigned carry = control(text, i, sit->second, y, depth + 1);
-    text = "tick(c, 2); " + text;
+    text = charge(pc, fresh) + text;
     if (!flow_falls_through(i)) return text;
-    return text + " " + continue_to(pc + 8, carry, depth + 1);
+    return text + " " + continue_to(pc + 8, carry, depth + 1, true);
   }
 
   // The branch or jump `i` with its delay slot `si`, executed while the load of `x` is in flight. Appends C++ that ends in a goto,
@@ -415,7 +423,7 @@ private:
         }
         // bltzal, bgezal: the link is written whether or not the call is made
         o += "  { const bool t_ = " + condition(i) + "; " + link + cx + slot + "if (t_) { " + invoke(i.target, y) + " }";
-        if (y) o += " else { " + peel(i.pc + 8, y, depth) + " }";
+        if (y) o += " else { " + peel(i.pc + 8, y, depth, true) + " }";
         o += " }\n";
         return 0;
       }
@@ -429,7 +437,7 @@ private:
           std::set<std::uint32_t> seen;
           for (std::uint32_t x2 : *table) {
             if (!in_code(x2) || !seen.insert(x2 & 0x1fffffffu).second) continue;
-            o += " case " + addr(x2 & 0x1fffffffu) + ": " + (y ? "{ " + peel(x2, y, depth) + " }" : "goto " + label(x2) + ";");
+            o += " case " + addr(x2 & 0x1fffffffu) + ": " + (y ? "{ " + peel(x2, y, depth, true) + " }" : "goto " + label(x2) + ";");
           }
           o += " default: break; }\n    ";
         } else {
@@ -459,14 +467,16 @@ private:
     std::set<std::uint32_t> consumed;
     unsigned carry = 0;  // a load in flight into the instruction about to be emitted (never into a label)
     bool fresh = false;  // the previous instruction ended a block and fell through to this one
+    bool falls_in = false;  // the previous instruction falls through to this one
 
-    // After an instruction (and its slot) whose fall-through path starts at `next` with the load of `y` in flight.
-    auto after = [&](std::uint32_t next, unsigned y) {
+    // After an instruction (and its slot) whose fall-through path starts at `next` with the load of `y` in flight; `fresh_next`: it
+    // starts a block.
+    auto after = [&](std::uint32_t next, unsigned y, bool fresh_next) {
       if (!r.insns.count(next)) {
         body += "  " + commit(y) + (y ? " " : "") + "bad_code(c, " + addr(next) + ", \"execution runs off the recompiled code\");\n";
         carry = 0;
       } else if (y && labels_.count(next)) {
-        body += "  " + peel(next, y, 0) + "\n";  // others jump to `next`: the pending load must not leak into them
+        body += "  " + peel(next, y, 0, fresh_next) + "\n";  // others jump to `next`: the pending load must not leak into them
         carry = 0;
       } else {
         carry = y;
@@ -478,12 +488,15 @@ private:
       const Insn& i = it->second;
       if (consumed.count(pc)) continue;
       if (labels_.count(pc)) {
+        if (falls_in && !fresh) body += "  goto " + body_label(pc) + ";\n";  // the block this instruction is in is charged already
         body += label(pc) + ":;\n" + (trace_blocks ? fmt("  trace_block(c, %s);\n", addr(pc).c_str()) : std::string());
         body += fmt("  tick(c, %u);\n", block_len(r, pc));
+        body += body_label(pc) + ":;\n";
       } else if (fresh) {
         body += fmt("  tick(c, %u);\n", block_len(r, pc));
       }
       fresh = false;
+      falls_in = false;
       count(i);
       if (i.valid() && i.has_delay_slot() && !r.walked.count(pc)) {
         // a branch in the delay slot of another: control never gets here as a branch, so its target is not part of the function
@@ -501,7 +514,10 @@ private:
         const Stmt s = plain(i, carry);
         if (!s.text.empty()) body += "  " + s.text + "\n";
         carry = 0;
-        if (i.falls_through()) after(pc + 4, s.out);
+        if (i.falls_through()) {
+          after(pc + 4, s.out, false);
+          falls_in = true;
+        }
         continue;
       }
       const std::uint32_t slot_pc = pc + 4;
@@ -517,14 +533,15 @@ private:
       consumed.insert(slot_pc);
       if (labels_.count(slot_pc)) {
         // A branch that lands on the slot itself needs the slot as an instruction of its own.
-        if (flow_falls_through(i)) body += "  " + continue_to(pc + 8, y, 0) + "\n";
+        if (flow_falls_through(i)) body += "  " + continue_to(pc + 8, y, 0, true) + "\n";
         const Stmt s = plain(sit->second, 0);
-        body += label(slot_pc) + ":;\n  tick(c, 1); " + s.text + " " + continue_to(pc + 8, s.out, 0) + "\n";
+        body += label(slot_pc) + ":;\n" + fmt("  tick(c, %u); ", block_len(r, slot_pc)) + s.text + " " + continue_to(pc + 8, s.out, 0, false) + "\n";
         continue;
       }
       if (flow_falls_through(i)) {
-        after(pc + 8, y);
+        after(pc + 8, y, true);
         fresh = true;
+        falls_in = true;
       }
     }
     // The function's own text: entry accounting first, then the declaration of the pending-load slot when something used it.

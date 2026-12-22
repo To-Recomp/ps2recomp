@@ -27,8 +27,9 @@ struct Cpu {
   Gte gte;
   Machine& m;
 
-  // Time: the generated code adds the instructions it ran at function entries and at every backward branch (tick()). Devices are
-  // ticked and interrupts delivered when `cycles` reaches `next_event`.
+  // Time: when control enters a block (the instructions up to the next branch or jump and its delay slot) the whole block is charged
+  // at once, by tick(): generated code and interpreter agree on that (ADR 0006). Devices are ticked and interrupts delivered when
+  // `cycles` reaches `next_event`, which is checked there and nowhere else.
   u64 cycles = 0;
   u64 next_event = 0;
   // Cycles charged per instruction the generated code reports. The R3000A retires one instruction per cycle only from its instruction

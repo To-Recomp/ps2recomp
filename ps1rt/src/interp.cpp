@@ -49,6 +49,16 @@ bool is_control(u32 w) {
   return op >= 1 && op <= 7;
 }
 
+// The instructions a block holds from `pc`: up to and including the next branch or jump and its delay slot. The clock advances this many
+// instructions when control enters the block, exactly as the generated code's tick() does (src/codegen_r3000.cpp, Generator::block_len).
+u32 block_len(Cpu& c, u32 pc) {
+  u32 n = 0;
+  for (;; pc += 4) {
+    ++n;
+    if (is_control(rd32(c, pc))) return n + 1;
+  }
+}
+
 class Interp {
 public:
   explicit Interp(Cpu& cpu) : c(cpu) {}
@@ -83,7 +93,6 @@ private:
 
   void exec(u32 w, u32 pc);
   void step_plain(u32 w, u32 pc) {
-    tick(c, 1);
     cur_ = pend_;
     pend_ = {};
     exec(w, pc);
@@ -169,8 +178,12 @@ void Interp::exec(u32 w, u32 pc) {
 
 void Interp::run(u32 pc, u32 ret, Pend start) {
   pend_ = start;
+  bool fresh = true;  // `pc` starts a block, whose time is not charged yet
   for (;;) {
-    tick(c, 1);
+    if (fresh) {
+      tick(c, block_len(c, pc));
+      fresh = false;
+    }
     if (PS1RT_UNLIKELY(g_pc_ring != nullptr)) g_pc_ring->pcs[g_pc_ring->head++ & 4095] = pc;
     if (PS1RT_UNLIKELY(g_pc_hist != nullptr)) ++(*g_pc_hist)[(pc & 0x1fffffu) >> 2];
     if (PS1RT_UNLIKELY(g_pc_trace != nullptr)) { PcSnapshot s; s.pc = pc; std::memcpy(s.r, c.r, sizeof s.r); g_pc_trace->push_back(s); }
@@ -219,6 +232,7 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
     if (is_control(sw)) bad_code(c, pc + 4, "branch in a delay slot");
     step_plain(sw, pc + 4);
 
+    fresh = true;
     if (!taken) {
       pc += 8;
       continue;

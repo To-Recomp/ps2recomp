@@ -1,6 +1,6 @@
 # 0003: PlayStation timing: generated code and interpreter advance the same clock
 
-Status: accepted.
+Status: accepted; the clock model of the Consequences (a block charged "up to the next control transfer", the interpreter instruction by instruction) was replaced by ADR 0006, the device grid (decision 2) stands.
 
 ## Context
 
