@@ -246,6 +246,19 @@ int main(int argc, char** argv) {
   a.nop();
   out(t8);
 
+  // 5c. A run of consecutive loads with a branch target in the middle (a shared function epilogue): the pending load of each one reaches the next
+  // instruction, the label included, so the generated code copies the run up to its end (more than a few instructions long).
+  for (unsigned arg : {0u, 1u}) {
+    a.li(a0, arg);
+    a.li(t1, 0);
+    a.li(t2, 0);
+    a.jal("load_run");
+    a.nop();
+    out(t1);
+    out(t2);
+    out(t9);
+  }
+
   // 6. Calls that link and branch-and-link that does not call.
   a.addiu(a0, zero, 6);
   a.bltzal(zero, "callee_skips");  // not taken, ra is written
@@ -372,6 +385,17 @@ int main(int argc, char** argv) {
   a.nop();
   a.jr(ra);
   a.nop();
+
+  a.label("load_run");
+  a.bne(a0, zero, "load_run_mid");
+  a.nop();
+  a.lw(t1, s7, 0x100);
+  a.lw(t2, s7, 0x104);
+  a.lw(t3, s7, 0x100);
+  a.label("load_run_mid");
+  for (unsigned k = 0; k < 12; ++k) a.lw(t9, s7, 0x100 + 4 * (k & 1));
+  a.jr(ra);
+  a.addiu(t4, zero, 1);
 
   a.label("jt");
   for (int i = 0; i < 4; ++i) a.word_label("sw_c" + std::to_string(i));
