@@ -141,6 +141,7 @@ struct Gif::Worker {
   std::deque<std::vector<Gs::Op>> queue;
   std::size_t queued_ops = 0;
   bool busy = false, stop = false;
+  std::uint64_t pushed = 0, finished = 0;  // batches handed over / drawn: flush() waits for the batches handed over before it, not for silence
   std::atomic<bool> idle{true};  // nothing queued and nothing running (read by the producer without the lock)
   std::thread thread;
 };
@@ -174,10 +175,9 @@ Gif::Gif(Gs& gs, bool pipelined) : impl_(new Impl(gs)), gs_(&gs) {
       gs_->execute(ops.data(), ops.size());
       lk.lock();
       w->busy = false;
-      if (w->queue.empty()) {
-        w->idle = true;
-        w->cv_idle.notify_all();
-      }
+      ++w->finished;
+      if (w->queue.empty()) w->idle = true;
+      w->cv_idle.notify_all();
     }
   });
 }
@@ -217,6 +217,7 @@ void Gif::hand_over() {
   w.cv_space.wait(lk, [&] { return w.queued_ops < kMaxQueuedOps; });
   w.queued_ops += pending.size();
   w.queue.push_back(std::move(pending));
+  ++w.pushed;
   w.idle = false;
   pending.clear();
   pending.reserve(kHandOver * 2);
@@ -231,7 +232,9 @@ void Gif::flush() {
     hand_over();
   }
   std::unique_lock<std::mutex> lk(worker_->mu);
-  worker_->cv_idle.wait(lk, [&] { return worker_->queue.empty() && !worker_->busy; });
+  // A program that draws all the time (the GS is its limit) never leaves the queue empty: wait for what was handed over so far.
+  const std::uint64_t target = worker_->pushed;
+  worker_->cv_idle.wait(lk, [&] { return worker_->finished >= target; });
 }
 
 }  // namespace ps2rt
