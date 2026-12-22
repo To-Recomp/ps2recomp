@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "runner.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 
+#include "psprt/audio.hpp"
 #include "psprt/machine.hpp"
 #ifdef PSPRT_SDL
 #include "sdl_frontend.hpp"
@@ -49,6 +52,7 @@ bool parse_press(const std::string& s, Press& out) {
 int run_game(int argc, char** argv, void (*register_game)()) {
   Options o;
   bool window = true;
+  std::string wav_path;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -57,6 +61,7 @@ int run_game(int argc, char** argv, void (*register_game)()) {
     else if (a == "--module" && (v = next())) o.module_path = v;
     else if (a == "--module-file" && (v = next())) o.module_file = v;
     else if (a == "--ms-root" && (v = next())) o.ms_root = v;
+    else if (a == "--wav" && (v = next())) wav_path = v;
     else if (a == "--frames" && (v = next())) o.frames = std::strtoull(v, nullptr, 10);
     else if (a == "--shot" && (v = next())) o.shot = v;
     else if (a == "--dump-ram" && (v = next())) o.dump_ram = v;
@@ -85,12 +90,65 @@ int run_game(int argc, char** argv, void (*register_game)()) {
   }
   hle_init_all();
   register_game();
-  (void)window;
-  Machine machine(o);
+  // --wav: everything the game plays, mixed to 44.1 kHz stereo in virtual time, up to the machine's final clock.
+  WavWriter wav;
+  bool use_window = false;
 #ifdef PSPRT_SDL
-  if (window) return run_with_window(machine);
+  std::unique_ptr<SdlFrontend> ui;
+  if (window && !o.frames) {  // a run with a frame limit is a test run: no window
+    try {
+      ui = std::make_unique<SdlFrontend>("Tales of Eternia (PSP)", 2, false);
+      use_window = true;
+      o.realtime = true;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "no window: %s\n", e.what());
+    }
+  }
+#else
+  (void)window;
 #endif
-  return machine.run();
+  AudioStream audio(
+      [&](const s16* pcm, u32 frames) {
+        if (!wav_path.empty()) wav.write(pcm, frames);
+#ifdef PSPRT_SDL
+        if (ui) ui->queue_audio(pcm, frames);
+#endif
+      },
+      [] { return g_machine ? g_machine->now_us() : 0; });
+  if (!wav_path.empty() && !wav.open(wav_path)) { std::fprintf(stderr, "cannot write %s\n", wav_path.c_str()); return 2; }
+  if (!wav_path.empty() || use_window) o.audio_sink = audio.sink();
+  Machine machine(o);
+  int status = 0;
+#ifdef PSPRT_SDL
+  if (ui) {
+    machine.present = [&](const Frame& f) {
+      ui->publish_frame(f);
+      audio.update();
+    };
+    std::atomic<bool> finished{false};
+    std::thread game([&] {
+      status = machine.run();
+      finished = true;
+    });
+    ui->run([&] { return finished.load(); }, [&](u32 buttons, u8 lx, u8 ly) {
+      machine.pad_buttons = buttons;
+      machine.pad_lx = lx;
+      machine.pad_ly = ly;
+    });
+    if (!finished) {  // the window was closed: stop the machine and wait for it
+      machine.stop_flag = true;
+      game.join();
+    } else {
+      game.join();
+    }
+  } else
+#endif
+    status = machine.run();
+  if (!wav_path.empty()) {
+    audio.update();
+    wav.close();
+  }
+  return status;
 }
 
 }  // namespace psprt

@@ -997,6 +997,31 @@ void test_texture_filter() {
     CHECK_EQ(r.px(0, 2), C(120, 0, 0, 255));
     CHECK_EQ(r.px(0, 3), C(160, 0, 0, 255));
   }
+  {  // a 2x bilinear upscale of a 2x2 texture: the texel columns and weights are computed once per column, each texel row once for the
+     // pixel rows that share it. Pixel centres sample u, v = 0.25, 0.75, 1.25, 1.75, i.e. texel positions -0.25 .. 1.25 after the
+     // half-texel shift: weights 12/16 of the texel before the edge (clamped), 4/16, 12/16, 4/16 of the next one.
+     // pixel (1,1): wu = wv = 4: top = 0*12+64*4 = 256, bottom = 128*12+192*4 = 2304, (256*12 + 2304*4) >> 8 = 48
+     // pixel (2,2): wu = wv = 12: top = 64*12 = 768, bottom = 128*4+192*12 = 2816, (768*4 + 2816*12) >> 8 = 144
+    Rig r;
+    r.setup();
+    auto R = [](u32 v) { return C(v, 0, 0, 255); };
+    r.upload32(kTbp, 1, 0, 0, 2, 2, {R(0), R(64), R(128), R(192)});
+    r.ad(0x06, TEX0(kTbp, 1, kCT32, 1, 1, 1, 1));
+    r.ad(0x08, 5);
+    r.ad(0x14, (1ull << 5) | (1ull << 6));
+    r.ad(0x00, P_SPRITE | F_TME | F_FST);
+    r.ad(0x01, RGBAQ(0x80, 0x80, 0x80, 0x80));
+    r.ad(0x03, UV(0, 0));
+    r.ad(0x05, V(0, 0));
+    r.ad(0x03, UV(2, 2));
+    r.ad(0x05, V(4, 4));
+    r.flush();
+    CHECK_EQ(r.px(0, 0), R(0));
+    CHECK_EQ(r.px(1, 1), R(48));
+    CHECK_EQ(r.px(2, 2), R(144));
+    CHECK_EQ(r.px(3, 0), R(64));
+    CHECK_EQ(r.px(3, 3), R(192));
+  }
   {  // a bilinear blit at one texel per pixel (the case games use for copies) reads each texel row once; the weights are those of
      // the half-texel offset: u = i + 1 and v = 1 sample the middle of the 2x2 texels around (i + 1, 1), weights 8/16 each
     Rig r;

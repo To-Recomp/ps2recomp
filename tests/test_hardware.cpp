@@ -3,12 +3,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "ps2rt/gif.hpp"
 #include "ps2rt/gs.hpp"
 #include "ps2rt/hardware.hpp"
 #include "ps2rt/iop.hpp"
 #include "ps2rt/kernel.hpp"
+#include "ps2rt/runtime.hpp"
 #include "ps2rt/vif.hpp"
 
 using namespace ps2rt;
@@ -102,11 +104,77 @@ void test_gif_stat_fqc() {
   });
 }
 
+// A program that polls a device register for a completion must reach the kernel (which finishes the device's work) within a few
+// polls: each read of a device register spends 64 of the 4096 backward branches the running thread has before it yields, and a read
+// of RAM spends none.
+void test_device_poll_spends_budget() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  int budget = 4096;
+  running_budget = &budget;
+  (void)mem.rd<u32>(0x10003020);  // GIF_STAT
+  CHECK_EQ(budget, 4096 - 64);
+  (void)mem.rd<u32>(0x10003020);
+  CHECK_EQ(budget, 4096 - 128);
+  (void)mem.rd<u32>(0x00100000);  // RAM
+  CHECK_EQ(budget, 4096 - 128);
+  running_budget = nullptr;
+}
+
+// A scratchpad transfer is over when its data has moved (the copy is synchronous), not at the next timer tick and not when the GS has
+// drawn what the GIF holds: a movie player polls channel 9's STR bit for every block it moves, and a completion that needed the
+// kernel's next device tick (one per 4096 backward branches) halved its speed.
+void test_spr_dma_does_not_wait_for_gs() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs, true);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  kernel.run([&](Cpu&) {
+    // a 1024x1024 RGBA32 upload keeps the GS busy for a while after the producer is done
+    const auto put = [&](std::vector<std::uint64_t>& v, std::uint64_t lo, std::uint64_t hi) { v.push_back(lo); v.push_back(hi); };
+    std::vector<std::uint64_t> q;
+    put(q, 4 | (1ull << 15) | (1ull << 60), 0xE);  // NLOOP 4, EOP, PACKED, NREG 1, REGS A+D
+    put(q, 16ull << 48, 0x50);
+    put(q, 0, 0x51);
+    put(q, 1024ull | (1024ull << 32), 0x52);
+    put(q, 0, 0x53);
+    for (int i = 0; i < 8; ++i) {
+      put(q, 32767 | (1ull << 15) | (2ull << 58), 0);  // IMAGE
+      q.resize(q.size() + 32767 * 2, 0x00112233445566ull);
+    }
+    gif.submit(3, reinterpret_cast<const std::uint8_t*>(q.data()), q.size() / 2);
+    hw.write(0x1000D480, 4, 0);       // SADR
+    hw.write(0x1000D410, 4, 0x100000);  // MADR
+    hw.write(0x1000D420, 4, 4);       // QWC
+    hw.write(0x1000D400, 4, 0x101);   // from memory, STR
+    CHECK_EQ(hw.read(0x1000D400, 4) & 0x100, 0);  // at once, with the GS still busy
+    CHECK_EQ(hw.read(0x1000E010, 4) & 0x200, 0x200);  // D_STAT.CIS9
+  });
+}
+
 }  // namespace
 
 int main() {
+  test_device_poll_spends_budget();
   test_gif_stat();
   test_gif_stat_fqc();
+  test_spr_dma_does_not_wait_for_gs();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

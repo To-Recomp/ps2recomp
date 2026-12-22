@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/cpu.hpp"
+#include "ps2rt/runtime.hpp"
 
 #include <cstdio>
 
@@ -65,6 +66,7 @@ u64 Memory::slow_read(u32 addr, unsigned bytes) {
     last_unmapped = addr;
     return 0;
   }
+  if (running_budget) *running_budget -= 64;  // a device poll: let the kernel finish the device's work soon
   return hardware->read(addr & 0x1FFFFFFFu, bytes);
 }
 

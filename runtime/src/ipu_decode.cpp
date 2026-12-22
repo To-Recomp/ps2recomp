@@ -397,9 +397,10 @@ bool Ipu::cmd_idec(u32 cmd) {
 
 // BDEC: the blocks of one macroblock, without colour conversion. Intra (MBI) macroblocks have all six blocks; otherwise
 // coded_block_pattern (B-9) is read first and only the flagged blocks (bit 5 = first luma block .. bit 0 = Cr) follow. The six
-// 8x8 blocks come out as signed halfwords in coding order, Y0 Y1 Y2 Y3 Cb Cr (768 bytes), blocks that are not coded as zeros;
-// intra blocks are the IDCT result saturated to 0..255, non-intra blocks the signed residual. IPU_CTRL.CBP shows the
-// pattern. DCR resets the DC predictors; DT is accepted but the blocks are always delivered unarranged.
+// 8x8 blocks come out as signed halfwords in the layout of a macroblock (768 bytes): luma as a 16x16 raster, then Cb and Cr as 8x8
+// rasters; blocks that are not coded are zeros; intra blocks are the IDCT result saturated to 0..255, non-intra blocks the signed
+// residual. With DT (field DCT) luma blocks 0/1 hold the even lines and 2/3 the odd lines, so they are interleaved on output (as in
+// PCSX2); without it blocks 0/1 are the top half and 2/3 the bottom. IPU_CTRL.CBP shows the pattern. DCR resets the DC predictors.
 bool Ipu::cmd_bdec(u32 cmd) {
   using namespace ipu_detail;
   const Snapshot snap = snapshot();
@@ -436,10 +437,21 @@ bool Ipu::cmd_bdec(u32 cmd) {
   }
   if (!mbi) dc_reset_pending_ = true;  // a non-intra macroblock restarts DC prediction (7.2.1)
   ctrl_ = (ctrl_ & ~(0x3Fu << 8)) | (cbp << 8);
+  const bool field = (cmd >> 25) & 1;
+  s16 mb[384];
+  for (unsigned b = 0; b < 4; ++b) {
+    const unsigned col = (b & 1) * 8;
+    for (unsigned r = 0; r < 8; ++r) {
+      const unsigned line = field ? 2 * r + (b >> 1) : (b >> 1) * 8 + r;
+      std::memcpy(mb + line * 16 + col, res[b] + r * 8, 8 * sizeof(s16));
+    }
+  }
+  std::memcpy(mb + 256, res[4], 64 * sizeof(s16));
+  std::memcpy(mb + 320, res[5], 64 * sizeof(s16));
   const std::size_t at = out_.size();
-  out_.resize(at + sizeof res);
-  std::memcpy(out_.data() + at, res, sizeof res);
-  stats_.out_qwords += sizeof res / 16;
+  out_.resize(at + sizeof mb);
+  std::memcpy(out_.data() + at, mb, sizeof mb);
+  stats_.out_qwords += sizeof mb / 16;
   commit(static_cast<u64>(bitpos_ - start));
   update_start_code_flags();
   return true;

@@ -129,23 +129,26 @@ void Ipu::restore(const Snapshot& s) {
   unit_errors_ = 0;
 }
 
-// SCD: after a decoding command the stream, past the zero bits that complete the current byte, continues with 00 00 01 (a start
-// code). ECD: that start code is the sequence end code 0xB7. This is the condition the library polls to find the end of a slice,
-// a picture or the sequence; it is recomputed after every command that moves the bit position.
+// SCD / ECD, as the hardware (and PCSX2) reports them after a decoding command: when the next eight bits are zero the stream is aligned
+// to a byte and the zero bytes are skipped; if the 24 bits then found are 00 00 01 a start code follows (SCD, whatever its value,
+// the sequence end code included), any other non-zero value is an error code (ECD). Data that does not start with a zero byte sets
+// neither. The library polls them to find the end of a slice or a picture; they are recomputed after every command that moves the
+// bit position, and the bit position itself is left where it is.
 void Ipu::update_start_code_flags() {
   ctrl_ &= ~(kCtrlScd | kCtrlEcd);
-  const unsigned pad = static_cast<unsigned>((8 - (bitpos_ & 7)) & 7);
-  if (available() < static_cast<s64>(pad) + 32) return;
   const s64 save = bitpos_;
-  const bool zero_pad = peek(pad) == 0;
-  if (zero_pad) {
-    bitpos_ += pad;
-    const u32 w = peek(32);
-    bitpos_ = save;
-    if ((w >> 8) == 1) {
-      ctrl_ |= kCtrlScd;
-      if ((w & 0xFF) == 0xB7) ctrl_ |= kCtrlEcd;
+  if (available() >= 8 && peek(8) == 0) {
+    bitpos_ += (8 - (bitpos_ & 7)) & 7;
+    while (available() >= 32) {
+      const u32 w = peek(32);
+      if ((w >> 8) == 0) {
+        bitpos_ += 8;
+        continue;
+      }
+      ctrl_ |= (w >> 8) == 1 ? kCtrlScd : kCtrlEcd;
+      break;
     }
+    bitpos_ = save;
   }
 }
 

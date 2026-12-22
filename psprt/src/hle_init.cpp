@@ -8,6 +8,10 @@ void hle_init_io();
 void hle_init_display();
 void hle_init_misc();
 void hle_init_mpeg();
+void hle_init_audio();
+void hle_init_sas();
+void hle_init_atrac();
+void hle_init_extra();
 
 void hle_init_all() {
   static bool done = false;
@@ -18,6 +22,10 @@ void hle_init_all() {
   hle_init_display();
   hle_init_misc();
   hle_init_mpeg();
+  hle_init_audio();
+  hle_init_sas();
+  hle_init_atrac();
+  hle_init_extra();
 }
 
 }  // namespace psprt

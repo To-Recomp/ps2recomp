@@ -473,7 +473,7 @@ int run_intra_case(u32 ctrlw, RefParams p, int dc_diff, const std::vector<Coef>&
   ref_block(p, (128 << p.idp) + dc_diff, cs, expect);
   int worst = 0;
   for (int k = 0; k < 64; ++k) {
-    const int d = std::abs(le16s(o, static_cast<std::size_t>(k) * 2) - expect[k]);
+    const int d = std::abs(le16s(o, static_cast<std::size_t>((k / 8) * 16 + k % 8) * 2) - expect[k]);
     worst = d > worst ? d : worst;
   }
   // The five flat blocks after it: DC differential 0 keeps the predictors (luma predictor was changed by block 0).
@@ -597,8 +597,8 @@ void test_bdec_intra_black_macroblock() {
   CHECK(r.send(w.bytes()));
   const std::vector<u8> o = r.drain();
   CHECK_EQ(o.size(), 768);
-  for (std::size_t k = 0; k < 4 * 64; ++k) CHECK_EQ(le16s(o, k * 2), 0);
-  for (std::size_t k = 4 * 64; k < 6 * 64; ++k) CHECK_EQ(le16s(o, k * 2), 128);
+  for (std::size_t k = 0; k < 256; ++k) CHECK_EQ(le16s(o, k * 2), 0);
+  for (std::size_t k = 256; k < 384; ++k) CHECK_EQ(le16s(o, k * 2), 128);
 }
 
 // BDEC without MBI: coded_block_pattern selects the blocks, residuals are not offset, uncoded blocks are zero.
@@ -637,13 +637,45 @@ void test_bdec_non_intra() {
   int worst = 0;
   bool nonzero = false;
   for (int k = 0; k < 64; ++k) {
-    worst = std::max(worst, std::abs(le16s(o, static_cast<std::size_t>(k) * 2) - ea[k]));
-    worst = std::max(worst, std::abs(le16s(o, static_cast<std::size_t>(64 + k) * 2) - eb[k]));
+    worst = std::max(worst, std::abs(le16s(o, static_cast<std::size_t>((k / 8) * 16 + k % 8) * 2) - ea[k]));
+    worst = std::max(worst, std::abs(le16s(o, static_cast<std::size_t>((k / 8) * 16 + 8 + k % 8) * 2) - eb[k]));
     nonzero = nonzero || ea[k] != 0;
   }
   CHECK(worst <= 1);
   CHECK(nonzero);
-  for (std::size_t k = 128; k < 384; ++k) CHECK_EQ(le16s(o, k * 2), 0);
+  for (std::size_t k = 128; k < 384; ++k) CHECK_EQ(le16s(o, k * 2), 0);  // luma rows 8 to 15 and the chroma blocks are not coded
+}
+
+// BDEC delivers the luma as a 16x16 raster: blocks 0/1 side by side on top, 2/3 below; with DT (field DCT) blocks 0/1 are the even
+// lines and 2/3 the odd lines, interleaved. The four luma blocks are flat (28, 28, 78, 78) so the arrangement shows in the values.
+void test_bdec_luma_arrangement() {
+  for (unsigned dt = 0; dt < 2; ++dt) {
+    Rig r;
+    r.ipu.write32(kCtrl, ctrl_word(0, 0, 0, 0, 0, 1));
+    r.cmd(cmd_bclr(0));
+    r.cmd(cmd_bdec(1, 1, dt, 2));
+    Bits w;
+    put_dc(w, true, -100);  // block 0
+    w.str("10");
+    put_dc(w, true, 0);     // block 1
+    w.str("10");
+    put_dc(w, true, 50);    // block 2
+    w.str("10");
+    put_dc(w, true, 0);     // block 3
+    w.str("10");
+    put_dc(w, false, 0);
+    w.str("10");
+    put_dc(w, false, 0);
+    w.str("10");
+    CHECK(r.send(w.bytes()));
+    const std::vector<u8> o = r.drain();
+    CHECK_EQ(o.size(), 768);
+    for (std::size_t y = 0; y < 16; ++y) {
+      const int expect = (dt ? (y & 1) : (y >> 3)) ? 78 : 28;
+      for (std::size_t x = 0; x < 16; ++x) CHECK_EQ(le16s(o, (y * 16 + x) * 2), expect);
+    }
+    for (std::size_t k = 256; k < 384; ++k) CHECK_EQ(le16s(o, k * 2), 128);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------- colour conversion
@@ -945,7 +977,7 @@ void test_idec_options_and_dc_prediction() {
     if (slice_header) {
       r.cmd(cmd_fdec(0));
       CHECK((r.ctrl() & (1u << 15)) != 0);  // SCD: a start code follows
-      CHECK((r.ctrl() & (1u << 14)) == 0);  // ECD: but not the sequence end code
+      CHECK((r.ctrl() & (1u << 14)) == 0);  // ECD: it is a start code, not an error
       r.cmd(cmd_fdec(32));
       CHECK_EQ(r.data() >> 24, 0xEAu);       // macroblock 2 starts "1" (type), "110" (DC size 4), "1010" (+10)
     }
@@ -969,17 +1001,30 @@ void test_start_code_flags() {
     r.cmd(cmd_fdec(fb));
     return (r.ctrl() >> 14) & 3;  // bit 0 ECD, bit 1 SCD
   };
-  CHECK_EQ(flags(0x30, 0xB7, 12), 3);   // zero padding to the byte boundary, then 00 00 01 B7: SCD and ECD
-  CHECK_EQ(flags(0x30, 0xB3, 12), 2);   // sequence_header_code: SCD only
+  CHECK_EQ(flags(0x30, 0xB7, 12), 2);   // zero padding to the byte boundary, then 00 00 01 B7: SCD (the sequence end code is a start code)
+  CHECK_EQ(flags(0x30, 0xB3, 12), 2);   // sequence_header_code: SCD
   CHECK_EQ(flags(0x34, 0xB7, 12), 0);   // the padding bits are not zero
-  CHECK_EQ(flags(0x34, 0xB7, 16), 3);   // byte aligned at the start code
+  CHECK_EQ(flags(0x34, 0xB7, 16), 2);   // byte aligned at the start code
   CHECK_EQ(flags(0x34, 0xB7, 8), 0);
+  // After the zero padding, a non-zero value that is not 00 00 01 is an error code (ECD); extra zero bytes are skipped first
+  {
+    Rig e;
+    e.cmd(cmd_bclr(0));
+    CHECK(e.send({0x12, 0x30, 0x00, 0x00, 0x02, 0x55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+    e.cmd(cmd_fdec(12));
+    CHECK_EQ((e.ctrl() >> 14) & 3, 1);
+    Rig z;
+    z.cmd(cmd_bclr(0));
+    CHECK(z.send({0x12, 0x30, 0x00, 0x00, 0x00, 0x00, 0x01, 0xB7, 0, 0, 0, 0, 0, 0, 0, 0}));
+    z.cmd(cmd_fdec(12));
+    CHECK_EQ((z.ctrl() >> 14) & 3, 2);
+  }
   // BCLR clears both
   Rig r;
   r.cmd(cmd_bclr(0));
   CHECK(r.send({0x00, 0x00, 0x01, 0xB7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
   r.cmd(cmd_fdec(0));
-  CHECK_EQ((r.ctrl() >> 14) & 3, 3);
+  CHECK_EQ((r.ctrl() >> 14) & 3, 2);
   r.cmd(cmd_bclr(0));
   CHECK_EQ((r.ctrl() >> 14) & 3, 0);
   // IPU_TOP shows the code the library polls for
@@ -1220,6 +1265,7 @@ int main() {
   test_blocks_against_reference();
   test_idct_accuracy();
   test_bdec_non_intra();
+  test_bdec_luma_arrangement();
   test_bdec_intra_black_macroblock();
   test_csc();
   test_pack();
