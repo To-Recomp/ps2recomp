@@ -212,6 +212,7 @@ void interpret(Cpu& c, u32 entry) {
     if (c.m.quitting) throw GameQuit{};
     tick(c, 1);
     ++g_interpreted_instructions;
+    if (PSPRT_UNLIKELY(g_watch_hi != 0)) g_interp_pc = pc;
     const Insn i{rd32(c, pc)};
     if (PSPRT_UNLIKELY(g_pc_trace != nullptr)) {
       PcSnapshot s;

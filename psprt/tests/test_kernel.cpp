@@ -123,7 +123,86 @@ static void test_binding() {
   CHECK(hle_find("ThreadManForUser", "sceKernelNoSuchThing") == nullptr);
 }
 
+static void test_mutexes() {
+  Env e;
+  Thread a, b;
+  a.prio = b.prio = 32;
+  e.m.cur = &a;
+  e.put_string(0x08900000, "mutex");
+  const u32 id = e.hle("ThreadManForUser", "sceKernelCreateMutex", {0x08900000, 0x200 /* recursive */, 0, 0});
+  CHECK(id != 0 && !(id & 0x80000000u));
+  CHECK(e.hle("ThreadManForUser", "sceKernelLockMutex", {id, 1, 0}) == 0);
+  CHECK(e.hle("ThreadManForUser", "sceKernelLockMutex", {id, 1, 0}) == 0);  // recursive: the owner locks again
+  e.m.cur = &b;
+  CHECK(e.hle("ThreadManForUser", "sceKernelTryLockMutex", {id, 1}) != 0);   // owned by a
+  CHECK(e.hle("ThreadManForUser", "sceKernelUnlockMutex", {id, 1}) != 0);    // b does not own it
+  e.m.cur = &a;
+  CHECK(e.hle("ThreadManForUser", "sceKernelUnlockMutex", {id, 1}) == 0);
+  e.m.cur = &b;
+  CHECK(e.hle("ThreadManForUser", "sceKernelTryLockMutex", {id, 1}) != 0);   // still held once by a
+  e.m.cur = &a;
+  CHECK(e.hle("ThreadManForUser", "sceKernelUnlockMutex", {id, 1}) == 0);
+  e.m.cur = &b;
+  CHECK(e.hle("ThreadManForUser", "sceKernelTryLockMutex", {id, 1}) == 0);   // free now
+  CHECK(e.hle("ThreadManForUser", "sceKernelDeleteMutex", {id}) == 0);
+  CHECK(e.hle("ThreadManForUser", "sceKernelLockMutex", {id, 1, 0}) != 0);   // deleted
+  // light-weight mutex: keyed by its work area, locked at creation by a positive count
+  e.m.cur = &a;
+  CHECK(e.hle("ThreadManForUser", "sceKernelCreateLwMutex", {0x08900200, 0x08900000, 0, 1, 0}) == 0);
+  e.m.cur = &b;
+  CHECK(e.hle("ThreadManForUser", "sceKernelTryLockLwMutex", {0x08900200, 1}) != 0);
+  e.m.cur = &a;
+  CHECK(e.hle("ThreadManForUser", "sceKernelUnlockLwMutex", {0x08900200, 1}) == 0);
+  e.m.cur = &b;
+  CHECK(e.hle("ThreadManForUser", "sceKernelLockLwMutex", {0x08900200, 1, 0}) == 0);
+}
+
+static void test_vtimer_and_misc() {
+  Env e;
+  const u32 id = e.hle("ThreadManForUser", "sceKernelCreateVTimer", {0, 0});
+  e.m.clock = e.m.us_to_clock(1000);
+  e.hle("ThreadManForUser", "sceKernelGetVTimerTime", {id, 0x08900000});
+  CHECK(e.m.rd32g(0x08900000) == 0);                          // not started: no time passes
+  CHECK(e.hle("ThreadManForUser", "sceKernelStartVTimer", {id}) == 0);
+  e.m.clock += e.m.us_to_clock(250);
+  e.hle("ThreadManForUser", "sceKernelGetVTimerTime", {id, 0x08900000});
+  CHECK(e.m.rd32g(0x08900000) == 250 && e.m.rd32g(0x08900004) == 0);
+  CHECK(e.hle("ThreadManForUser", "sceKernelStopVTimer", {id}) == 1);
+  e.m.clock += e.m.us_to_clock(500);
+  e.hle("ThreadManForUser", "sceKernelGetVTimerTime", {id, 0x08900000});
+  CHECK(e.m.rd32g(0x08900000) == 250);                        // stopped
+  CHECK(e.hle("ThreadManForUser", "sceKernelGetSystemTimeWide", {}) == 1750);
+  // kernel memcpy / memset return the destination
+  e.m.wr32g(0x08900100, 0x04030201);
+  CHECK(e.hle("Kernel_Library", "sceKernelMemcpy", {0x08900200, 0x08900100, 4}) == 0x08900200 && e.m.rd32g(0x08900200) == 0x04030201);
+  CHECK(e.hle("Kernel_Library", "sceKernelMemset", {0x08900200, 0xab, 3}) == 0x08900200 && e.m.rd32g(0x08900200) == 0x04ababab);
+  CHECK(e.hle("sceUmdUser", "sceUmdCheckMedium", {}) == 1);
+}
+
+static void test_getstat() {
+  const fs::path dir = fs::temp_directory_path() / "psprt-test-stat";
+  fs::remove_all(dir);
+  fs::create_directories(dir / "PSP");
+  { std::FILE* f = std::fopen((dir / "PSP/a.bin").string().c_str(), "wb"); std::fwrite("12345", 1, 5, f); std::fclose(f); }
+  Options o;
+  o.ms_root = dir.string();
+  {
+    Env e(o);
+    e.put_string(0x08900000, "ms0:/PSP/a.bin");
+    CHECK(e.hle("IoFileMgrForUser", "sceIoGetstat", {0x08900000, 0x08900100}) == 0);
+    CHECK((e.m.rd32g(0x08900100) & 0x2000) && e.m.rd32g(0x08900108) == 5 && e.m.rd32g(0x0890010c) == 0);   // a file of 5 bytes
+    e.put_string(0x08900000, "ms0:/PSP");
+    CHECK(e.hle("IoFileMgrForUser", "sceIoGetstat", {0x08900000, 0x08900100}) == 0 && (e.m.rd32g(0x08900100) & 0x1000));
+    e.put_string(0x08900000, "ms0:/PSP/none");
+    CHECK(e.hle("IoFileMgrForUser", "sceIoGetstat", {0x08900000, 0x08900100}) == static_cast<u32>(kErrIoNoEnt));
+  }
+  fs::remove_all(dir);
+}
+
 int main() {
+  test_mutexes();
+  test_vtimer_and_misc();
+  test_getstat();
   test_semaphores();
   test_event_flags();
   test_allocator();

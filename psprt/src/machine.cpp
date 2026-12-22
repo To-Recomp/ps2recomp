@@ -20,6 +20,17 @@ Machine* g_machine = nullptr;
 std::vector<StoreRecord>* g_store_trace = nullptr;
 std::vector<PcSnapshot>* g_block_trace = nullptr;
 std::vector<PcSnapshot>* g_pc_trace = nullptr;
+u32 g_watch_lo = 0, g_watch_hi = 0;
+u32 g_interp_pc = 0;
+void watch_hit(Cpu& c, u32 addr, u32 value, unsigned size) {
+  static const u64 from = std::getenv("PSPRT_WATCH_FROM") ? std::strtoull(std::getenv("PSPRT_WATCH_FROM"), nullptr, 0) : 0;
+  if (c.m.frames_shown < from) return;
+  const u32 block = g_block_ring ? g_block_ring[(g_block_ring_pos - 1) & (kBlockRing - 1)].pc : 0;
+  std::fprintf(stderr, "psprt: watch: write%u 0x%08x = 0x%x (thread %s, frame %llu, ra=0x%08x sp=0x%08x, last block 0x%08x, interpreter pc 0x%08x)\n", size * 8, addr, value,
+               c.th ? c.th->name.c_str() : "?", static_cast<unsigned long long>(c.m.frames_shown), c.r[31], c.r[29], block, g_interp_pc);
+}
+PcSnapshot* g_block_ring = nullptr;
+u32 g_block_ring_pos = 0;
 
 Cpu::Cpu(Machine& machine)
     : m(machine), clock(&machine.clock), next_event(&machine.next_event), ram(machine.ram.data()), vram(machine.vram.data()), scratch(machine.scratch.data()) {}
@@ -39,6 +50,25 @@ u32 bus_read(Cpu& c, u32 addr, unsigned size) {
   }
   c.m.unimplemented("read of unmapped address " + std::to_string(addr));
   std::fprintf(stderr, "psprt: read%u of unmapped 0x%08x (thread %s, ra=0x%08x)\n", size * 8, addr, c.th ? c.th->name.c_str() : "?", c.r[31]);
+  if (std::getenv("PSPRT_BACKTRACE")) {  // the return addresses the guest stack holds: words that point into .text (a guess, not an unwind)
+    const ModuleDesc* mod = registered_module();
+    std::fprintf(stderr, "psprt:   stack of sp=0x%08x:", c.r[29]);
+    unsigned shown = 0;
+    for (u32 sp = c.r[29]; mod && shown < 24 && sp < c.r[29] + 0x400; sp += 4) {
+      const u32 w = c.m.rd32g(sp);
+      if ((w & 3) == 0 && w >= mod->text_lo + 8 && w < mod->text_hi) { std::fprintf(stderr, " %08x", w); ++shown; }
+    }
+    std::fputc('\n', stderr);
+    static bool dumped = false;
+    if (g_block_ring && !dumped) {  // the last blocks that ran: pc, then s0, a0, v0, ra, sp
+      dumped = true;
+      const char* dn = std::getenv("PSPRT_BLOCK_DUMP");
+      for (u32 k = std::min<u32>(kBlockRing, dn ? static_cast<u32>(std::strtoul(dn, nullptr, 0)) : 400); k > 0; --k) {
+        const PcSnapshot& s = g_block_ring[(g_block_ring_pos - k) & (kBlockRing - 1)];
+        std::fprintf(stderr, "psprt:   block %08x s0=%08x s1=%08x a0=%08x v0=%08x ra=%08x sp=%08x\n", s.pc, s.r[16], s.r[17], s.r[4], s.r[2], s.r[31], s.r[29]);
+      }
+    }
+  }
   return 0;
 }
 
@@ -232,6 +262,21 @@ int Machine::run() {
   } else if (!disc || !disc->read_file(opt.module_path, bytes)) {
     std::fprintf(stderr, "psprt: %s is not on the disc\n", opt.module_path.c_str());
     return 2;
+  } else if (opt.module_path == "PSP_GAME/SYSDIR/BOOT.BIN" && !(bytes.size() >= 4 && std::memcmp(bytes.data(), "\x7f" "ELF", 4) == 0)) {
+    // No --module: a disc whose BOOT.BIN is not a plain module (Narikiri Dungeon X: zero-filled) keeps its program in EBOOT.BIN, which is
+    // plain on the prototype and on the fan translations.
+    std::vector<u8> eboot;
+    if (disc->read_file("PSP_GAME/SYSDIR/EBOOT.BIN", eboot)) {
+      bytes = std::move(eboot);
+      opt.module_path = "PSP_GAME/SYSDIR/EBOOT.BIN";
+    }
+  }
+  if (std::getenv("PSPRT_BLOCK_RING")) g_block_ring = new PcSnapshot[kBlockRing]();
+  if (const char* w = std::getenv("PSPRT_WATCH")) {
+    char* end = nullptr;
+    const u32 lo = static_cast<u32>(std::strtoul(w, &end, 0)), len = *end == ':' ? static_cast<u32>(std::strtoul(end + 1, nullptr, 0)) : 4;
+    g_watch_lo = lo & 0x1fffffffu;
+    g_watch_hi = g_watch_lo + len;
   }
   ps2recomp::PspModule pm;
   try {

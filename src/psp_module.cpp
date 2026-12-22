@@ -148,7 +148,11 @@ PspModule load_psp_module(const std::vector<std::uint8_t>& b, std::uint32_t base
       auto is = [&](const char* want) { const std::size_t l = std::strlen(want); return avail > l && std::strncmp(n, want, l + 1) == 0; };
       if (is(".rodata.sceModuleInfo")) section_info = addr;
       else if (is(".text")) { m.text_lo = addr + m.base; m.text_hi = addr + size + m.base; }
-      else if (is(".sceStub.text")) { m.stub_lo = addr + m.base; m.stub_hi = addr + size + m.base; }
+      else if (avail > 13 && std::strncmp(n, ".sceStub.text", 13) == 0) {  // one section, or one per library (".sceStub.text.<library>"): their union
+        const std::uint32_t lo = addr + m.base, hi = addr + size + m.base;
+        m.stub_lo = m.stub_hi == 0 ? lo : std::min(m.stub_lo, lo);
+        m.stub_hi = std::max(m.stub_hi, hi);
+      }
     }
   }
 

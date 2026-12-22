@@ -12,6 +12,7 @@ void hle_init_audio();
 void hle_init_sas();
 void hle_init_atrac();
 void hle_init_extra();
+void hle_init_sdk();
 
 void hle_init_all() {
   static bool done = false;
@@ -26,6 +27,7 @@ void hle_init_all() {
   hle_init_sas();
   hle_init_atrac();
   hle_init_extra();
+  hle_init_sdk();
 }
 
 }  // namespace psprt

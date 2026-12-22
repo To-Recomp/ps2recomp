@@ -73,10 +73,23 @@ PSPRT_RD(rd32, u32, 4)
 // Debugging aid: when set, every store to main RAM is appended here (see dispatch.cpp, PSPRT_DIFF_FUNC).
 struct StoreRecord { u32 addr, value; u8 size; };
 extern std::vector<StoreRecord>* g_store_trace;
+// Debugging aid (PSPRT_WATCH=0xADDR[:LEN], PSPRT_WATCH_FROM=<frame>): reports every store to [lo, hi) of guest memory with the registers and the last block that ran.
+extern u32 g_watch_lo, g_watch_hi;
+extern u32 g_interp_pc;
+void watch_hit(Cpu& c, u32 addr, u32 value, unsigned size);
 struct PcSnapshot { u32 pc, r[32]; };
 extern std::vector<PcSnapshot>* g_block_trace;  // block entries (and registers) of generated code built with `psp-gen --trace-blocks`
 extern std::vector<PcSnapshot>* g_pc_trace;     // every instruction (and registers) the interpreter runs
+// A ring of the last 65536 block entries (PSPRT_BLOCK_RING=1, code built with `psp-gen --trace-blocks`); dumped with the first unmapped access.
+constexpr u32 kBlockRing = 65536;
+extern PcSnapshot* g_block_ring;
+extern u32 g_block_ring_pos;
 inline void trace_block(const Cpu& c, u32 pc) {
+  if (PSPRT_UNLIKELY(g_block_ring != nullptr)) {
+    PcSnapshot& s = g_block_ring[g_block_ring_pos++ & (kBlockRing - 1)];
+    s.pc = pc;
+    std::memcpy(s.r, c.r, sizeof s.r);
+  }
   if (PSPRT_UNLIKELY(g_block_trace != nullptr)) {
     PcSnapshot s;
     s.pc = pc;
@@ -90,6 +103,7 @@ inline void trace_block(const Cpu& c, u32 pc) {
     const u32 p = detail::phys(a);                                                                         \
     if (PSPRT_LIKELY(p - kRamBase < kRamSize)) {                                                    \
       if (PSPRT_UNLIKELY(g_store_trace != nullptr)) g_store_trace->push_back({a, static_cast<u32>(v), SIZE}); \
+      if (PSPRT_UNLIKELY(g_watch_hi != 0) && p - g_watch_lo < g_watch_hi - g_watch_lo) watch_hit(c, a, static_cast<u32>(v), SIZE); \
       detail::store<T>(c.ram + (p - kRamBase), v);                                                         \
       return;                                                                                              \
     }                                                                                                      \
