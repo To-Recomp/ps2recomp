@@ -23,9 +23,25 @@ struct GenOptions {
   bool dispatch_calls = false;
   // PS1 only: every basic block reports its address to ps1rt::trace_block() (PS1RT_DIFF_FUNC compares it with the interpreter).
   bool trace_blocks = false;
+  // Names of functions by entry address (a table the player made, see read_name_table): each generated function gets a `// name` comment line above it.
+  // Comments only: function names, symbols and behaviour of the generated code do not change.
+  std::map<std::uint32_t, std::string> names;
   // Main program only: sources of the overlays' libraries to add to CMakeLists.txt and their namespaces, registered by register_<ns>().
   std::vector<std::string> overlay_sources, overlay_namespaces;
 };
+
+// Function names by entry address: those of the program, and those of each PS1 overlay (whose code reuses the program's addresses).
+struct NameTable {
+  std::map<std::uint32_t, std::string> program;
+  std::map<std::string, std::map<std::uint32_t, std::string>> overlays;
+};
+
+// Reads `ADDRESS<TAB>NAME[<TAB>more]` lines (ADDRESS in hex, with or without 0x, or OVERLAY:ADDRESS for the code of a PS1 overlay; `#` starts a
+// comment; a first column that is not an address, such as a header line, is skipped). Throws ps2recomp::Error when the file cannot be read.
+NameTable read_name_table(const std::string& path);
+
+// `// name` line for a function, empty when the table has none.
+std::string name_comment(const GenOptions& o, std::uint32_t entry);
 
 struct GenFile {
   std::string name;  // relative path, '/' separated

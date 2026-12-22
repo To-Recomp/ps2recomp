@@ -2,11 +2,14 @@
 // Allegrex decoder and PSP module loader. Synthetic words and a synthetic PRX built in memory; no game data.
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "ps2recomp/allegrex.hpp"
 #include "ps2recomp/analysis.hpp"
+#include "ps2recomp/codegen.hpp"
 #include "ps2recomp/psp_module.hpp"
 
 using namespace ps2recomp;
@@ -257,7 +260,35 @@ static void test_analysis_on_module() {
   CHECK(a.functions.count(0x08804010u) == 1);  // module_start
 }
 
+static void test_name_table() {
+  const auto path = std::filesystem::temp_directory_path() / "ps2recomp_names_test.tsv";
+  {
+    std::ofstream o(path, std::ios::binary);
+    o << "psp_address\tswitch_symbol\tconfidence\tpsp_function\n"  // a header line is skipped
+      << "0x0880c450\tmap_draw\tcertain\tf_0880c450\n"
+      << "08812000\tfm_event_menu\n"
+      << "# comment\n"
+      << "0x08813000\t\n"  // no name
+      << "0x08814000\tinit_movie\r\n"
+      << "field_base:8011e5a0\tev05_main\n";
+  }
+  const auto table = read_name_table(path.string());
+  std::filesystem::remove(path);
+  const auto& t = table.program;
+  CHECK(t.size() == 3);
+  CHECK(table.overlays.at("field_base").at(0x8011e5a0u) == "ev05_main");
+  CHECK(t.at(0x0880c450u) == "map_draw");  // the other columns are ignored
+  CHECK(t.at(0x08812000u) == "fm_event_menu");
+  CHECK(t.at(0x08814000u) == "init_movie");  // CR dropped
+  GenOptions o;
+  o.names = t;
+  CHECK(name_comment(o, 0x08812000u) == "// fm_event_menu\n");
+  CHECK(name_comment(o, 0x08999999u).empty());
+  CHECK_THROWS(read_name_table("/no/such/names.tsv"));
+}
+
 int main() {
+  test_name_table();
   test_integer_and_extensions();
   test_flow();
   test_fpu();

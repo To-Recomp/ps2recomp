@@ -5,6 +5,7 @@
 // The second form reads the module named in the config from the player's UMD image. Config lines (`#` starts a comment):
 //   module PATH              the plain PRX / ELF on the disc (e.g. PSP_GAME/SYSDIR/BOOT.BIN); never an encrypted ~PSP file
 //   base 0xADDR              where the relocatable module is placed (default 0x08804000, where the kernel puts the first user module)
+// --names FILE adds a `// name` comment above each listed function: lines `ADDRESS<TAB>NAME` (hex address, as tools/match_names.py writes them).
 // <out-dir>/CMakeLists.txt defines the static library `<ns>_recomp` (default namespace "game") that links psprt.
 #include <cstdint>
 #include <cstdio>
@@ -49,7 +50,7 @@ void write_if_changed(const std::filesystem::path& p, const std::string& text) {
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fputs("usage: psp-gen <module.prx> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--trace-blocks] [--base 0xADDR]\n"
+      std::fputs("usage: psp-gen <module.prx> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--trace-blocks] [--base 0xADDR] [--names FILE]\n"
                  "       psp-gen - <out-dir> --iso GAME.iso --config GAME.cfg\n", stderr);
       return 2;
     }
@@ -66,6 +67,7 @@ int main(int argc, char** argv) {
       else if (a == "--base" && i + 1 < argc) base = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
       else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
+      else if (a == "--names" && i + 1 < argc) opt.names = read_name_table(argv[++i]).program;
       else {
         std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
         return 2;

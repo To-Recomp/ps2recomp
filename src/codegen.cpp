@@ -10,6 +10,7 @@
 #include <sstream>
 
 #include "ps2recomp/r5900.hpp"
+#include <fstream>
 
 namespace ps2recomp {
 
@@ -1057,6 +1058,47 @@ std::vector<GenFile> generate(const Elf& elf, const Analysis& analysis, const Ge
   }
   if (stats_out) *stats_out = stats;
   return files;
+}
+
+}  // namespace ps2recomp
+
+namespace ps2recomp {
+
+NameTable read_name_table(const std::string& path) {
+  std::ifstream in(path);
+  if (!in) throw Error("cannot read " + path);
+  NameTable out;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+    std::vector<std::string> col;
+    std::size_t pos = 0;
+    while (pos <= line.size()) {
+      const auto tab = line.find('\t', pos);
+      col.push_back(line.substr(pos, tab == std::string::npos ? std::string::npos : tab - pos));
+      if (tab == std::string::npos) break;
+      pos = tab + 1;
+    }
+    if (col.size() < 2 || col[1].empty()) continue;
+    char* end = nullptr;
+    std::string a = col[0], overlay;
+    if (const auto colon = a.find(':'); colon != std::string::npos) {
+      overlay = a.substr(0, colon);
+      a = a.substr(colon + 1);
+    }
+    const unsigned long v = std::strtoul(a.c_str(), &end, 16);
+    if (a.empty() || *end != '\0') continue;
+    std::string name;
+    for (char ch : col[1])
+      if (ch != '\r' && ch != '\n') name += ch;  // a name is one line of a comment
+    (overlay.empty() ? out.program : out.overlays[overlay])[static_cast<std::uint32_t>(v)] = name;
+  }
+  return out;
+}
+
+std::string name_comment(const GenOptions& o, std::uint32_t entry) {
+  const auto it = o.names.find(entry);
+  return it == o.names.end() ? std::string() : "// " + it->second + "\n";
 }
 
 }  // namespace ps2recomp
