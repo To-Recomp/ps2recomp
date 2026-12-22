@@ -3,7 +3,9 @@
 //   ps2-memcard format FILE     erase the card and write an empty PS2 file system
 //   ps2-memcard ls FILE [DIR]   list a directory (default: the root)
 //   ps2-memcard free FILE       free clusters
+//   ps2-memcard fill FILE N     leave N free clusters: writes a file FILLER into the root (to test a program's "not enough space" path)
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -12,7 +14,7 @@
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fputs("usage: ps2-memcard format FILE | ls FILE [DIR] | free FILE\n", stderr);
+    std::fputs("usage: ps2-memcard format FILE | ls FILE [DIR] | free FILE | fill FILE FREE_CLUSTERS\n", stderr);
     return 2;
   }
   const std::string cmd = argv[1];
@@ -34,6 +36,25 @@ int main(int argc, char** argv) {
     }
     std::printf("%d free clusters\n", card.free_clusters(0, 0));
     return 0;
+  }
+  if (cmd == "fill") {
+    if (argc < 4 || card.detect(0, 0) != 0) {
+      std::fputs("fill needs a formatted card and the number of clusters to leave free\n", stderr);
+      return 1;
+    }
+    const int keep = std::atoi(argv[3]);
+    const int fd = card.open(0, 0, "/FILLER", ps2rt::MemCard::kCreateFile | ps2rt::MemCard::kWriteable | ps2rt::MemCard::kReadable);
+    if (fd < 0) {
+      std::fprintf(stderr, "cannot create FILLER (%d)\n", fd);
+      return 1;
+    }
+    const std::vector<char> block(ps2rt::MemCard::kClusterSize, 0x5A);
+    while (card.free_clusters(0, 0) > keep) {
+      if (card.write(fd, block.data(), static_cast<int>(block.size())) != static_cast<int>(block.size())) break;
+    }
+    card.close(fd);
+    std::printf("%d free clusters\n", card.free_clusters(0, 0));
+    return card.free_clusters(0, 0) == keep ? 0 : 1;
   }
   if (cmd == "ls") {
     if (card.detect(0, 0) != 0) {

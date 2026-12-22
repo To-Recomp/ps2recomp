@@ -445,6 +445,63 @@ struct Mc {
   u32 entry_size_at(int i) { return m.rd<u32>(kTable + 64u * static_cast<u32>(i) + 16); }
 };
 
+// The sequence a game of the Tales series runs for one save slot (seen in Tales of the Abyss, US): make the save directory, then for each
+// of its files create, write, flush, close; a second save into the same slot deletes the files and the directory and writes them again.
+// The card keeps exactly the same clusters in use after the second save, and a new process (a new attach) reads the files back.
+void test_save_slot_cycle() {
+  std::remove(kImage);
+  struct File { const char* name; std::size_t size; unsigned mul; };
+  const File files[] = {{"SAVE_000", 49096, 7}, {"game.ico", 20304, 11}, {"icon.sys", 964, 13}};
+  const auto save = [&](MemCard& mc, unsigned salt) {
+    CHECK(mc.open(0, 0, "/BASLUS-21386_SLOT", MemCard::kCreateDir) == 0);
+    for (const File& f : files) {
+      const int fd = mc.open(0, 0, std::string("/BASLUS-21386_SLOT/") + f.name, MemCard::kCreateFile | MemCard::kWriteable | MemCard::kReadable);
+      CHECK(fd >= 0);
+      const auto data = pattern(f.size, f.mul + salt);
+      CHECK(mc.write(fd, data.data(), static_cast<int>(data.size())) == static_cast<int>(data.size()));
+      CHECK(mc.flush(fd) == 0);
+      CHECK(mc.close(fd) == 0);
+    }
+  };
+  const auto check_back = [&](MemCard& mc, unsigned salt) {
+    for (const File& f : files) {
+      const int fd = mc.open(0, 0, std::string("/BASLUS-21386_SLOT/") + f.name, MemCard::kReadable);
+      CHECK(fd >= 0);
+      std::vector<std::uint8_t> back(f.size);
+      CHECK(mc.read(fd, back.data(), static_cast<int>(back.size())) == static_cast<int>(back.size()));
+      CHECK(back == pattern(f.size, f.mul + salt));
+      mc.close(fd);
+    }
+  };
+  int free_after_first = 0;
+  {
+    MemCard mc;
+    CHECK(mc.attach(kImage));
+    mc.detect(0, 0);
+    CHECK(mc.format(0, 0) == 0);
+    save(mc, 0);
+    free_after_first = mc.free_clusters(0, 0);
+    // the root grows by a cluster for its third entry (1), the directory takes 3 (five entries), the files 48 + 20 + 1
+    CHECK(free_after_first == kFreeAtFormat - (1 + 3 + 48 + 20 + 1));
+  }
+  {
+    MemCard mc;  // a new process on the same image
+    CHECK(mc.attach(kImage));
+    CHECK(mc.detect(0, 0) == MemCard::kChangedCard);
+    CHECK(mc.free_clusters(0, 0) == free_after_first);
+    check_back(mc, 0);
+    std::vector<MemCard::DirEntry> list;
+    CHECK(mc.get_dir(0, 0, "/BASLUS-21386_SLOT/*", 0, 16, list) == 5);
+    for (const File& f : files) CHECK(mc.remove(0, 0, std::string("/BASLUS-21386_SLOT/") + f.name) == 0);
+    CHECK(mc.remove(0, 0, "/BASLUS-21386_SLOT") == 0);
+    CHECK(mc.free_clusters(0, 0) == kFreeAtFormat - 1);  // the root directory keeps the cluster it grew by (as mcman does)
+    save(mc, 1);
+    CHECK(mc.free_clusters(0, 0) == free_after_first);
+    check_back(mc, 1);
+  }
+  std::remove(kImage);
+}
+
 void test_rpc(bool first_run) {
   Memory mem;
   VirtualClock clock;
@@ -650,6 +707,7 @@ int main() {
   test_files_and_dirs();
   test_set_file_info_and_slots();
   test_full_device_and_growth();
+  test_save_slot_cycle();
   std::remove(kImage);
   test_rpc_no_card();
   test_rpc(true);   // formats and fills a card
