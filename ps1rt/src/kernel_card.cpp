@@ -22,6 +22,7 @@ namespace {
 
 constexpr u32 kCardBytes = 128 * 1024, kFrame = 128, kBlock = 0x2000;
 constexpr u64 kCardLatency = kCyclesPerFrame60;  // the BIOS handles one sector per video frame at best
+constexpr u64 kCardFormatLatency = 240 * kCyclesPerFrame60;  // a format of the whole card takes about four seconds
 
 enum Errno : u32 { kErrNotFound = 2, kErrBadHandle = 9, kErrGeneral = 0x10, kErrExists = 0x11, kErrOtherDevice = 0x12, kErrNoDevice = 0x13,
                    kErrAlign = 0x16, kErrNoHandle = 0x18, kErrNoBlocks = 0x1c };
@@ -199,6 +200,10 @@ void KernelState::card_issue(Cpu& c, unsigned kind, u32 port, u32 sector, u32 ad
 
 void KernelState::card_complete(Cpu& c, const CardOp& op) {
   const unsigned slot = op.slot;
+  if (op.kind == 7) {  // format finished: the sector writes of the BIOS's own format signal the hardware events a game has open
+    ev_deliver(c, kev::kClassCard, op.addr);
+    return;
+  }
   if (op.kind == 5 || op.kind == 6) {  // asynchronous file read/write finished (the data was moved when the call was made)
     const u32 spec = op.kind == 5 ? kev::kSpecOk : kev::kSpecError;
     ev_deliver(c, op.sector, spec);  // "card file handle (x = fd)"
@@ -522,15 +527,27 @@ void card_format(KernelState& k, Cpu& c) {
   const u32 port = rd32(c, fcb + 4);
   const unsigned slot = (port >> 4) & 1;
   u8* img = (port & 0xf) ? nullptr : k.card_image(slot);
+  // The retail format writes every sector of the card through the card interrupt, which signals the hardware events (class F0000011) as
+  // each completes; a game that formats and then waits for EvSpIOE / EvSpTIMOUT (Tales of Phantasia does) hangs when none arrives. The
+  // data is in place at once, the event follows after the time the BIOS needs for the card (a few seconds).
+  CardOp op;
+  op.kind = 7;
+  op.slot = slot;
   if (!img) {
     wr32(c, fcb + 0x18, kErrGeneral);
     c.r[2] = 0;
+    op.due = c.cycles + kCardLatency;
+    op.addr = kev::kSpecTimeout;
+    k.card_ops.push_back(op);
     return;
   }
   format_card(img);
   k.card_dirty(slot);
   k.card_new[slot] = false;
   c.r[2] = 1;
+  op.due = c.cycles + kCardFormatLatency;
+  op.addr = kev::kSpecOk;
+  k.card_ops.push_back(op);
 }
 
 // Generic file functions: resolve device and handle, then call the device function through its DCB entry.

@@ -24,6 +24,7 @@ namespace ps1rt {
 //   --pc-hist FRAME:COUNT:PATH   count how often the interpreter ran each address during COUNT frames from FRAME and write "address count"
 //                             lines to PATH (interpreted code only; PS1RT_INTERP_RANGE=0xLO-0xHI makes a range of the generated code interpreted)
 //   --shot-at FRAME:PATH      write the picture of frame FRAME as PNG; repeatable
+//   --dump-ram-at FRAME:PATH  write the 2 MiB of main RAM at frame FRAME; repeatable (diff two of them to find what a menu or a flag reads)
 //   --realtime                pace to 60 frames per second (always on with a window)
 //   --trace                   print the interrupt controller and CPU state once per frame to stderr
 //   --peek ADDR[:WORDS]       print WORDS words of memory at ADDR once per frame (repeatable)

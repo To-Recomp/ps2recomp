@@ -41,64 +41,85 @@ void sync_window(Cpu& c) {
 }
 
 // The game flushes the instruction cache about once a frame, and an overlay is recognised by hashing its code (hundreds of kilobytes for
-// all of them): so the bytes the overlays' code ranges cover are kept as they were at the last identification, and nothing is hashed
-// again while they have not changed.
+// all of them). The bytes the overlays' code ranges cover are therefore kept as they were at the last identification: an overlay is hashed
+// again only when a byte of one of its ranges differs from the copy, the others keep the verdict they had. A game that writes data into the
+// windows (Tales of Phantasia's field does, every frame) then costs the hash of the overlays around the changed bytes, not of all of them.
 struct Watched {
   std::vector<CodeRange> ranges;  // merged, sorted: the union of every overlay's code ranges
   std::vector<u8> bytes;          // RAM in those ranges at the last identification (empty: none yet)
 };
 Watched g_watched;
+std::vector<char> g_member;  // per overlay: its code was in RAM at the last identification
+constexpr u32 kChunk = 64;
 
-bool unchanged_since_last_identification(Cpu& c) {
-  if (g_watched.bytes.empty()) return false;
-  std::size_t at = 0;
-  for (const CodeRange& r : g_watched.ranges) {
-    const u32 lo = r.begin & 0x1fffff, n = r.end - r.begin;
-    if (std::memcmp(c.m.ram.data() + lo, g_watched.bytes.data() + at, n) != 0) return false;
-    at += n;
+void watch_ranges(Cpu& c) {
+  if (!g_watched.ranges.empty()) return;
+  std::vector<CodeRange> all;
+  for (const Overlay& o : overlays())
+    for (std::size_t k = 0; k < o.desc.nranges; ++k)
+      if ((o.desc.ranges[k].begin & 0x1fffff) + (o.desc.ranges[k].end - o.desc.ranges[k].begin) <= c.m.ram.size()) all.push_back(o.desc.ranges[k]);
+  std::sort(all.begin(), all.end(), [](const CodeRange& a, const CodeRange& b) { return a.begin < b.begin; });
+  for (const CodeRange& r : all) {
+    if (!g_watched.ranges.empty() && r.begin <= g_watched.ranges.back().end) g_watched.ranges.back().end = std::max(g_watched.ranges.back().end, r.end);
+    else g_watched.ranges.push_back(r);
   }
-  return true;
 }
 
-void remember_watched(Cpu& c) {
-  if (g_watched.ranges.empty()) {
-    std::vector<CodeRange> all;
-    for (const Overlay& o : overlays())
-      for (std::size_t k = 0; k < o.desc.nranges; ++k)
-        if ((o.desc.ranges[k].begin & 0x1fffff) + (o.desc.ranges[k].end - o.desc.ranges[k].begin) <= c.m.ram.size()) all.push_back(o.desc.ranges[k]);
-    std::sort(all.begin(), all.end(), [](const CodeRange& a, const CodeRange& b) { return a.begin < b.begin; });
-    for (const CodeRange& r : all) {
-      if (!g_watched.ranges.empty() && r.begin <= g_watched.ranges.back().end) g_watched.ranges.back().end = std::max(g_watched.ranges.back().end, r.end);
-      else g_watched.ranges.push_back(r);
-    }
+bool overlay_hash_matches(const Cpu& c, const OverlayDesc& d) {
+  u64 h = 0xcbf29ce484222325ull;
+  for (std::size_t k = 0; k < d.nranges; ++k) {
+    const u32 lo = d.ranges[k].begin & 0x1fffff, n = d.ranges[k].end - d.ranges[k].begin;
+    if (lo + n > c.m.ram.size()) return false;
+    for (u32 j = 0; j < n; ++j) h = (h ^ c.m.ram[lo + j]) * 0x100000001b3ull;
   }
-  g_watched.bytes.clear();
-  for (const CodeRange& r : g_watched.ranges) {
-    const u32 lo = r.begin & 0x1fffff;
-    g_watched.bytes.insert(g_watched.bytes.end(), c.m.ram.begin() + lo, c.m.ram.begin() + lo + (r.end - r.begin));
-  }
+  return h == d.hash;
 }
 
 void identify(Cpu& c) {
-  if (unchanged_since_last_identification(c)) {
-    c.ovl_dirty = false;
-    return;
-  }
   static const bool trace = std::getenv("PS1RT_TRACE_OVERLAY") != nullptr;  // debugging aid: the overlays recognised in RAM, at every FlushCache or DMA into their window
-  g_active.clear();
+  // RAM offsets [first, second) that differ from the copy; the copy is brought up to date on the way. `everything`: no copy yet.
+  std::vector<std::pair<u32, u32>> changed;
+  const bool everything = g_watched.bytes.empty();
+  watch_ranges(c);
+  if (everything) {
+    for (const CodeRange& r : g_watched.ranges) {
+      const u32 lo = r.begin & 0x1fffff;
+      g_watched.bytes.insert(g_watched.bytes.end(), c.m.ram.begin() + lo, c.m.ram.begin() + lo + (r.end - r.begin));
+    }
+    g_member.assign(overlays().size(), 0);
+  } else {
+    std::size_t at = 0;
+    for (const CodeRange& r : g_watched.ranges) {
+      const u32 lo = r.begin & 0x1fffff, n = r.end - r.begin;
+      for (u32 j = 0; j < n; j += kChunk) {
+        const u32 m = std::min(kChunk, n - j);
+        if (std::memcmp(c.m.ram.data() + lo + j, g_watched.bytes.data() + at + j, m) == 0) continue;
+        std::memcpy(g_watched.bytes.data() + at + j, c.m.ram.data() + lo + j, m);
+        if (!changed.empty() && changed.back().second == lo + j) changed.back().second = lo + j + m;
+        else changed.emplace_back(lo + j, lo + j + m);
+      }
+      at += n;
+    }
+    if (changed.empty()) {
+      c.ovl_dirty = false;
+      return;
+    }
+  }
   for (std::size_t i = 0; i < overlays().size(); ++i) {
     const OverlayDesc& d = overlays()[i].desc;
-    u64 h = 0xcbf29ce484222325ull;
-    bool inside = true;
-    for (std::size_t k = 0; k < d.nranges && inside; ++k) {
-      const u32 lo = d.ranges[k].begin & 0x1fffff, n = d.ranges[k].end - d.ranges[k].begin;
-      inside = lo + n <= c.m.ram.size();
-      for (u32 j = 0; inside && j < n; ++j) h = (h ^ c.m.ram[lo + j]) * 0x100000001b3ull;
+    bool touched = everything;
+    for (std::size_t k = 0; k < d.nranges && !touched; ++k) {
+      const u32 lo = d.ranges[k].begin & 0x1fffff, hi = lo + (d.ranges[k].end - d.ranges[k].begin);
+      const auto it = std::upper_bound(changed.begin(), changed.end(), lo, [](u32 v, const std::pair<u32, u32>& e) { return v < e.second; });
+      touched = it != changed.end() && it->first < hi;
     }
-    if (inside && h == d.hash) g_active.push_back(i);
-    if (trace && inside && h == d.hash) std::fprintf(stderr, "[overlay] %s is in RAM (cycle %llu)\n", d.name, static_cast<unsigned long long>(c.cycles));
+    if (!touched) continue;
+    g_member[i] = overlay_hash_matches(c, d);
+    if (trace && g_member[i]) std::fprintf(stderr, "[overlay] %s is in RAM (cycle %llu)\n", d.name, static_cast<unsigned long long>(c.cycles));
   }
-  remember_watched(c);
+  g_active.clear();
+  for (std::size_t i = 0; i < g_member.size(); ++i)
+    if (g_member[i]) g_active.push_back(i);
   c.ovl_dirty = false;
 }
 
