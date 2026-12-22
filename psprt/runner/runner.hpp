@@ -16,6 +16,8 @@ namespace psprt {
 //   --dump-ram PATH           write the RAM at the end
 //   --press FRAME:BUTTONS:HOLD   hold BUTTONS (names joined by '+': select start up right down left l r triangle circle cross square) for HOLD
 //                             frames from frame FRAME; repeatable
+//   --poke FRAME:ADDR:HEXBYTES   write the bytes (e.g. 0000 for a halfword 0) at guest address ADDR (0x08... hex) when frame FRAME starts
+//                             (test aid: cheats, forced game states); repeatable
 //   --alias FROM=TO           serve the disc file TO whenever the game names a path ending in FROM (test aid, e.g. FROM=movie/op.pmf
 //                             TO=PSP_GAME/USRDIR/movie/09.pmf); repeatable
 //   --hash-log                print "<frame> <hash>" of every displayed frame (differential checks)
