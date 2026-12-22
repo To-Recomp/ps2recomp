@@ -9,6 +9,7 @@
 #include "ps2rt/hardware.hpp"
 #include "ps2rt/iop.hpp"
 #include "ps2rt/kernel.hpp"
+#include "ps2rt/runtime.hpp"
 #include "ps2rt/vif.hpp"
 
 using namespace ps2rt;
@@ -102,9 +103,36 @@ void test_gif_stat_fqc() {
   });
 }
 
+// A program that polls a device register for a completion must reach the kernel (which finishes the device's work) within a few
+// polls: each read of a device register spends 64 of the 4096 backward branches the running thread has before it yields, and a read
+// of RAM spends none.
+void test_device_poll_spends_budget() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  int budget = 4096;
+  running_budget = &budget;
+  (void)mem.rd<u32>(0x10003020);  // GIF_STAT
+  CHECK_EQ(budget, 4096 - 64);
+  (void)mem.rd<u32>(0x10003020);
+  CHECK_EQ(budget, 4096 - 128);
+  (void)mem.rd<u32>(0x00100000);  // RAM
+  CHECK_EQ(budget, 4096 - 128);
+  running_budget = nullptr;
+}
+
 }  // namespace
 
 int main() {
+  test_device_poll_spends_budget();
   test_gif_stat();
   test_gif_stat_fqc();
   if (g_failures) {

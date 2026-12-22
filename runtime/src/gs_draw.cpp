@@ -479,6 +479,36 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb, int mode) {
       wu = fu0 & 15;
       iu0 = fu0 >> 4;
     }
+    // A scaled blit (the movie picture, effects at another resolution): the texel column and filter weight of every pixel column are
+    // the same on every row, so they are computed once, and each row of texels is read once for all the pixel rows that use it.
+    const bool lin = d.mag_lin;
+    std::vector<int> col_u, col_w;
+    int scaled_u0 = 0, scaled_cols = 0;
+    bool scaled = false;
+    if (!unit) {
+      const std::size_t n = static_cast<std::size_t>(ix1 - ix0 + 1);
+      col_u.resize(n);
+      if (lin) col_w.resize(n);
+      int lo = INT32_MAX, hi = INT32_MIN;
+      for (std::size_t i = 0; i < n; ++i) {
+        const double tu = ((static_cast<double>(ix0 + static_cast<i64>(i)) + 0.5) - X0) * rw;
+        const double u = u0 + (u1 - u0) * tu;
+        int ui;
+        if (lin) {
+          const int fu = ifloor(u * 16.0) - 8;
+          ui = fu >> 4;
+          col_w[i] = fu & 15;
+        } else {
+          ui = ifloor(u);
+        }
+        col_u[i] = ui;
+        lo = std::min(lo, ui);
+        hi = std::max(hi, lin ? ui + 1 : ui);
+      }
+      scaled_u0 = lo;
+      scaled_cols = hi - lo + 1;
+      scaled = scaled_cols > 0 && scaled_cols <= 4096;
+    }
     // Rows are independent, so a big sprite is split between threads, unless the texture and the frame share memory (a copy of the
     // picture onto itself must see the rows in drawing order).
     const std::int64_t tex_lo = static_cast<std::int64_t>(d.tbp) * 256, tex_hi = tex_lo + static_cast<std::int64_t>(d.tbw) * 64 * d.th * 4;
@@ -488,32 +518,44 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb, int mode) {
       thread_local std::vector<u32> rows[2];
       int have_row = INT32_MIN, cur = 0;
       // The texels iu0 .. iu0+cols-1 of row v. Plain 32-bit textures that lie inside their size skip the wrapping and format switches.
-      const bool inside = d.tpsm == gsmem::kCT32 && iu0 >= 0 && iu0 + cols <= d.tw;
+      const bool cached = unit || scaled;
+      const int row_u0 = unit ? iu0 : scaled_u0, row_cols = unit ? cols : scaled_cols;
+      const bool inside = d.tpsm == gsmem::kCT32 && row_u0 >= 0 && row_u0 + row_cols <= d.tw;
       const auto fetch_row = [&](std::vector<u32>& out, int v) {
         if (inside && v >= 0 && v < d.th) {
-          for (int i = 0; i < cols; ++i) out[static_cast<std::size_t>(i)] = rd32(vram + static_cast<std::size_t>(gsmem::index_of(*d.tfmt, d.tbp, d.tbw, static_cast<u32>(iu0 + i), static_cast<u32>(v))) * 4);
+          for (int i = 0; i < row_cols; ++i) out[static_cast<std::size_t>(i)] = rd32(vram + static_cast<std::size_t>(gsmem::index_of(*d.tfmt, d.tbp, d.tbw, static_cast<u32>(row_u0 + i), static_cast<u32>(v))) * 4);
         } else {
-          for (int i = 0; i < cols; ++i) out[static_cast<std::size_t>(i)] = tex_fetch(d, iu0 + i, v);
+          for (int i = 0; i < row_cols; ++i) out[static_cast<std::size_t>(i)] = tex_fetch(d, row_u0 + i, v);
         }
       };
-      if (unit) {
-        rows[0].resize(static_cast<std::size_t>(cols));
-        rows[1].resize(static_cast<std::size_t>(cols));
+      if (cached) {
+        rows[0].resize(static_cast<std::size_t>(row_cols));
+        rows[1].resize(static_cast<std::size_t>(row_cols));
       }
       for (i64 y = ya; y < yb; ++y) {
         const double tv = ((static_cast<double>(y) + 0.5) - Y0) * rh;
         int wv = 0;
-        if (unit) {
-          const int fv = ifloor((v0 + (static_cast<double>(y) + 0.5 - Y0)) * 16.0) - 8;
-          wv = fv & 15;
-          const int iv = fv >> 4;
-          if (have_row == iv - 1) {
+        if (cached) {
+          int iv;
+          if (unit) {
+            const int fv = ifloor((v0 + (static_cast<double>(y) + 0.5 - Y0)) * 16.0) - 8;
+            wv = fv & 15;
+            iv = fv >> 4;
+          } else if (d.mag_lin) {
+            const int fv = ifloor((v0 + (v1 - v0) * tv) * 16.0) - 8;
+            wv = fv & 15;
+            iv = fv >> 4;
+          } else {
+            iv = ifloor(v0 + (v1 - v0) * tv);
+          }
+          const bool two = unit || d.mag_lin;  // the filter reads the row below as well
+          if (two && have_row == iv - 1) {
             cur ^= 1;  // the lower row of the previous pixel row is the upper row of this one
           } else if (have_row != iv) {
             fetch_row(rows[cur], iv);
           }
           if (have_row != iv) {
-            fetch_row(rows[cur ^ 1], iv + 1);
+            if (two) fetch_row(rows[cur ^ 1], iv + 1);
             have_row = iv;
           }
         }
@@ -525,15 +567,19 @@ void Impl::draw_sprite(const Draw& d, const Vtx& va, const Vtx& vb, int mode) {
             if (!(d.ztst == 2 ? base.z >= zold : base.z > zold)) continue;
           }
           u32 t;
-          if (unit) {
+          if (unit || (scaled && lin)) {
             const std::size_t i = static_cast<std::size_t>(x - ix0);
-            const u32 c00 = rows[cur][i], c10 = rows[cur][i + 1], c01 = rows[cur ^ 1][i], c11 = rows[cur ^ 1][i + 1];
+            const std::size_t k = unit ? i : static_cast<std::size_t>(col_u[i] - scaled_u0);
+            const int pwu = unit ? wu : col_w[i];
+            const u32 c00 = rows[cur][k], c10 = rows[cur][k + 1], c01 = rows[cur ^ 1][k], c11 = rows[cur ^ 1][k + 1];
             t = 0;
             for (int sh = 0; sh < 32; sh += 8) {
-              const int top = static_cast<int>((c00 >> sh) & 0xFF) * (16 - wu) + static_cast<int>((c10 >> sh) & 0xFF) * wu;
-              const int bot = static_cast<int>((c01 >> sh) & 0xFF) * (16 - wu) + static_cast<int>((c11 >> sh) & 0xFF) * wu;
+              const int top = static_cast<int>((c00 >> sh) & 0xFF) * (16 - pwu) + static_cast<int>((c10 >> sh) & 0xFF) * pwu;
+              const int bot = static_cast<int>((c01 >> sh) & 0xFF) * (16 - pwu) + static_cast<int>((c11 >> sh) & 0xFF) * pwu;
               t |= static_cast<u32>((top * (16 - wv) + bot * wv) >> 8) << sh;
             }
+          } else if (scaled) {
+            t = rows[cur][static_cast<std::size_t>(col_u[static_cast<std::size_t>(x - ix0)] - scaled_u0)];
           } else {
             const double tu = ((static_cast<double>(x) + 0.5) - X0) * rw;
             t = tex_sample(d, u0 + (u1 - u0) * tu, v0 + (v1 - v0) * tv, d.mag_lin);

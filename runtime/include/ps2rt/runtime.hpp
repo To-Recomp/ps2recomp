@@ -77,6 +77,10 @@ inline void do_syscall(Cpu& c, u32 pc) {
   hooks().syscall(c, pc);
 }
 void preempt_slow(Cpu& c);
+// The budget counter of the thread that is running (set whenever it reaches the kernel). A read of a device register spends part of
+// it: a program that polls a register for a completion must give the kernel, which finishes the device's work, a chance within a
+// few polls rather than after thousands.
+extern thread_local int* running_budget;
 // Called on every backward branch and function entry: a counter, and the kernel on the rare overflow.
 inline void poll(Cpu& c) {
   if (--c.budget < 0) preempt_slow(c);
