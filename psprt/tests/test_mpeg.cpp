@@ -423,8 +423,9 @@ void test_hle() {
       CHECK(rd(c, ring + 12) == kPackets - (rd(c, ring + 8) - rd(c, ring + 4)));
     }
     if (hle(c, "sceMpegGetAvcAu", handle, vid, au_v, attr) == 0) {
-      CHECK(rd(c, au_v) == u32(movie.pts[pictures]) && rd(c, au_v + 4) == 0);
-      CHECK(rd(c, au_v + 8) == u32(movie.pts[pictures] - 3003));
+      // time stamps are two words, most significant first
+      CHECK(rd(c, au_v + 4) == u32(movie.pts[pictures]) && rd(c, au_v) == 0);
+      CHECK(rd(c, au_v + 12) == u32(movie.pts[pictures] - 3003) && rd(c, au_v + 8) == 0);
       CHECK(rd(c, au_v + 20) > 0 && rd(c, attr) == 1);
       std::memset((vram + (frame_buf - kVramBase)), 0, 512 * 4 * kH);
       wr(c, bufptr, frame_buf);
@@ -552,7 +553,7 @@ void test_real_hle(const char* path) {
     bool progress = false;
     if (hle(c, "sceMpegGetAvcAu", handle, vid, au_v, attr) == 0) {
       progress = true;
-      const s64 pts = static_cast<s64>(rd(c, au_v)) | (static_cast<s64>(rd(c, au_v + 4)) << 32);
+      const s64 pts = static_cast<s64>(rd(c, au_v + 4)) | (static_cast<s64>(rd(c, au_v)) << 32);
       CHECK(pts > last_pts);
       last_pts = pts;
       wr(c, bufptr, frame_buf);
@@ -641,7 +642,10 @@ void test_ycbcr() {
         CHECK(hle(c, "sceMpegAvcDecode", h2, au_v, 512, bufptr, status) == 0 && rd(c, status) == 1);
       } else {
         wr(c, status, 77);
+        // the game's argument structure (here at `ycc`) is not ours to write to
+        std::memset(m.host_ptr(ycc, 64), 0x5a, 64);
         CHECK(hle(c, "sceMpegAvcDecodeYCbCr", h2, au_v, ycc, status) == 0 && rd(c, status) == 1);
+        for (int i = 0; i < 64; ++i) CHECK(m.host_ptr(ycc, 64)[i] == 0x5a);
         wr(c, range, 0);
         wr(c, range + 4, 0);
         wr(c, range + 8, kW);
@@ -658,7 +662,7 @@ void test_ycbcr() {
         CHECK(hle(c, "sceMpegAvcCsc", h2, ycc, range, 512, csc_buf) == 0);
         for (int y = 0; y < 16; ++y)
           CHECK(std::memcmp(m.host_ptr(rgb_buf + ((8 + y) * 512 + 16) * bpp, 32 * bpp), m.host_ptr(csc_buf + y * 512 * bpp, 32 * bpp), 32 * bpp) == 0);
-        wr(c, range + 8, kW);  // outside the picture
+        wr(c, range, kW);  // starting outside the picture
         CHECK(hle(c, "sceMpegAvcCsc", h2, ycc, range, 512, csc_buf) == 0x806101fe);
         CHECK(hle(c, "sceMpegAvcDecodeStopYCbCr", h2, ycc, status) == 0 && rd(c, status) == 0);
       }
