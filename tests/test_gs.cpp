@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unit tests of the GS and GIF with synthetic data only. Expected values are worked out by hand from the GS manual.
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdint>
 #include <algorithm>
 #include <cstdio>
@@ -1578,6 +1580,37 @@ static void test_pipelined_gif() {
   }
 }
 
+// A program whose GS work never stops (the scene is GS bound) keeps the worker's queue non-empty. flush() (the screenshot and
+// read-back path) waits for what was handed over before the call, not for a moment of silence: it returns while the program is
+// still drawing. A watchdog stops the producer after 30 s so that a flush which waits for silence fails instead of hanging.
+static void test_flush_under_load() {
+  Rig r(true);
+  r.setup();
+  std::atomic<bool> stop{false};
+  std::atomic<u64> sent{0};
+  std::thread producer([&] {
+    u32 c = 0;
+    while (!stop.load()) {
+      r.sprite(0, 0, 64, 32, 0xFF000000u | (c++ & 0xFFFFFF));
+      sent.fetch_add(1);
+    }
+  });
+  while (sent.load() < 2000) std::this_thread::yield();
+  std::thread watchdog([&] {
+    for (int i = 0; i < 300 && !stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    stop = true;
+  });
+  const auto t0 = std::chrono::steady_clock::now();
+  r.gif.flush();
+  const bool producer_still_running = !stop.load();
+  const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  stop = true;
+  producer.join();
+  watchdog.join();
+  CHECK(producer_still_running);
+  CHECK(secs < 20.0);
+}
+
 // Triangles are collected and drawn in bands of rows on several threads; the memory afterwards is the one of drawing them one by one.
 static void test_triangle_batches() {
   for (int round = 0; round < 4; ++round) {
@@ -1641,6 +1674,7 @@ static void test_triangle_batches() {
 int main() {
   test_triangle_batches();
   test_pipelined_gif();
+  test_flush_under_load();
   test_addressing();
   test_transfers();
   test_flat_triangle();

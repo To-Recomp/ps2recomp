@@ -855,7 +855,7 @@ int main(int argc, char** argv) {
       return -1;
     };
     if (!control_path.empty()) {
-      // Commands, one per line, from a file or FIFO: "press BUTTON SECONDS" holds a button for that long (wall clock); "peek ADDR" prints a word of memory;
+      // Commands, one per line, from a file or FIFO: "press BUTTON SECONDS" holds a button for that long (wall clock; the program's time of the press is printed, to turn a route into a --script); "time" prints the program's time; "peek ADDR" prints a word of memory;
       // "screenshot FILE.png" saves the picture on screen. A driver can look at each picture before choosing its next input.
       std::thread([&, control_path, button_bit] {
         for (;;) {
@@ -872,14 +872,18 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "control: unknown button %s\n", arg);
                 continue;
               }
+              const double from = static_cast<double>(kernel.now_ns()) * 1e-9;
               iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit));
               std::this_thread::sleep_for(std::chrono::duration<double>(n >= 3 ? secs : 0.2));
               iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit);
+              std::fprintf(stderr, "control: %s held from %.3f s to %.3f s of the program's time\n", arg, from, static_cast<double>(kernel.now_ns()) * 1e-9);
             } else if (n >= 2 && std::strcmp(cmd, "screenshot") == 0) {
               gif.flush();
               ps2rt::Gs::Frame f;
-              if (gs.read_frame(f) && ps2rt::write_png(arg, f.width, f.height, f.rgba)) std::fprintf(stderr, "screenshot %dx%d written to %s\n", f.width, f.height, arg);
+              if (gs.read_frame(f) && ps2rt::write_png(arg, f.width, f.height, f.rgba)) std::fprintf(stderr, "screenshot %dx%d written to %s at %.3f s of the program's time\n", f.width, f.height, arg, static_cast<double>(kernel.now_ns()) * 1e-9);
               else std::fprintf(stderr, "no picture to save\n");
+            } else if (std::strcmp(cmd, "time") == 0) {
+              std::fprintf(stderr, "control: time %.3f s of the program's time\n", static_cast<double>(kernel.now_ns()) * 1e-9);
             } else if (n >= 2 && std::strcmp(cmd, "peek") == 0) {
               const std::uint32_t addr = static_cast<std::uint32_t>(std::strtoul(arg, nullptr, 0));
               std::uint32_t v = 0;
