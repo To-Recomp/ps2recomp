@@ -1252,6 +1252,93 @@ void test_dma_progress_stop_resume() {
   });
 }
 
+// Channel 3 asked for far more than the IPU delivers, into the scratchpad by its own address: the data that comes lands there (not in
+// low RAM), the registers show the progress, a stop leaves the rest unmoved, and a request that runs past the end of RAM takes what fits.
+void test_dma3_large_requests() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  static s32 main_id;
+  FuncEntry fns[] = {{0x100200, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}};
+  register_functions(fns, 1);
+  kernel.run([&](Cpu& c) {
+    main_id = sys(c, 47);
+    auto wr = [&](u32 a, u32 v) { hw.write(a, 4, v); };
+    auto rd = [&](u32 a) { return static_cast<u32>(hw.read(a, 4)); };
+    auto delay = [&] {
+      sys(c, 24, 200, 0x100200, 0);
+      sys(c, 50);
+    };
+    const std::vector<u8> mb = gray_macroblock();
+    std::memcpy(mem.ptr(kSrc, mb.size()), mb.data(), mb.size());
+    const u32 mb_qw = static_cast<u32>(mb.size() / 16);
+
+    // 1. A 1 MB request into the scratchpad (address 0x70000000): one decoded macroblock (64 quadwords) arrives.
+    wr(kCtrl, ctrl_word(0, 0, 0, 0, 0, 1));
+    wr(kCmd, cmd_bclr(0));
+    wr(kChcr3 + 0x10, 0x70000000u);
+    wr(kChcr3 + 0x20, 0xFFFF);
+    wr(kChcr3, 0x101);
+    wr(kCmd, cmd_idec(0, 0, 0, 0, 8));
+    wr(kChcr4 + 0x10, kSrc);
+    wr(kChcr4 + 0x20, mb_qw);
+    wr(kChcr4, 0x101);
+    delay();
+    CHECK_EQ(mem.rd<u32>(0x70000000u), 0x80000000u);
+    CHECK_EQ(mem.rd<u32>(0x70000000u + 8 * 4), 0x80FFFFFFu);
+    CHECK_EQ(mem.rd<u32>(0), 0);                                  // not aliased onto low RAM
+    CHECK((rd(kChcr3) & 0x100) != 0);                             // still waiting for the rest
+    CHECK_EQ(rd(kChcr3 + 0x10), 0x70000000u + 64 * 16);           // MADR and QWC follow the data that arrived
+    CHECK_EQ(rd(kChcr3 + 0x20), 0xFFFFu - 64);
+
+    // 2. STR cleared: the channel stops where it is, later output is not delivered, the registers keep the position.
+    const u32 madr = rd(kChcr3 + 0x10), qwc = rd(kChcr3 + 0x20);
+    wr(kChcr3, rd(kChcr3) & ~0x100u);
+    wr(kCmd, cmd_idec(0, 0, 0, 0, 8));
+    wr(kChcr4 + 0x10, kSrc);
+    wr(kChcr4 + 0x20, mb_qw);
+    wr(kChcr4, 0x101);
+    delay();
+    CHECK_EQ(rd(kChcr3) & 0x100, 0);
+    CHECK_EQ(rd(kChcr3 + 0x10), madr);
+    CHECK_EQ(rd(kChcr3 + 0x20), qwc);
+    CHECK_EQ(mem.rd<u32>(0x70000000u + 64 * 16), 0);              // the second macroblock went nowhere
+    CHECK_EQ(rd(kDStat) & 0x8, 0);                                // a stopped transfer reports no completion
+
+    // 3. Resumed with the saved registers it takes the output the IPU still holds.
+    wr(kChcr3 + 0x10, madr);
+    wr(kChcr3 + 0x20, qwc);
+    wr(kChcr3, 0x101);
+    delay();
+    CHECK(mem.rd<u32>(0x70000000u + 64 * 16) != 0);
+    CHECK_EQ(rd(kChcr3 + 0x10), madr + 64 * 16);
+
+    // 4. A request that starts two quadwords below the end of RAM: those two arrive, the rest has nowhere to go.
+    wr(kChcr3, rd(kChcr3) & ~0x100u);
+    wr(kCmd, cmd_bclr(0));
+    wr(kCmd, cmd_idec(0, 0, 0, 0, 8));
+    wr(kChcr4 + 0x10, kSrc);
+    wr(kChcr4 + 0x20, mb_qw);
+    wr(kChcr4, 0x101);
+    delay();
+    const u32 end = Memory::kRamSize - 32;
+    wr(kChcr3 + 0x10, end);
+    wr(kChcr3 + 0x20, 0xFFFF);
+    wr(kChcr3, 0x101);
+    delay();
+    CHECK(mem.rd<u32>(end) != 0);
+    CHECK_EQ(mem.rd<u32>(end + 7 * 4), mem.rd<u32>(0x70000000u + 7 * 4));  // the first two quadwords of the macroblock decoded again
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -1272,6 +1359,7 @@ int main() {
   test_start_code_flags();
   test_dma_and_fifo_windows();
   test_dma_progress_stop_resume();
+  test_dma3_large_requests();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
