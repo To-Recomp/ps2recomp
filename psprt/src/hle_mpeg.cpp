@@ -322,6 +322,84 @@ void AvcDecodeStop(Cpu& c) {
   ret(c, 0);
 }
 
+// ---- the YCbCr path (Narikiri Dungeon X and others): AvcDecodeYCbCr leaves the picture as planes in a game buffer, AvcCsc converts it ----
+// Buffer layout (ours; the game treats it as opaque): width, height, then Y (w*h), Cb and Cr (w/2*h/2 each) at offset 128.
+constexpr u32 kYcbcrHeader = 128;
+
+void AvcQueryYCbCrSize(Cpu& c) {
+  const u32 w = arg(c, 2), h = arg(c, 3), out = arg(c, 4);
+  if ((w & 15) || (h & 15) || w > 480 || h > 272 || !w || !h) return ret(c, kErrInvalidValue);
+  wr32(c, out, (w / 2) * (h / 2) * 6 + kYcbcrHeader);
+  ret(c, 0);
+}
+
+void AvcInitYCbCr(Cpu& c) {
+  const u32 w = arg(c, 2), h = arg(c, 3), buf = arg(c, 4);
+  if ((w & 15) || (h & 15) || w > 480 || h > 272 || !w || !h) return ret(c, kErrInvalidValue);
+  if (u8* p = guest_ptr(c, buf, kYcbcrHeader)) std::memset(p, 0, kYcbcrHeader);
+  ret(c, 0);
+}
+
+void AvcDecodeYCbCr(Cpu& c) {
+  const u32 buf = arg(c, 2), init = arg(c, 3);
+  if (g.video.empty()) {
+    if (init) wr32(c, init, 0);
+    return ret(c, 0);
+  }
+  Psmf::AccessUnit au = std::move(g.video.front());
+  g.video.pop_front();
+  h264::Frame f;
+  const bool got = g.player.decode_video(au, f);
+  if (got) {
+    const u32 cw = static_cast<u32>((f.w + 1) / 2), ch = static_cast<u32>((f.h + 1) / 2), yb = static_cast<u32>(f.w) * static_cast<u32>(f.h);
+    if (u8* p = guest_ptr(c, buf, kYcbcrHeader + yb + 2 * cw * ch)) {
+      const u32 hdr[2] = {static_cast<u32>(f.w), static_cast<u32>(f.h)};
+      std::memset(p, 0, kYcbcrHeader);
+      std::memcpy(p, hdr, 8);
+      std::memcpy(p + kYcbcrHeader, f.y.data(), yb);
+      std::memcpy(p + kYcbcrHeader + yb, f.u.data(), cw * ch);
+      std::memcpy(p + kYcbcrHeader + yb + cw * ch, f.v.data(), cw * ch);
+    }
+    ++g.pictures;
+  }
+  if (init) wr32(c, init, got ? 1 : 0);
+  ret(c, 0);
+}
+
+void AvcDecodeStopYCbCr(Cpu& c) {
+  if (arg(c, 2)) wr32(c, arg(c, 2), 0);
+  ret(c, 0);
+}
+
+// sceMpegAvcCsc(mpeg, source, range*, frameWidth, dest): the rectangle {x, y, w, h} of the picture goes to the top left of `dest`, rows of
+// `frameWidth` pixels, in the pixel format of AvcDecodeMode.
+void AvcCsc(Cpu& c) {
+  const u32 src = arg(c, 1), range = arg(c, 2), stride = arg(c, 3), dest = arg(c, 4);
+  const u8* h = guest_ptr(c, src, kYcbcrHeader);
+  if (!h || !guest_ptr(c, range, 16)) return ret(c, kErrInvalidValue);
+  u32 dim[2];
+  std::memcpy(dim, h, 8);
+  const int w = static_cast<int>(dim[0]), ht = static_cast<int>(dim[1]);
+  const s32 rx = static_cast<s32>(rd32(c, range)), ry = static_cast<s32>(rd32(c, range + 4)), rw = static_cast<s32>(rd32(c, range + 8)),
+            rh = static_cast<s32>(rd32(c, range + 12));
+  const u32 cw = static_cast<u32>((w + 1) / 2), ch = static_cast<u32>((ht + 1) / 2), yb = dim[0] * dim[1];
+  const u8* planes = guest_ptr(c, src, kYcbcrHeader + yb + 2 * cw * ch);
+  if (!planes || w <= 0 || ht <= 0 || rx < 0 || ry < 0 || rw < 0 || rh < 0 || rx + rw > w || ry + rh > ht) return ret(c, kErrInvalidValue);
+  h264::Frame f;
+  f.w = w;
+  f.h = ht;
+  f.y.assign(planes + kYcbcrHeader, planes + kYcbcrHeader + yb);
+  f.u.assign(planes + kYcbcrHeader + yb, planes + kYcbcrHeader + yb + cw * ch);
+  f.v.assign(planes + kYcbcrHeader + yb + cw * ch, planes + kYcbcrHeader + yb + 2 * cw * ch);
+  std::vector<u8> rgba(static_cast<size_t>(w) * ht * 4);
+  h264::yuv420_to_rgba(f, rgba.data(), static_cast<size_t>(w) * 4);
+  const u32 bpp = MpegPlayer::bytes_per_pixel(g.pixel_format);
+  for (int y = 0; y < rh; ++y)
+    if (u8* d = guest_ptr(c, dest + static_cast<u32>(y) * stride * bpp, static_cast<u32>(rw) * bpp))
+      MpegPlayer::convert_row(&rgba[(static_cast<size_t>(ry + y) * w + rx) * 4], rw, g.pixel_format, d);
+  ret(c, 0);
+}
+
 void AtracDecode(Cpu& c) {
   const u32 buf = arg(c, 2);
   s16 pcm[kMpegAtracOutBytes / 2] = {};
@@ -359,6 +437,11 @@ const HleEntry kTable[] = {
     {"sceMpeg", "sceMpegAvcDecodeMode", AvcDecodeMode},
     {"sceMpeg", "sceMpegAvcDecodeStop", AvcDecodeStop},
     {"sceMpeg", "sceMpegAtracDecode", AtracDecode},
+    {"sceMpeg", "sceMpegAvcQueryYCbCrSize", AvcQueryYCbCrSize},
+    {"sceMpeg", "sceMpegAvcInitYCbCr", AvcInitYCbCr},
+    {"sceMpeg", "sceMpegAvcDecodeYCbCr", AvcDecodeYCbCr},
+    {"sceMpeg", "sceMpegAvcDecodeStopYCbCr", AvcDecodeStopYCbCr},
+    {"sceMpeg", "sceMpegAvcCsc", AvcCsc},
 };
 
 }  // namespace
