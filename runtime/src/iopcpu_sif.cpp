@@ -25,7 +25,7 @@ void copy_to_ee(HleCall& c, u32 src, u32 dest, u32 size) {
   if (!size) return;
   const u8* from = c.rt.mem(src, size);
   if (!from) return;
-  std::memcpy(c.rt.iop().ee().ptr(dest, size), from, size);
+  std::memcpy(c.rt.iop().ee().wptr(dest, size, "IOP SIF DMA"), from, size);
   invalidate_overlays(dest, dest + size);
 }
 

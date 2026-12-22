@@ -475,7 +475,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--hash-at SECONDS] [--stop-at SECONDS] [--realtime] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -497,11 +497,13 @@ int main(int argc, char** argv) {
   ps2rt::VirtualClock guest_clock;
   if (!realtime) {
     cfg.clock = &guest_clock;
-    cfg.ns_per_poll = 40;
+    cfg.ns_per_poll = 10;
   }
   double timeout = 0;
   std::vector<std::pair<double, std::string>> shots;  // --screenshot SECONDS FILE.png, repeatable
   std::vector<double> hashes;                          // --hash-at SECONDS: print a hash of RAM and the GS memory (reproducibility checks)
+  bool wbulk = false;                                   // ... only the writes that are not the program's own stores (DMA, disc reads)
+  std::uint32_t wlo = 0, whi = 0;                      // --watch-store LO HI: report every write to these physical addresses (see Memory::watch_lo)
   double stop_at = 0;                                  // --stop-at SECONDS: end the run there and print the state of the machine
   struct MemDump {  // --dump-mem SECONDS ADDR BYTES FILE, repeatable: a raw copy of guest memory at a moment of the run
     double at;
@@ -542,6 +544,11 @@ int main(int argc, char** argv) {
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
     else if (a == "--realtime") realtime = true;
+    else if (a == "--watch-store" && i + 2 < argc) {
+      wlo = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      whi = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      if (i + 1 < argc && std::string(argv[i + 1]) == "bulk") wbulk = (++i, true);
+    }
     else if (a == "--ns-per-poll" && i + 1 < argc) cfg.ns_per_poll = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     else if (a == "--hash-at" && i + 1 < argc) hashes.push_back(parse_time(argv[++i]));
     else if (a == "--stop-at" && i + 1 < argc) stop_at = parse_time(argv[++i]);
@@ -658,6 +665,29 @@ int main(int argc, char** argv) {
     hardware.log = hw_log;
     gif.set_interrupt_callback([&kernel] { kernel.raise_intc(0); });
     mem->hardware = &hardware;
+    struct StoreWatch {
+      ps2rt::Kernel* kernel;
+      unsigned reports = 0;
+      bool bulk_only = false;
+    } store_watch{&kernel};
+    store_watch.bulk_only = wbulk;
+    if (whi > wlo) {
+      mem->watch_lo = wlo;
+      mem->watch_user = &store_watch;
+      mem->watch_fn = [](void* user, std::uint32_t addr, std::size_t bytes, std::uint64_t value, const char* by) {
+        auto* w = static_cast<StoreWatch*>(user);
+        if (w->bulk_only && by[0] == 's' && by[1] == 't') return;  // "store", "store128"
+        if (++w->reports > 30000) return;
+        std::fprintf(stderr, "[store] %.6f s: %s of %zu bytes at 0x%08x (value 0x%llx) while running 0x%08x\n", static_cast<double>(w->kernel->now_ns()) * 1e-9, by, bytes, addr,
+                     static_cast<unsigned long long>(value), w->kernel->sample_pc());
+        if (ps2rt::trace_enabled) {
+          const auto calls = ps2rt::trace_dump();
+          for (std::size_t i = calls.size() > 4 ? calls.size() - 4 : 0; i < calls.size(); ++i) std::fprintf(stderr, "         call 0x%08x from 0x%08x (a0 %llx a1 %llx a2 %llx)\n", calls[i].function, calls[i].ra, static_cast<unsigned long long>(calls[i].a0),
+                                                                       static_cast<unsigned long long>(calls[i].a1), static_cast<unsigned long long>(calls[i].a2));
+        }
+      };
+      mem->watch_hi = whi;  // last: arms the watch
+    }
 
     Helpers helpers;
     std::map<std::uint32_t, unsigned> samples, thread_samples;
@@ -813,6 +843,7 @@ int main(int argc, char** argv) {
     if (stop_at > 0) {
       kernel.at(to_ns(stop_at), [&] {
         std::fprintf(stderr, "stopped at %.3f s of the program's time:\n%s", stop_at, kernel.describe_threads().c_str());
+        dump_trace();
         stats();
         std::fputs(hardware.stats().c_str(), stderr);
         std::fputs(iop.describe().c_str(), stderr);

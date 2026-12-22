@@ -302,7 +302,7 @@ private:
     const u32 sectors = (skip + n + 2047) / 2048;
     std::vector<u8> buf(static_cast<std::size_t>(sectors) * 2048);
     iop.disc()->read(first, sectors, buf.data());
-    std::memcpy(iop.ee().ptr(ptr, n), buf.data() + skip, n);
+    std::memcpy(iop.ee().wptr(ptr, n, "disc read"), buf.data() + skip, n);
     invalidate_overlays(ptr, ptr + static_cast<u32>(n));
   }
   std::map<int, OpenFile> files_;
@@ -346,7 +346,7 @@ void cd_ncmd(Iop& iop, RpcCall& c) {
       if (iop.disc() && n && buf) {
         std::vector<u8> data(static_cast<std::size_t>(n) * 2048);
         iop.disc()->read(lbn, n, data.data());
-        std::memcpy(iop.ee().ptr(buf, static_cast<std::size_t>(data.size())), data.data(), data.size());
+        std::memcpy(iop.ee().wptr(buf, static_cast<std::size_t>(data.size()), "IOP service"), data.data(), data.size());
         invalidate_overlays(buf, buf + static_cast<u32>(data.size()));
       }
       if (intr) {  // no unaligned head or tail to patch up: everything went straight to the buffer

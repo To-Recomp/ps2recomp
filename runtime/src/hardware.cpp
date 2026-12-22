@@ -365,7 +365,7 @@ void EeHardware::ipu_pump() {
       receiving = true;
       while (!ipu_from_.empty()) {
         IpuSegment& s = ipu_from_.front();
-        const u32 got = ipu_.dma_from_ipu(mem_.ptr(s.addr, static_cast<std::size_t>(s.qwords) * 16), s.qwords);
+        const u32 got = ipu_.dma_from_ipu(mem_.wptr(s.addr, static_cast<std::size_t>(s.qwords) * 16, "IPU DMA 3"), s.qwords);
         if (!got) break;
         if (log) {
           const u16* h = static_cast<const u16*>(static_cast<const void*>(mem_.ptr(s.addr, 16)));
@@ -452,8 +452,8 @@ void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords, u32 tadr_after
       }
       const std::size_t n = static_cast<std::size_t>(qwords) * 16;
       const u32 spr = 0x70000000u | (sadr & 0x3FF0u);
-      if (channel == 9) std::memcpy(mem_.ptr(spr, n), mem_.ptr(p, n), n);
-      else std::memcpy(mem_.ptr(p, n), mem_.ptr(spr, n), n);
+      if (channel == 9) std::memcpy(mem_.wptr(spr, n, "SPR DMA"), mem_.ptr(p, n), n);
+      else std::memcpy(mem_.wptr(p, n, "SPR DMA"), mem_.ptr(spr, n), n);
       break;
     }
     case 3:    // fromIPU: `addr` is where the decoded data goes
@@ -482,6 +482,11 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
   int depth = 0;
   u32 moved = 0;
   bool finished = false;
+  u32 tag_at = 0, tag_qwc = 0, tag_id = 0, tag_data = 0;  // the tag being run, for the report of a bus error
+  struct Seen {
+    u32 at, qwc, id, addr;
+  } seen[8] = {};  // the last tags, oldest overwritten
+  unsigned nseen = 0;
   try {
   if (channel == 4) {  // a chain stopped in the middle of a tag resumes with the rest of that tag's data (QWC at MADR)
     u32 madr, qwc;
@@ -505,6 +510,8 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
     const bool irq = ((tag >> 31) & 1) != 0;
     if (log) std::fprintf(stderr, "[hw]   tag at 0x%08x: qwc %u id %u irq %d addr 0x%08x\n", tadr, qwc, id, irq ? 1 : 0, addr);
     chcr = (chcr & 0xFFFFu) | static_cast<u32>(tag & 0xFFFF0000u);
+    tag_at = tadr, tag_qwc = qwc, tag_id = id, tag_data = id == 0 || id >= 3 ? addr : tadr + 16;
+    seen[nseen++ % 8] = {tadr, qwc, id, addr};
     if (tte) {
       if (channel == 1) {
         vif1_.write_words(mem_.ptr(t + 8, 8), 2);
@@ -545,7 +552,11 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
     if (end || (irq && tie)) break;
   }
   } catch (const Fault& e) {  // a tag or its data lies outside memory: the transfer stops with a bus error
-    std::fprintf(stderr, "[hw] DMA channel %u stopped by a bus error: %s\n", channel, e.what());
+    std::fprintf(stderr, "[hw] DMA channel %u stopped by a bus error: %s (tag at 0x%08x: qwc %u id %u data 0x%08x)\n", channel, e.what(), tag_at, tag_qwc, tag_id, tag_data);
+    for (unsigned k = nseen > 8 ? nseen - 8 : 0; k < nseen; ++k) {
+      const Seen& t = seen[k % 8];
+      std::fprintf(stderr, "[hw]   tag at 0x%08x: qwc %u id %u addr 0x%08x\n", t.at, t.qwc, t.id, t.addr);
+    }
   }
   if (channel == 4) {  // D4_TADR follows the transfer (ipu_sync_regs)
     {

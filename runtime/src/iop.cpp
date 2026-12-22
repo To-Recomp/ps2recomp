@@ -389,7 +389,7 @@ void Iop::complete_rpc(const PendingRpc& pr, std::vector<u8> reply, u64 delay_ns
   put32(end, 20, pr.sd);
   const u32 recvbuf = pr.recvbuf, pkt_addr = pr.pkt_addr, rmode = pr.rmode;
   schedule(delay_ns, [this, reply = std::move(reply), recvbuf, pkt_addr, rmode, end] {
-    if (!reply.empty() && recvbuf) std::memcpy(ee_.ptr(recvbuf, static_cast<std::size_t>(reply.size())), reply.data(), reply.size());
+    if (!reply.empty() && recvbuf) std::memcpy(ee_.wptr(recvbuf, static_cast<std::size_t>(reply.size()), "RPC reply"), reply.data(), reply.size());
     if (rmode) {
       post_command(kCidRpcEnd, end);
     } else {  // no completion callback: the EE polls its packet, which the IOP overwrites with a free one

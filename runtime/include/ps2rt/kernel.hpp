@@ -63,7 +63,11 @@ private:
 enum class ThreadState : u32 { Running = 1, Ready = 2, Waiting = 4, Suspended = 8, WaitSuspended = 12, Dormant = 16 };
 
 struct KernelConfig {
-  u32 interrupt_stack_top = 0x01FFF000;  // where interrupt handlers run
+  // Where interrupt handlers run: the kernel's own memory below the program (0x90000..0xA0000), as on the real machine. A stack in the
+  // program's memory would overlap the stack of a thread near the top of RAM, and a handler that fires in the middle of a deep call
+  // chain (or of a 4 KiB buffer on the stack) would overwrite its live data.
+  u32 interrupt_stack_top = 0x000A0000;
+  u32 main_stack_top = 0x01FEF000;       // the first thread's stack until the program sets up its own (SetupThread)
   u32 initial_status = 0x10001;          // COP0 Status of a new thread: interrupts enabled (IE and EIE; the program reads IE)
   // The system call table lives in guest memory, one word per call number, as in the real kernel: SetSyscall writes it and games
   // that look for it in kernel memory (and patch it) find it. A zero entry means the kernel's own implementation.

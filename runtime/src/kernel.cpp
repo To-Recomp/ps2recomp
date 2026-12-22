@@ -99,6 +99,12 @@ std::string Kernel::describe_threads() {
                   static_cast<unsigned>(th.state), th.priority, static_cast<unsigned>(th.wait), th.wait_id, th.cpu.pc_hint, th.cpu.r[31].w[0], th.wakeups, th.cpu.cop0[12],
                   th.id == current_ ? " [running]" : "");
     out += line;
+    std::snprintf(line, sizeof line, "  regs: v0 %08x v1 %08x a0 %08x a1 %08x a2 %08x a3 %08x t0 %08x t1 %08x t2 %08x t3 %08x\n", th.cpu.r[2].w[0], th.cpu.r[3].w[0], th.cpu.r[4].w[0],
+                  th.cpu.r[5].w[0], th.cpu.r[6].w[0], th.cpu.r[7].w[0], th.cpu.r[8].w[0], th.cpu.r[9].w[0], th.cpu.r[10].w[0], th.cpu.r[11].w[0]);
+    out += line;
+    std::snprintf(line, sizeof line, "        s0 %08x s1 %08x s2 %08x s3 %08x s4 %08x s5 %08x sp %08x gp %08x\n", th.cpu.r[16].w[0], th.cpu.r[17].w[0], th.cpu.r[18].w[0], th.cpu.r[19].w[0],
+                  th.cpu.r[20].w[0], th.cpu.r[21].w[0], th.cpu.r[29].w[0], th.cpu.r[28].w[0]);
+    out += line;
     // Return addresses found near the top of the stack: where the thread came from.
     const u32 sp = th.cpu.r[29].w[0];
     std::string chain = "  stack:";
@@ -286,7 +292,7 @@ void Kernel::run(const std::function<void(Cpu&)>& main) {
     t->cpu.mem = &mem_;
     t->cpu.user = this;
     t->cpu.cop0[12] = cfg_.initial_status;
-    t->cpu.r[29].d[0] = cfg_.interrupt_stack_top - 0x10000;
+    t->cpu.r[29].d[0] = cfg_.main_stack_top;
     Thread* tp = t.get();
     threads_[tp->id] = std::move(t);
     tp->host = std::thread(&Kernel::thread_main, this, tp);

@@ -78,6 +78,9 @@ public:
   }
   template <class T>
   void wr(u32 addr, T v) {
+#ifdef PS2RT_STORE_WATCH
+    if (watch_hi) note_write(addr, sizeof(T), static_cast<u64>(v), "store");
+#endif
     const u32 p = addr & 0x1FFFFFFFu;
     if (p <= kRamSize - sizeof(T)) {
       std::memcpy(ram_.data() + p, &v, sizeof(T));
@@ -87,6 +90,22 @@ public:
   }
   Reg128 rd128(u32 addr);  // the low four address bits are ignored, like lq
   void wr128(u32 addr, const Reg128& v);
+
+  // Store watch, a debugging aid: writes to the physical range [watch_lo, watch_hi) are reported to `watch_fn` (value 0 for bulk
+  // writes). Bulk writers (DMA, disc and IOP transfers) report through wptr()/note_write(); stores of the program are reported only
+  // when the runtime is built with PS2RT_STORE_WATCH, which costs a compare per store.
+  u32 watch_lo = 0, watch_hi = 0;
+  void (*watch_fn)(void* user, u32 addr, std::size_t bytes, u64 value, const char* by) = nullptr;
+  void* watch_user = nullptr;
+  void note_write(u32 addr, std::size_t bytes, u64 value, const char* by) {
+    const u32 p = addr & 0x1FFFFFFFu;
+    if (watch_hi && watch_fn && p < watch_hi && p + bytes > watch_lo) watch_fn(watch_user, addr, bytes, value, by);
+  }
+  // ptr() for a range that is about to be written by `by` (a DMA channel, a transfer from the IOP).
+  u8* wptr(u32 addr, std::size_t len, const char* by) {
+    if (watch_hi) note_write(addr, len, 0, by);
+    return ptr(addr, len);
+  }
 
   // Host pointer to `len` bytes of RAM or scratchpad at `addr` (a bulk access for the kernel and DMA); throws Fault when
   // the range leaves them.

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <thread>
@@ -507,6 +508,31 @@ void test_change_priority_returns_old() {
   });
 }
 
+// An interrupt handler runs on a stack of its own, in the kernel's memory: its frames must not land on the stack of the thread it
+// interrupts, which a program keeps at the top of RAM (a 4 KiB LZSS window on the stack was corrupted by the frames of a handler
+// that fired in the middle of the decoding).
+void stack_hog_handler(Cpu& c) {
+  const u32 sp = static_cast<u32>(c.r[29].d[0]);
+  std::memset(c.mem->ptr(sp - 0x800, 0x800), 0x55, 0x800);  // a deep call chain's frames
+  sys(c, I_WAKEUP, static_cast<u32>(g_alarm_main));
+}
+void test_handler_stack_is_not_the_thread_stack() {
+  Env e;
+  Env::table({{0x100100, stack_hog_handler}});
+  bool intact = true;
+  e.kernel->run([&](Cpu& c) {
+    g_alarm_main = sys(c, GET_THREAD_ID);
+    const u32 lo = 0x01FFE800, hi = 0x02000000;  // the live part of a thread stack at the top of RAM
+    std::memset(c.mem->ptr(lo, hi - lo), 0xAA, hi - lo);
+    c.r[29].d[0] = lo;
+    sys(c, SET_ALARM, 100, 0x100100, 0);
+    sys(c, SLEEP_THREAD);
+    const u8* p = c.mem->ptr(lo, hi - lo);
+    for (u32 i = 0; i < hi - lo; ++i) intact = intact && p[i] == 0xAA;
+  });
+  CHECK(intact);
+}
+
 // ---- guest time: a run does not depend on the host ---------------------------------------------------------------------
 
 // Guest time moves with the work the program does (1000 ns per backward branch or call) and with idle jumps, not with the host:
@@ -628,6 +654,7 @@ int main() {
   test_user_syscall();
   test_dispatch_lock();
   test_deci2_send_completes();
+  test_handler_stack_is_not_the_thread_stack();
   test_guest_time_is_reproducible();
   test_count_follows_guest_clock();
   if (g_failures) {
