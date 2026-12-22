@@ -81,6 +81,9 @@ extern std::vector<StoreRecord>* g_store_trace;
 struct PcSnapshot { u32 pc, r[32]; };
 extern std::vector<PcSnapshot>* g_block_trace;  // block entries (and registers) of generated code built with `ps1-gen --trace-blocks`
 extern std::vector<PcSnapshot>* g_pc_trace;     // every instruction (and registers) the interpreter runs
+// The addresses of the last 4096 instructions the interpreter ran (runner option --pc-ring): where a spinning game spins.
+struct PcRing { u32 pcs[4096] = {}; u32 head = 0; };
+extern PcRing* g_pc_ring;
 inline void trace_block(const Cpu& c, u32 pc) {
   if (PS1RT_UNLIKELY(g_block_trace != nullptr)) {
     PcSnapshot s;
