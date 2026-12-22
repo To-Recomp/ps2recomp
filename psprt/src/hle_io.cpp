@@ -57,7 +57,11 @@ bool disc_entry(Machine& m, const std::string& p, ps2rt::Disc::Entry& e) {
     e.directory = false;
     return true;
   }
-  return m.disc && m.disc->find(p, e);
+  if (!m.disc) return false;
+  for (const auto& [from, to] : m.opt.aliases)
+    if (p.size() >= from.size() && std::equal(from.rbegin(), from.rend(), p.rbegin(), [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b)); }))
+      return m.disc->find(to, e) || m.disc->find("/" + to, e);
+  return m.disc->find(p, e);
 }
 
 s32 do_open(Machine& m, const std::string& path, u32 flags) {

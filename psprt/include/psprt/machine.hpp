@@ -151,6 +151,9 @@ struct Options {
   u64 shot_every = 0, shot_from = 0;  // --shot-every writes pictures only from frame `shot_from` on
   bool hash_log = false;
   bool interpret = false;        // run everything in the interpreter
+  // --alias FROM=TO: a disc file named by the guest with a path ending in FROM is served as the disc file TO (a test aid: reaches a file
+  // that the game would only ask for much later, e.g. one movie in place of another).
+  std::vector<std::pair<std::string, std::string>> aliases;
   std::vector<Press> presses;    // scripted input: hold `mask` (PSP button bits) for `hold` frames from `frame`
   std::function<void(int ch, const s16* samples, u32 frames, s32 vol_l, s32 vol_r)> audio_sink;  // called for every buffer the game plays
 };
