@@ -39,6 +39,7 @@ int main(int argc, char** argv) {
   a.jal("t_mult");    a.nop(); a.sw(v0, s0, 44); a.sw(v1, s0, 48);
   a.jal("t_fact");    a.addiu(a0, zero, 5); a.sw(v0, s0, 52);
   a.jal("t_tail");    a.nop(); a.sw(v0, s0, 56);
+  a.jal("t_below");   a.addiu(a0, zero, 4); a.sw(v0, s0, 60);
   a.ld(ra, sp, 0);
   a.ld(s0, sp, 8);
   a.jr(ra);
@@ -196,6 +197,20 @@ int main(int argc, char** argv) {
   a.label("t_tail");
   a.j("t_double");
   a.addiu(a0, zero, 8);
+
+  // A routine whose entry is not its lowest address: a loop placed before the entry and reached by a backward branch. The
+  // routine must start at its entry, not at the first instruction of the code emitted for it. 4 + 3 + 2 + 1.
+  a.label("below_head");
+  a.addu(v0, v0, a0);
+  a.addiu(a0, a0, -1);
+  a.bne(a0, zero, "below_head");
+  a.nop();
+  a.jr(ra);
+  a.nop();
+  a.label("t_below");
+  a.addiu(v0, zero, 0);
+  a.beq(zero, zero, "below_head");
+  a.nop();
 
   a.finish();
 
