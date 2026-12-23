@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -34,24 +35,35 @@ public:
       return;
     }
     const std::int64_t chunk = grain > 0 ? grain : (rows + parts * 2 - 1) / (parts * 2);
-    std::unique_lock<std::mutex> lk(mu_);
-    job_ = &fn;
-    lo_ = lo;
-    hi_ = hi;
-    chunk_ = chunk;
-    next_.store(0);
-    chunks_ = (rows + chunk - 1) / chunk;
-    done_ = 0;
-    ++generation_;
-    lk.unlock();
+    // Each run has a Job of its own, which a worker holds on to while it takes chunks from it: a worker that wakes late (after the run
+    // was finished by the others) finds the chunks of the old job gone and leaves it alone, instead of taking a chunk of the next run
+    // by the counters the caller has just reset (which ran a chunk twice, or counted one too many and left the caller waiting for ever).
+    auto job = std::make_shared<Job>();
+    job->fn = &fn;
+    job->lo = lo;
+    job->hi = hi;
+    job->chunk = chunk;
+    job->chunks = (rows + chunk - 1) / chunk;
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      job_ = job;
+      ++generation_;
+    }
     cv_.notify_all();
-    work();
-    lk.lock();
-    done_cv_.wait(lk, [&] { return done_ == chunks_; });
-    job_ = nullptr;
+    work(*job);
+    std::unique_lock<std::mutex> lk(mu_);
+    done_cv_.wait(lk, [&] { return job->done == job->chunks; });
+    job_.reset();
   }
 
 private:
+  struct Job {
+    const std::function<void(std::int64_t, std::int64_t)>* fn = nullptr;
+    std::int64_t lo = 0, hi = 0, chunk = 1, chunks = 0;
+    std::atomic<std::int64_t> next{0};  // the next chunk to take
+    std::int64_t done = 0;              // chunks finished (guarded by RowPool::mu_)
+  };
+
   RowPool() {
     const unsigned hw = std::thread::hardware_concurrency();
     const unsigned n = hw > 2 ? std::min(hw - 1, 7u) : 0;
@@ -69,33 +81,33 @@ private:
   void loop() {
     std::uint64_t seen = 0;
     for (;;) {
+      std::shared_ptr<Job> job;
       {
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [&] { return stop_ || generation_ != seen; });
         if (stop_) return;
         seen = generation_;
+        job = job_;  // null when that run is over already
       }
-      work();
+      if (job) work(*job);
     }
   }
 
-  void work() {
+  void work(Job& j) {
     for (;;) {
-      const std::int64_t c = next_.fetch_add(1);
-      if (c >= chunks_) return;
-      const std::int64_t b = lo_ + c * chunk_, e = std::min(hi_, b + chunk_);
-      (*job_)(b, e);
+      const std::int64_t c = j.next.fetch_add(1);
+      if (c >= j.chunks) return;
+      const std::int64_t b = j.lo + c * j.chunk, e = std::min(j.hi, b + j.chunk);
+      (*j.fn)(b, e);
       std::lock_guard<std::mutex> g(mu_);
-      if (++done_ == chunks_) done_cv_.notify_all();
+      if (++j.done == j.chunks) done_cv_.notify_all();
     }
   }
 
   std::vector<std::thread> workers_;
   std::mutex mu_;
   std::condition_variable cv_, done_cv_;
-  const std::function<void(std::int64_t, std::int64_t)>* job_ = nullptr;
-  std::int64_t lo_ = 0, hi_ = 0, chunk_ = 1, chunks_ = 0, done_ = 0;
-  std::atomic<std::int64_t> next_{0};
+  std::shared_ptr<Job> job_;
   std::uint64_t generation_ = 0;
   bool stop_ = false;
 };
