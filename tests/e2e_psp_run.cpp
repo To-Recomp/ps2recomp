@@ -21,7 +21,7 @@ static int g_failures = 0;
     }                                                                               \
   } while (0)
 
-static std::vector<std::uint32_t> run(const std::string& module, bool interpret, std::uint64_t& interpreted) {
+static std::vector<std::uint32_t> run(const std::string& module, bool interpret, std::uint64_t& interpreted, std::uint64_t& clock) {
   psprt::hle_init_all();
   game::register_game();
   psprt::Options o;
@@ -32,6 +32,7 @@ static std::vector<std::uint32_t> run(const std::string& module, bool interpret,
   const int status = m.run();
   CHECK(status == 0);
   interpreted = psprt::g_interpreted_instructions - before;
+  clock = m.clock;
   std::vector<std::uint32_t> r(kResWords);
   std::memcpy(r.data(), m.ram.data() + (kRes - psprt::kRamBase), kResWords * 4);
   return r;
@@ -39,10 +40,11 @@ static std::vector<std::uint32_t> run(const std::string& module, bool interpret,
 
 int main(int argc, char** argv) {
   if (argc < 2) return 2;
-  std::uint64_t gen_interp = 0, int_interp = 0;
-  const std::vector<std::uint32_t> generated = run(argv[1], false, gen_interp);
-  const std::vector<std::uint32_t> interpreted = run(argv[1], true, int_interp);
+  std::uint64_t gen_interp = 0, int_interp = 0, gen_clock = 0, int_clock = 0;
+  const std::vector<std::uint32_t> generated = run(argv[1], false, gen_interp, gen_clock);
+  const std::vector<std::uint32_t> interpreted = run(argv[1], true, int_interp, int_clock);
   CHECK(generated == interpreted);
+  CHECK(gen_clock == int_clock);  // both charge the same blocks at the same places (docs/adr/0007): the whole program, threads, loops and jump targets in the middle of blocks
   CHECK(gen_interp > 0 && gen_interp < 1000000);  // every function was generated; only the code a callee returns into in the middle of a function (the second pass of the double-return epilogue, 100000 epilogues of the unwloop test) is interpreted
   CHECK(int_interp > 100);  // and the second run really interpreted
   for (const Expect& e : expectations()) {

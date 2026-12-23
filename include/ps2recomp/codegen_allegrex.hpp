@@ -13,8 +13,9 @@ namespace ps2recomp::allegrex {
 //   * `jal` is a C++ call, `jr ra` a return, `jr rX` and `jalr` go through psprt::call (a jump table the analysis resolved becomes a switch over
 //     the table's targets, which are labels of the function); a call of an import stub is a call of psprt::import_call with the import's index;
 //   * there is no load delay slot; branch-likely instructions skip the delay slot when not taken;
-//   * psprt::tick(c, n) runs at the function entry and at the target of every backward branch, with the instructions up to the next control
-//     transfer; with GenOptions::trace_blocks every basic block reports itself to psprt::trace_block;
+//   * psprt::tick(c, n) charges a block where control lands at its start (the function entry, a jump target, the code after a branch or call and
+//     its delay slot) with the instructions up to and including the next branch or jump and its delay slot; the interpreter charges the same
+//     (docs/adr/0007). With GenOptions::trace_blocks every jump target reports itself to psprt::trace_block;
 //   * VFPU instructions are calls of psprt::ops::vfpu with the encoding (a few of them, the loads, stores and moves, have their own helpers).
 // Output is deterministic and is a translation of the player's module: never commit or distribute it.
 std::vector<GenFile> generate(const PspModule& module, const Analysis& analysis, const GenOptions& options, GenStats* stats = nullptr);

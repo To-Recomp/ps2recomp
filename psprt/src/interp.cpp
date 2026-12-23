@@ -34,6 +34,41 @@ struct Step {
   u32 target = 0;
 };
 
+// What a control transfer is, and where a branch or jump with a fixed target goes.
+Kind classify(const Insn& i, u32 pc, u32& target) {
+  const u32 op = i.op();
+  const u32 branch_target = pc + 4 + (static_cast<u32>(i.simm()) << 2);
+  switch (op) {
+    case 0x00:
+      if (i.fn() == 0x08) return Kind::JumpReg;
+      if (i.fn() == 0x09) return Kind::CallReg;
+      return Kind::Plain;
+    case 0x01: {
+      const u32 t = i.rt();
+      if (t <= 3) { target = branch_target; return t >= 2 ? Kind::BranchLikely : Kind::Branch; }
+      if (t >= 0x10 && t <= 0x13) { target = branch_target; return Kind::Call; }
+      return Kind::Plain;
+    }
+    case 0x02: target = ((pc + 4) & 0xf0000000u) | ((i.raw & 0x03ffffffu) << 2); return Kind::Jump;
+    case 0x03: target = ((pc + 4) & 0xf0000000u) | ((i.raw & 0x03ffffffu) << 2); return Kind::Call;
+    case 0x04: case 0x05: case 0x06: case 0x07: target = branch_target; return Kind::Branch;
+    case 0x14: case 0x15: case 0x16: case 0x17: target = branch_target; return Kind::BranchLikely;
+    case 0x11: case 0x12:  // FPU and VFPU condition branches
+      if (i.rs() == 8) { target = branch_target; return (i.rt() & 2) ? Kind::BranchLikely : Kind::Branch; }
+      return Kind::Plain;
+    default: return Kind::Plain;
+  }
+}
+
+// The instructions charged to the clock when control lands at `pc`: up to and including the next branch or jump and its delay slot. The
+// generated code charges the same count at the same places (docs/adr/0007).
+u32 block_length(Cpu& c, u32 pc) {
+  u32 n = 1;
+  u32 unused = 0;
+  while (classify(Insn{rd32(c, pc)}, pc, unused) == Kind::Plain && n < (1u << 20)) { ++n; pc += 4; }
+  return n + 1;
+}
+
 // Executes one non-control instruction at `pc`.
 void exec(Cpu& c, u32 pc, const Insn& i) {
   u32* r = c.r;
@@ -258,10 +293,16 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
     pc = t;
     return false;
   };
+  // Control lands at the start of a block (this entry, the target of a branch or jump, the instruction after a branch, a call that returned): the
+  // whole block is charged there and the devices and interrupts are served, as the generated code does.
+  bool landing = true;
   try {
   for (;;) {
     if (c.m.quitting) throw GameQuit{};
-    tick(c, 1);
+    if (landing) {
+      tick(c, block_length(c, pc));
+      landing = false;
+    }
     ++g_interpreted_instructions;
     if (PSPRT_UNLIKELY(g_watch_hi != 0)) g_interp_pc = pc;
     const Insn i{rd32(c, pc)};
@@ -272,36 +313,8 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
       g_pc_trace->push_back(s);
     }
     const u32 op = i.op();
-    Kind kind = Kind::Plain;
     u32 target = 0;
-    bool likely = false;
-    switch (op) {
-      case 0x00:
-        if (i.fn() == 0x08) kind = Kind::JumpReg;
-        else if (i.fn() == 0x09) kind = Kind::CallReg;
-        break;
-      case 0x01: {
-        const u32 t = i.rt();
-        if (t <= 3) { kind = t >= 2 ? Kind::BranchLikely : Kind::Branch; target = pc + 4 + (static_cast<u32>(i.simm()) << 2); }
-        else if (t >= 0x10 && t <= 0x13) { kind = Kind::Call; target = pc + 4 + (static_cast<u32>(i.simm()) << 2); }
-        break;
-      }
-      case 0x02: kind = Kind::Jump; target = ((pc + 4) & 0xf0000000u) | ((i.raw & 0x03ffffffu) << 2); break;
-      case 0x03: kind = Kind::Call; target = ((pc + 4) & 0xf0000000u) | ((i.raw & 0x03ffffffu) << 2); break;
-      case 0x04: case 0x05: case 0x06: case 0x07:
-      case 0x14: case 0x15: case 0x16: case 0x17:
-        kind = op >= 0x14 ? Kind::BranchLikely : Kind::Branch;
-        target = pc + 4 + (static_cast<u32>(i.simm()) << 2);
-        break;
-      case 0x11:
-        if (i.rs() == 8) { kind = (i.rt() & 2) ? Kind::BranchLikely : Kind::Branch; target = pc + 4 + (static_cast<u32>(i.simm()) << 2); }
-        break;
-      case 0x12:
-        if (i.rs() == 8) { kind = (i.rt() & 2) ? Kind::BranchLikely : Kind::Branch; target = pc + 4 + (static_cast<u32>(i.simm()) << 2); }
-        break;
-      default: break;
-    }
-    (void)likely;
+    const Kind kind = classify(i, pc, target);
     if (kind == Kind::Plain) {
       exec(c, pc, i);
       c.r[0] = 0;
@@ -380,6 +393,7 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
       }
       default: break;
     }
+    landing = true;
   }
   } catch (const UnwindTo& u) {
     if (u.index != self) throw;

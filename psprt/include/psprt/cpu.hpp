@@ -117,8 +117,9 @@ PSPRT_WR(wr32, u32, 4)
 #undef PSPRT_WR
 
 // ---- Time --------------------------------------------------------------------------------------------------------------------------
-// The generated code adds the instructions it ran at function entries and at every backward branch (tick()). Timers, vblank and the GE are
-// serviced, and interrupts delivered, when the machine clock reaches `next_event`.
+// Both engines charge a whole block when control lands at its start (tick(): the function entry, a jump target, the instruction after a branch or
+// call and its delay slot) and for nothing else: the generated code and the interpreter count the same instructions at the same places (docs/adr/0007).
+// Timers, vblank and the GE are serviced, and interrupts delivered, when the machine clock reaches `next_event`.
 void service(Cpu& c);
 inline void tick(Cpu& c, u32 instructions) {
   *c.clock += instructions;
