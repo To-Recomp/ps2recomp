@@ -20,6 +20,7 @@ constexpr u32 move(u32 rd, u32 rs) { return 0x00000021u | rs << 21 | rd << 11; }
 constexpr u32 lui(u32 rt, u32 imm) { return 0x3c000000u | rt << 16 | imm; }
 constexpr u32 j(u32 addr) { return 0x08000000u | ((addr >> 2) & 0x03ffffffu); }
 constexpr u32 nop = 0;
+constexpr u32 t0 = 8, t1 = 9;
 
 // main calls `outer` `n` times. `outer` calls `hook`, which runs outer's epilogue itself and returns to outer's caller (the way a patch hook
 // that "returns twice" does): the interpreter frame of the hook then continues in main, and every iteration used to nest one frame deeper.
@@ -76,10 +77,33 @@ void test_tail_call_of_import_stub() {
   }
 }
 
+// The clock is charged a whole block when control lands at its start, and for nothing else (docs/adr/0007).
+void test_clock_charges_whole_blocks() {
+  Env e;
+  const u32 callee = kBase + 0x100;
+  const u32 main_code[] = {
+      /* 0 */ addiu(t0, 0, 3), sw(ra, sp, 0),
+      /* 2 loop: a jump target in the middle of the block that started at 0 */ addiu(t1, t1, 1), addiu(t0, t0, -1), bgtz(t0, -3), nop,
+      /* 6 */ jal(callee), nop,
+      /* 8 */ lw(ra, sp, 0), jr(ra), nop};
+  const u32 callee_code[] = {jr(ra), nop};
+  std::memcpy(e.m.host_ptr(kBase, sizeof main_code), main_code, sizeof main_code);
+  std::memcpy(e.m.host_ptr(callee, sizeof callee_code), callee_code, sizeof callee_code);
+  e.c.r[sp] = 0x09000000;
+  e.c.r[ra] = 0x08000000;
+  e.c.r[t1] = 0;
+  const u64 before = e.m.clock;
+  interpret(e.c, kBase);
+  CHECK(e.c.r[t1] == 3);
+  // entry block 0..5 (6), the loop taken twice lands at 2 (4 each), the call 6..7 (2), the callee (2), the return lands at 8 (3)
+  CHECK(e.m.clock - before == 6 + 4 + 4 + 2 + 2 + 3);
+}
+
 }  // namespace
 
 int main() {
   test_tail_call_of_import_stub();
   test_return_through_rewritten_ra();
+  test_clock_charges_whole_blocks();
   return finish();
 }

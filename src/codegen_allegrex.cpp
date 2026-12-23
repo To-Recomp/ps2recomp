@@ -30,7 +30,9 @@ std::string fmt(const char* f, ...) {
 }
 
 std::string func_name(std::uint32_t a) { return fmt("f_%08x", a); }
-std::string label(std::uint32_t a) { return fmt("L_%08x", a); }
+std::string label(std::uint32_t a) { return fmt("L_%08x", a); }       // a jump to a block: charges the rest of the block from here
+std::string label_in(std::uint32_t a) { return fmt("LB_%08x", a); }  // inside the block, after its charge: straight-line code falls in here
+std::string label_after(std::uint32_t a) { return fmt("LA_%08x", a); }  // the code after a branch whose delay slot is a jump target
 std::string addr(std::uint32_t a) { return fmt("0x%08xu", a); }
 bool is(const Insn& i, const char* name) { return std::strcmp(i.name, name) == 0; }
 
@@ -157,7 +159,7 @@ std::string condition(const Insn& i) {
 
 struct Reach {
   std::map<std::uint32_t, Insn> insns;
-  std::set<std::uint32_t> labels, back, slots;
+  std::set<std::uint32_t> labels, slots;
 };
 
 class Generator {
@@ -197,9 +199,8 @@ private:
   Reach reach(std::uint32_t entry) const {
     Reach r;
     std::deque<std::uint32_t> work{entry};
-    auto land = [&](std::uint32_t from, std::uint32_t target) {
+    auto land = [&](std::uint32_t, std::uint32_t target) {
       r.labels.insert(target);
-      if (target <= from) r.back.insert(target);
       work.push_back(target);
     };
     while (!work.empty()) {
@@ -243,11 +244,12 @@ private:
     return r;
   }
 
+  // The instructions charged when control lands at `pc`: up to and including the next branch or jump and its delay slot (docs/adr/0007).
   static unsigned block_len(const Reach& r, std::uint32_t pc) {
     unsigned n = 0;
     for (;;) {
       const auto it = r.insns.find(pc);
-      if (it == r.insns.end() || !it->second.valid() || n >= 256) break;
+      if (it == r.insns.end() || !it->second.valid()) break;
       ++n;
       if (it->second.has_delay_slot()) { ++n; break; }
       if (!it->second.falls_through()) break;
@@ -337,18 +339,36 @@ private:
     std::set<std::uint32_t> labels = r.labels;
     labels.insert(extra.begin(), extra.end());
     std::string body;
+    bool entry_inside = false;  // the entry is not the lowest address: the body is entered there, after the charge of the head
     if (!r.insns.empty() && r.insns.begin()->first != entry && r.insns.count(entry)) {
+      entry_inside = true;
       labels.insert(entry);
-      body += "  goto " + label(entry) + ";\n";
+      body += "  goto " + label_in(entry) + ";\n";
     }
+    // A block starts where control lands: the function entry, a jump target, the instruction after a branch, call or jump with its delay slot
+    // (the return of a call, a branch not taken). Entering a block charges all of it; a jump target in the middle of straight-line code is entered
+    // at `L_x` (charges the rest of the block) and straight-line code falls in at `LB_x` (already charged).
+    std::set<std::uint32_t> lands, entered_in;  // entered_in: where some `goto LB_x` leads
+    for (const auto& [at, ins] : r.insns) {
+      if (!ins.valid() || !ins.has_delay_slot()) continue;
+      lands.insert(at + 8);
+      if (labels.count(at + 4)) entered_in.insert(at + 8);
+    }
+    for (const std::uint32_t l : labels)
+      if (!lands.count(l)) entered_in.insert(l);
+    if (entry_inside) entered_in.insert(entry);
     std::set<std::uint32_t> consumed;
     for (auto it = r.insns.begin(); it != r.insns.end(); ++it) {
       const std::uint32_t pc = it->first;
       const Insn& i = it->second;
       if (consumed.count(pc)) continue;
-      if (labels.count(pc)) {
-        body += label(pc) + ":;\n" + (trace_blocks ? fmt("  trace_block(c, %s);\n", addr(pc).c_str()) : std::string());
-        if (r.back.count(pc)) body += fmt("  tick(c, %u);\n", block_len(r, pc));
+      const bool is_label = labels.count(pc) != 0, is_land = lands.count(pc) != 0;
+      if (is_label && !is_land) body += "  goto " + label_in(pc) + ";\n";
+      if (is_label) body += label(pc) + ":;\n";
+      if (is_label || is_land) {
+        body += fmt("  tick(c, %u);\n", block_len(r, pc));
+        if (entered_in.count(pc)) body += label_in(pc) + ":;\n";
+        if (trace_blocks && is_label) body += fmt("  trace_block(c, %s);\n", addr(pc).c_str());
       }
       count(i);
       if (!i.valid()) {
@@ -371,17 +391,20 @@ private:
       count(sit->second);
       control(body, i, sit->second);
       consumed.insert(pc + 4);
-      if (labels.count(pc + 4)) {
-        // A branch lands on the slot itself: it needs the slot as an instruction of its own.
-        const std::string s = statement(sit->second);
-        body += label(pc + 4) + ":;\n  " + s + "\n";
-        if (i.flow == Flow::Branch || i.flow == Flow::BranchLikely || i.flow == Flow::Call || i.flow == Flow::CallReg) {
-          // falls into the instruction after the slot, as it does in the straight path
-        }
-      }
       const bool falls = i.flow == Flow::Branch || i.flow == Flow::BranchLikely || i.flow == Flow::Call || i.flow == Flow::CallReg;
+      if (labels.count(pc + 4)) {
+        // A branch lands on the slot itself: it needs the slot as an instruction of its own. The straight path (a branch not taken, a call that
+        // returned) skips it and is charged where it lands, after the slot; the jump into the slot charges the block from there, which runs
+        // on into the instruction after the slot without another charge.
+        const std::string s = statement(sit->second);
+        if (falls) body += "  goto " + label_after(pc + 8) + ";\n";
+        body += label(pc + 4) + ":;\n  " + fmt("tick(c, %u);\n  ", block_len(r, pc + 4)) + s + "\n";
+        body += r.insns.count(pc + 8) ? "  goto " + label_in(pc + 8) + ";\n" : "  bad_code(c, " + addr(pc + 8) + ", \"execution runs off the recompiled code\");\n";
+        if (falls) body += label_after(pc + 8) + ":;\n";
+      }
       if (falls && !r.insns.count(pc + 8)) body += "  bad_code(c, " + addr(pc + 8) + ", \"execution runs off the recompiled code\");\n";
     }
+    // The entry is charged here, whatever address the body starts at; the code jumps into the body after the charge of its own block.
     const std::string head = fmt("  tick(c, %u);\n", block_len(r, entry));
     return "void " + func_name(entry) + "(Cpu& c) {\n  [[maybe_unused]] const u32 ra0_ = c.r[31];\n" + head + body + "}\n";
   }
