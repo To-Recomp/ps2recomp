@@ -359,6 +359,7 @@ void Machine::on_vblank() {
     next += std::chrono::microseconds(kVblankUs);
     std::this_thread::sleep_until(next);
   }
+  if (frame_hook) frame_hook();
   if (opt.frames && frames_shown >= opt.frames) {
     quitting = true;
     stop_flag = true;

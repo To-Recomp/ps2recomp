@@ -22,6 +22,9 @@ public:
   void publish_frame(const Frame& frame);
   // Called on a game thread for every block of mixed audio (44.1 kHz, 16-bit stereo).
   void queue_audio(const s16* stereo, u32 frames);
+  // Called on the game thread once per frame after its sound was queued: waits until the next frame is due. The sound device's clock paces the
+  // game while it plays; a wall clock at 59.94 frames per second does before the device starts and without one.
+  void pace();
   // Shows pictures and handles input until the window is closed or `stop` returns true. `input` receives the PSP button bits and the left
   // stick (0..255, 128 centred) every iteration. Main thread only.
   void run(const std::function<bool()>& stop, const std::function<void(u32 buttons, u8 lx, u8 ly)>& input);

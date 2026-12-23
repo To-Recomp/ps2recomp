@@ -20,6 +20,8 @@ namespace psprt {
 //                             (test aid: cheats, forced game states); repeatable
 //   --alias FROM=TO           serve the disc file TO whenever the game names a path ending in FROM (test aid, e.g. FROM=movie/op.pmf
 //                             TO=PSP_GAME/USRDIR/movie/09.pmf); repeatable
+//   --control                 play from stdin/stdout: one command per line (run N, press BUTTONS HOLD, shot PATH, peek/poke ADDR..., dump PATH,
+//                             hash, quit), one answer line each; headless; see psprt/control.hpp
 //   --hash-log                print "<frame> <hash>" of every displayed frame (differential checks)
 //   --interpret               run everything in the interpreter instead of the generated code
 //   --realtime                pace to 59.94 frames per second (always on with a window)

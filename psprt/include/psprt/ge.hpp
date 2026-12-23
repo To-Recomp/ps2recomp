@@ -23,6 +23,7 @@
 // no colour test, no specular lighting, environment-mapped texgen falls back to UV, a command budget of 100M per run aborts runaway lists,
 // the vertex z range is clipped only at the near plane, framebuffer/z writes need the range to be backed by memory.
 #include <map>
+#include <string>
 #include <vector>
 
 #include "psprt/types.hpp"
@@ -63,6 +64,9 @@ class Ge {
   // Statistics: how often each command number was executed, and the primitives drawn.
   std::map<u32, u64> command_counts;
   u64 prims = 0, triangles = 0, sprites = 0;
+  // Primitives (and patch commands) drawn with state the rasteriser may only approximate: lighting, fog, stencil test, DXT textures, morphing,
+  // skinning, indexed vertices, patches. Printed with PSPRT_STATS; a feature that never shows up in a game's pictures needs no further work.
+  std::map<std::string, u64> features;
 
  private:
   struct List {

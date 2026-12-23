@@ -6,12 +6,16 @@
 #include <SDL.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
-#include <deque>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 
 #include "psprt/machine.hpp"
+#include "psprt/pcm_queue.hpp"
 
 namespace psprt {
 
@@ -43,20 +47,27 @@ struct SdlFrontend::Impl {
   SDL_Texture* texture = nullptr;
   SDL_GameController* pad = nullptr;
   SDL_AudioDeviceID audio = 0;
-  std::mutex mu;
+  std::mutex mu;  // the picture only: the sound device callback never takes it
   std::vector<u32> frame;
   bool fresh = false;
-  std::deque<s16> samples;  // interleaved stereo waiting for the device
-  bool playing = false;     // false until kPrebuffer frames are queued (and again after an underrun): the device gets silence meanwhile
-  bool started = false;     // the first prebuffer was played: silence from now on is a dropout
-  u64 underruns = 0;        // times the device found the queue empty while playing
-  u64 silent_frames = 0;    // stereo frames of silence the device played after the start (underruns and the refill that follows)
-  u64 dropped_frames = 0;   // stereo frames discarded because the game ran more than half a second ahead of the device
+  PcmQueue queue;
+  AudioPacer pacer;
+  u64 seen_underruns = 0;
+  // Device callback timing (written by the callback, read at exit and by the pacer).
+  std::atomic<u64> last_callback_ns{0}, callbacks{0}, max_gap_ns{0}, late_callbacks{0};
+  u64 callback_period_ns = 0;
+  // Wall-clock pacing while the device is not consuming (before the first prebuffer, device stalled or absent).
+  std::chrono::steady_clock::time_point next_frame{};
+  u64 paced_frames = 0, wall_frames = 0;
+  u32 min_fill = ~0u;
+  u64 fill_sum = 0, fill_samples = 0;
+  u64 last_pace_exit_ns = 0, max_compute_ns = 0, slow_frames = 0, very_slow_frames = 0;  // game thread: time from one pace() to the next, minus the wait
+  u64 max_upload_ns = 0, max_present_ns = 0, slow_presents = 0;  // window thread: how long the display server kept it
 };
 
-// The game thread delivers one video frame of sound (~735 frames) per presented frame; a late frame must not leave holes in the sound, so playing
-// starts only with ~70 ms in the queue.
-constexpr size_t kPrebuffer = 3072 * 2;
+constexpr int kDeviceSamples = 1024;  // frames per device callback (23 ms)
+
+static u64 now_ns() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 
 SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen) : impl_(new Impl) {
   SDL_SetMainReady();
@@ -81,28 +92,26 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen) : impl_(
   want.freq = 44100;
   want.format = AUDIO_S16SYS;
   want.channels = 2;
-  want.samples = 1024;
+  want.samples = kDeviceSamples;
   want.userdata = impl_;
   want.callback = [](void* user, Uint8* out, int len) {
     Impl& im = *static_cast<Impl*>(user);
-    std::lock_guard<std::mutex> lk(im.mu);
-    s16* o = reinterpret_cast<s16*>(out);
-    const int n = len / 2;
-    if (!im.playing && im.samples.size() >= kPrebuffer) im.playing = im.started = true;
-    for (int i = 0; i < n; ++i) {
-      if (!im.playing || im.samples.empty()) {
-        o[i] = 0;
-        if (im.started && !(i & 1)) ++im.silent_frames;
-        if (im.playing) { im.playing = false; ++im.underruns; }  // underrun: refill before playing on
-      } else {
-        o[i] = im.samples.front();
-        im.samples.pop_front();
-      }
+    const u64 t = now_ns(), last = im.last_callback_ns.exchange(t, std::memory_order_relaxed);
+    if (last) {
+      const u64 gap = t - last;
+      if (gap > im.max_gap_ns.load(std::memory_order_relaxed)) im.max_gap_ns.store(gap, std::memory_order_relaxed);
+      if (im.callback_period_ns && gap > im.callback_period_ns * 3 / 2) im.late_callbacks.fetch_add(1, std::memory_order_relaxed);
     }
+    im.callbacks.fetch_add(1, std::memory_order_relaxed);
+    im.queue.pull(reinterpret_cast<s16*>(out), static_cast<u32>(len) / 4);
   };
   SDL_AudioSpec got{};
   s.audio = SDL_OpenAudioDevice(nullptr, 0, &want, &got, 0);
-  if (s.audio) SDL_PauseAudioDevice(s.audio, 0);
+  if (s.audio) {
+    s.callback_period_ns = static_cast<u64>(got.samples) * 1000000000ull / static_cast<u64>(got.freq ? got.freq : 44100);
+    s.queue.set_prebuffer(s.pacer.target());
+    SDL_PauseAudioDevice(s.audio, 0);
+  }
   else std::fprintf(stderr, "SDL audio: %s (no sound)\n", SDL_GetError());
 }
 
@@ -110,7 +119,16 @@ SdlFrontend::~SdlFrontend() {
   Impl& s = *impl_;
   if (s.audio) {
     SDL_CloseAudioDevice(s.audio);
-    std::fprintf(stderr, "sound: %llu underruns, %.0f ms of silence after the start, %.0f ms dropped\n", static_cast<unsigned long long>(s.underruns), s.silent_frames * 1000.0 / 44100, s.dropped_frames * 1000.0 / 44100);
+    std::fprintf(stderr, "sound: %llu underruns, %.0f ms of silence after the start, %.0f ms dropped\n", static_cast<unsigned long long>(s.queue.underruns()),
+                 s.queue.silent_frames() * 1000.0 / 44100, s.queue.dropped_frames() * 1000.0 / 44100);
+    std::fprintf(stderr, "sound device: %llu callbacks of %.1f ms, %llu late, longest gap %.1f ms; queue %.0f ms on average, %.0f ms at the lowest, target %.0f ms; %llu frames paced by the device, %llu by the clock\n",
+                 static_cast<unsigned long long>(s.callbacks.load()), s.callback_period_ns / 1e6, static_cast<unsigned long long>(s.late_callbacks.load()),
+                 s.max_gap_ns.load() / 1e6, s.fill_samples ? s.fill_sum * 1000.0 / 44100 / s.fill_samples : 0.0, s.min_fill == ~0u ? 0.0 : s.min_fill * 1000.0 / 44100,
+                 s.pacer.target() * 1000.0 / 44100, static_cast<unsigned long long>(s.paced_frames), static_cast<unsigned long long>(s.wall_frames));
+    std::fprintf(stderr, "game thread: %llu frames took longer than a video frame to run (%llu longer than two), longest %.1f ms\n", static_cast<unsigned long long>(s.slow_frames),
+                 static_cast<unsigned long long>(s.very_slow_frames), s.max_compute_ns / 1e6);
+    std::fprintf(stderr, "window: longest texture upload %.1f ms, longest present %.1f ms, %llu presents over 100 ms\n", s.max_upload_ns / 1e6, s.max_present_ns / 1e6,
+                 static_cast<unsigned long long>(s.slow_presents));
   }
   if (s.pad) SDL_GameControllerClose(s.pad);
   if (s.texture) SDL_DestroyTexture(s.texture);
@@ -127,20 +145,49 @@ void SdlFrontend::publish_frame(const Frame& f) {
   impl_->fresh = true;
 }
 
-void SdlFrontend::queue_audio(const s16* stereo, u32 frames) {
-  std::lock_guard<std::mutex> lk(impl_->mu);
-  impl_->samples.insert(impl_->samples.end(), stereo, stereo + 2 * static_cast<size_t>(frames));
-  constexpr size_t kMax = 44100 * 2 / 2;  // half a second: drop the oldest when the game runs ahead of the device
-  while (impl_->samples.size() > kMax) {
-    impl_->samples.pop_front();
-    impl_->samples.pop_front();
-    ++impl_->dropped_frames;
+void SdlFrontend::queue_audio(const s16* stereo, u32 frames) { impl_->queue.push(stereo, frames); }
+
+void SdlFrontend::pace() {
+  Impl& s = *impl_;
+  using clk = std::chrono::steady_clock;
+  constexpr auto kFrame = std::chrono::microseconds(Machine::kVblankUs);
+  const u64 now = now_ns(), last = s.last_callback_ns.load(std::memory_order_relaxed);
+  if (s.last_pace_exit_ns) {
+    const u64 compute = now - s.last_pace_exit_ns;
+    s.max_compute_ns = std::max(s.max_compute_ns, compute);
+    if (compute > 16683000ull) ++s.slow_frames;
+    if (compute > 33366000ull) ++s.very_slow_frames;
   }
+  struct Stamp { Impl& s; ~Stamp() { s.last_pace_exit_ns = now_ns(); } } stamp{s};
+  // The device sets the speed once it plays and keeps calling back; otherwise the wall clock does.
+  const bool device = s.audio && s.queue.started() && last && now - last < 250000000ull;
+  if (s.audio && s.queue.underruns() != s.seen_underruns) {  // the host was too busy for this much queued sound: queue more
+    s.seen_underruns = s.queue.underruns();
+    s.pacer.underrun();
+    s.queue.set_prebuffer(s.pacer.target());
+  }
+  if (device) {
+    const u32 fill = s.queue.fill();
+    s.min_fill = std::min(s.min_fill, fill);
+    s.fill_sum += fill;
+    ++s.fill_samples;
+    ++s.paced_frames;
+    const u32 wait = s.pacer.wait_us(fill);
+    if (wait) std::this_thread::sleep_for(std::chrono::microseconds(wait));
+    s.next_frame = clk::now();  // the clock resumes from here if the device stops
+    return;
+  }
+  ++s.wall_frames;
+  auto t = clk::now();
+  if (s.next_frame.time_since_epoch().count() == 0 || t - s.next_frame > std::chrono::milliseconds(100)) s.next_frame = t;  // do not run fast to catch up
+  s.next_frame += kFrame;
+  std::this_thread::sleep_until(s.next_frame);
 }
 
 void SdlFrontend::run(const std::function<bool()>& stop, const std::function<void(u32 buttons, u8 lx, u8 ly)>& input) {
   Impl& s = *impl_;
-  bool quit = false;
+  bool quit = false, upload = false;
+  std::vector<u32> shown;
   while (!quit && !stop()) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
@@ -172,15 +219,28 @@ void SdlFrontend::run(const std::function<bool()>& stop, const std::function<voi
     }
     input(buttons, static_cast<u8>(lx), static_cast<u8>(ly));
     {
-      std::lock_guard<std::mutex> lk(s.mu);
-      if (s.fresh) {
-        SDL_UpdateTexture(s.texture, nullptr, s.frame.data(), 480 * 4);
-        s.fresh = false;
+      {
+        std::lock_guard<std::mutex> lk(s.mu);  // only the swap under the lock: the upload may wait for the display server
+        if (s.fresh) {
+          std::swap(s.frame, shown);
+          s.fresh = false;
+          upload = true;
+        }
+      }
+      if (upload) {
+        const u64 t = now_ns();
+        SDL_UpdateTexture(s.texture, nullptr, shown.data(), 480 * 4);
+        s.max_upload_ns = std::max(s.max_upload_ns, now_ns() - t);
+        upload = false;
       }
     }
     SDL_RenderClear(s.renderer);
     SDL_RenderCopy(s.renderer, s.texture, nullptr, nullptr);
+    const u64 t_present = now_ns();
     SDL_RenderPresent(s.renderer);
+    const u64 present_ns = now_ns() - t_present;
+    s.max_present_ns = std::max(s.max_present_ns, present_ns);
+    if (present_ns > 100000000ull) ++s.slow_presents;
     SDL_Delay(4);
   }
 }
