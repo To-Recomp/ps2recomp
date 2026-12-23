@@ -45,13 +45,14 @@ void test_return_through_rewritten_ra() {
 }
 
 // `j stub` is a tail call of an imported function: the HLE function runs (the stub's own code never does) and the caller of the tail-calling
-// function gets the result. The same through `jr t9` (a function pointer to an import).
+// function gets the result. The same through `jr t9` (a function pointer to an import), with generated code (interpreted code reached from it, the
+// translation's patch code) and with --interpret.
 void test_tail_call_of_import_stub() {
   static const ImportDesc imports[] = {{kBase + 0x300, "Kernel_Library", 0x092968f8u, "sceKernelCpuSuspendIntr"}};
   static const ModuleDesc md = {"test", kBase, kBase, kBase + 0x400, 0, 0, 0, 0, 0, 0, nullptr, 0, imports, 1};
-  for (int via_register = 0; via_register < 2; ++via_register) {
+  for (int via_register = 0; via_register < 4; ++via_register) {
     Options o;
-    o.interpret = true;
+    o.interpret = via_register < 2;
     Env e(o);
     bind_imports(e.m, md);
     const u32 tail = kBase + 0x100;
@@ -59,7 +60,7 @@ void test_tail_call_of_import_stub() {
     const u32 stub_code[] = {jr(ra), nop};  // what the image holds at a stub: must never run
     std::memcpy(e.m.host_ptr(kBase, sizeof main_code), main_code, sizeof main_code);
     std::memcpy(e.m.host_ptr(kBase + 0x300, sizeof stub_code), stub_code, sizeof stub_code);
-    if (via_register) {
+    if (via_register & 1) {
       const u32 code[] = {lui(8, kBase >> 16), addiu(8, 8, 0x300), jr(8), nop};
       std::memcpy(e.m.host_ptr(tail, sizeof code), code, sizeof code);
     } else {

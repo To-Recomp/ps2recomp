@@ -327,7 +327,7 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
       case Kind::Jump:
         exec(c, pc + 4, slot);
         c.r[0] = 0;
-        if (c.m.opt.interpret && is_import_stub(target)) {  // a tail call of an imported function (--interpret only): the HLE runs, then this function returns
+        if (is_import_stub(target)) {  // a tail call of an imported function: the HLE runs, then this function returns
           call_native(c, target);
           if (leave(c.r[31])) return;
           break;
@@ -340,7 +340,7 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
         c.r[0] = 0;
         if (i.rs() == 31) {
           if (leave(t)) return;
-        } else if (c.m.opt.interpret && is_import_stub(t)) {
+        } else if (is_import_stub(t)) {
           call_native(c, t);
           if (leave(c.r[31])) return;
         } else {
