@@ -186,26 +186,41 @@ void fill_state(replay::Vu1Regs& r, std::vector<std::uint8_t>& data) {
   }
 }
 
+void check_engine(const Prog& p, const replay::Vu1Regs& regs, const std::vector<std::uint8_t>& data, vu1ref::Core& ref, const Sink& s2, const std::string& e2, int seed_info, int variant);
+
 void run_one(int seed_info) {
   const Prog p = make_program();
   replay::Vu1Regs regs;
   std::vector<std::uint8_t> data;
   fill_state(regs, data);
-  vu1::Core fast;
   vu1ref::Core ref;
-  Sink s1, s2;
-  fast.sink = &s1;
+  Sink s2;
   ref.sink = &s2;
-  setup(fast, p, rng);
   setup(ref, p, rng);
-  std::memcpy(fast.data, data.data(), data.size());
   std::memcpy(ref.data, data.data(), data.size());
-  fast.load_regs(regs);
   ref.load_regs(regs);
-  std::string e1, e2;
-  try { fast.run(0); } catch (const Fault& f) { e1 = f.what(); }
+  std::string e2;
   try { ref.run(0); } catch (const Fault& f) { e2 = f.what(); }
-  CHECK(e1 == e2, "program %d: fault differs: '%s' vs reference '%s'", seed_info, e1.c_str(), e2.c_str());
+  // The engine twice where the CPU has AVX2: with the 256-bit FMAC routines and with the SSE2 ones (identical results by construction,
+  // which this checks); the pairs of a Core are decoded with whichever set is selected when it first runs them.
+  for (int variant = 0; variant < 2; ++variant) {
+    if (variant == 1 && !vu1::avx2_active()) break;
+    vu1::force_sse2(variant == 1);
+    check_engine(p, regs, data, ref, s2, e2, seed_info, variant);
+  }
+  vu1::force_sse2(false);
+}
+
+void check_engine(const Prog& p, const replay::Vu1Regs& regs, const std::vector<std::uint8_t>& data, vu1ref::Core& ref, const Sink& s2, const std::string& e2, int seed_info, int variant) {
+  vu1::Core fast;
+  Sink s1;
+  fast.sink = &s1;
+  setup(fast, p, rng);
+  std::memcpy(fast.data, data.data(), data.size());
+  fast.load_regs(regs);
+  std::string e1;
+  try { fast.run(0); } catch (const Fault& f) { e1 = f.what(); }
+  CHECK(e1 == e2, "program %d (variant %d): fault differs: '%s' vs reference '%s'", seed_info, variant, e1.c_str(), e2.c_str());
   if (!e1.empty() || !e2.empty()) return;
   replay::Vu1Regs a, b;
   fast.save_regs(a);
@@ -221,8 +236,8 @@ void run_one(int seed_info) {
     if (std::memcmp(fast.data, ref.data, 16384)) std::printf("  data memory differs\n");
     for (std::size_t i = 0; i < p.pairs.size() && i < 20; ++i) std::printf("    %2zu: %08x %08x\n", i, static_cast<std::uint32_t>(p.pairs[i] >> 32), static_cast<std::uint32_t>(p.pairs[i]));
   }
-  CHECK(same, "program %d: the machine differs from the reference", seed_info);
-  CHECK(s1.h == s2.h && s1.n == s2.n, "program %d: packets differ", seed_info);
+  CHECK(same, "program %d (variant %d): the machine differs from the reference", seed_info, variant);
+  CHECK(s1.h == s2.h && s1.n == s2.n, "program %d (variant %d): packets differ", seed_info, variant);
 }
 
 }  // namespace

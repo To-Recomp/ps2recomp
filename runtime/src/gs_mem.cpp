@@ -2,6 +2,7 @@
 #include "ps2rt/gs_mem.hpp"
 
 #include <cstring>
+#include <vector>
 
 namespace ps2rt {
 namespace gsmem {
@@ -44,6 +45,7 @@ unsigned col4(unsigned x, unsigned y) {
 
 struct Tables {
   Fmt f32, f32z, f16, f16s, f16z, f16sz, f8, f4;
+  std::vector<std::uint16_t> pages[8];  // the page tables Fmt::pix points to
   Tables() {
     init(f32, 32, 6, 5, 3, 3, false, kBlk32);
     init(f32z, 32, 6, 5, 3, 3, false, kBlk32Z);
@@ -53,6 +55,20 @@ struct Tables {
     init(f16sz, 16, 6, 6, 4, 3, false, kBlk16SZ);
     init(f8, 8, 7, 6, 4, 4, true, kBlk32);
     init(f4, 4, 7, 7, 5, 4, true, kBlk16);
+    Fmt* all[8] = {&f32, &f32z, &f16, &f16s, &f16z, &f16sz, &f8, &f4};
+    for (int i = 0; i < 8; ++i) {
+      Fmt& f = *all[i];
+      std::vector<std::uint16_t>& t = pages[i];
+      t.resize(static_cast<std::size_t>(1) << (f.pw_sh + f.ph_sh));
+      for (unsigned y = 0; y < (1u << f.ph_sh); ++y)
+        for (unsigned x = 0; x < (1u << f.pw_sh); ++x) {
+          const unsigned bx = x >> f.bw_sh, by = y >> f.bh_sh;
+          const unsigned block = f.blk[(by << f.grid_sh) + bx];
+          const unsigned c = f.col[((y & ((1u << f.bh_sh) - 1)) << f.bw_sh) + (x & ((1u << f.bw_sh) - 1))];
+          t[(static_cast<std::size_t>(y) << f.pw_sh) + x] = static_cast<std::uint16_t>(block * static_cast<unsigned>(f.upb) + c);
+        }
+      f.pix = t.data();
+    }
   }
   static void init(Fmt& f, int bits, int pw, int ph, int bw, int bh, bool wide, const std::uint8_t* blk) {
     f.unit_bits = bits;

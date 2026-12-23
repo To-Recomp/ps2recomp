@@ -138,6 +138,7 @@ void Impl::write_reg(u8 reg, u64 v) {
 
 void Gs::write_reg(u8 reg, u64 value) {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  gen_.fetch_add(1, std::memory_order_relaxed);
   BackendScope bs(impl_->backend.get());
   ++stat_regs_[reg & 0x7F];
   stat_last_[reg & 0x7F] = value;
@@ -166,6 +167,7 @@ void Gs::write_event(u8 reg, u64 value) {
 }
 void Gs::execute(const Op* ops, std::size_t count) {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  gen_.fetch_add(1, std::memory_order_relaxed);
   BackendScope bs(impl_->backend.get());
   if (shadow_) shadow_->execute(ops, count);
   if (cap_ && (!cap_->max_ops || cap_->written < cap_->max_ops)) {
@@ -213,6 +215,7 @@ void Gs::execute(const Op* ops, std::size_t count) {
 }
 void Gs::write_image(const u8* data, std::size_t bytes) {
   std::lock_guard<std::recursive_mutex> g(mu_);
+  gen_.fetch_add(1, std::memory_order_relaxed);
   BackendScope bs(impl_->backend.get());
   stat_image_bytes_ += bytes;
   impl_->host_write(data, bytes);
@@ -435,6 +438,7 @@ Gs::u64 Gs::priv_read(u32 offset) {
 
 void Gs::priv_write(u32 offset, u64 value) {
   Impl& s = *impl_;
+  gen_.fetch_add(1, std::memory_order_relaxed);
   if (offset == 0x1000 && (value & 0x100) && drain_) drain_();  // a RESET also stops a transfer in progress: the drawing state is the worker's
   std::unique_lock<std::recursive_mutex> dg(mu_, std::defer_lock);
   if (offset == 0x1000 && (value & 0x100)) dg.lock();
@@ -476,12 +480,6 @@ bool Gs::take_interrupt() {
 
 namespace {
 using u32 = std::uint32_t;
-struct Circuit {
-  bool on = false;
-  int psm = 0;
-  u32 fbp = 0, fbw = 0, dbx = 0, dby = 0;
-  int x = 0, y = 0, w = 0, h = 0;  // placement on the canvas (after magnification division)
-};
 
 inline u32 expand_pixel(const std::uint8_t* vram, int psm, u32 bp, u32 bw, u32 x, u32 y, u32& alpha) {
   u32 raw = gsmem::read_pixel(vram, psm, bp, bw, x, y);
@@ -498,9 +496,9 @@ inline u32 expand_pixel(const std::uint8_t* vram, int psm, u32 bp, u32 bw, u32 x
 }
 }  // namespace
 
-bool Impl::frame_compose(Frame& out) {
-  flush_batch();
-  mem_read(0, 4u << 20);
+// The video output as the privileged registers set it up: which read circuits are on, where their buffers are and how they are laid out
+// and blended on the output canvas. False when nothing is shown.
+bool Impl::display_layout(GsDisplay& out) {
   u64 priv[0x10];
   {
     std::lock_guard<std::mutex> pg(pmu);
@@ -508,13 +506,13 @@ bool Impl::frame_compose(Frame& out) {
   }
   const u64 pmode = priv[0];
   // SMODE2 INT and FFMD both set: the display reads each frame-buffer line for two output lines (a field's worth of lines per field).
-  const bool double_lines = (priv[0x20 >> 4] & 3) == 3;
-  Circuit c[2];
+  out.double_lines = (priv[0x20 >> 4] & 3) == 3;
+  GsCircuit* c = out.c;
   int left = 1 << 30, top = 1 << 30;
   for (int i = 0; i < 2; ++i) {
     const u64 fb = priv[(i == 0 ? 0x70 : 0x90) >> 4];
     const u64 dp = priv[(i == 0 ? 0x80 : 0xA0) >> 4];
-    Circuit& k = c[i];
+    GsCircuit& k = c[i];
     k.psm = static_cast<int>((fb >> 15) & 0x1F);
     if (!((pmode >> i) & 1)) continue;
     if (k.psm != gsmem::kCT32 && k.psm != gsmem::kCT24 && k.psm != gsmem::kCT16 && k.psm != gsmem::kCT16S) continue;
@@ -534,29 +532,49 @@ bool Impl::frame_compose(Frame& out) {
   }
   if (!c[0].on && !c[1].on) return false;
   int W = 0, H = 0;
-  for (auto& k : c)
-    if (k.on) {
+  for (int i = 0; i < 2; ++i)
+    if (GsCircuit& k = c[i]; k.on) {
       k.x -= left;
       k.y -= top;
       W = std::max(W, k.x + k.w);
       H = std::max(H, k.y + k.h);
     }
-  W = std::min(W, 2048);
-  H = std::min(H, 2048);
-  const u64 bgc = priv[0xE0 >> 4];
-  const u32 bg = static_cast<u32>(bgc & 0xFFFFFFu);
+  out.width = std::min(W, 2048);
+  out.height = std::min(H, 2048);
+  out.bg = static_cast<u32>(priv[0xE0 >> 4] & 0xFFFFFFu);
+  out.mmod = (pmode >> 5) & 1;
+  out.amod = (pmode >> 6) & 1;
+  out.slbg = (pmode >> 7) & 1;
+  out.alp = static_cast<u32>((pmode >> 8) & 0xFF);
+  return true;
+}
+
+bool Impl::frame_compose(Frame& out) {
+  flush_batch();
+  GsDisplay disp;
+  if (!display_layout(disp)) return false;
+  const GsCircuit* c = disp.c;
+  // the host backend writes back what the picture shows, not everything it has drawn
+  for (int i = 0; i < 2; ++i) {
+    if (!c[i].on) continue;
+    u64 lo, hi;
+    const int rows = (c[i].h - 1) >> (disp.double_lines ? 1 : 0);
+    gs_page_range(gsmem::fmt_of(c[i].psm), c[i].fbp, c[i].fbw, static_cast<int>(c[i].dby), static_cast<int>(c[i].dby) + rows, lo, hi);
+    mem_read(lo, hi);
+  }
+  const int W = disp.width, H = disp.height;
+  const bool double_lines = disp.double_lines, mmod = disp.mmod, amod = disp.amod, slbg = disp.slbg;
+  const u32 bg = disp.bg, alp = disp.alp;
   out.width = W;
   out.height = H;
   out.rgba.assign(static_cast<std::size_t>(W) * static_cast<std::size_t>(H), 0xFF000000u | bg);
-  const bool mmod = (pmode >> 5) & 1, amod = (pmode >> 6) & 1, slbg = (pmode >> 7) & 1;
-  const u32 alp = static_cast<u32>((pmode >> 8) & 0xFF);
   for (int y = 0; y < H; ++y) {
     u32* row = &out.rgba[static_cast<std::size_t>(y) * static_cast<std::size_t>(W)];
     for (int x = 0; x < W; ++x) {
       u32 col[2] = {0, 0}, al[2] = {0x80, 0x80};
       bool has[2] = {false, false};
       for (int i = 0; i < 2; ++i) {
-        const Circuit& k = c[i];
+        const GsCircuit& k = c[i];
         if (!k.on || x < k.x || y < k.y || x >= k.x + k.w || y >= k.y + k.h) continue;
         col[i] = expand_pixel(vram, k.psm, k.fbp, k.fbw, k.dbx + static_cast<u32>(x - k.x),
                             k.dby + static_cast<u32>((y - k.y) >> (double_lines ? 1 : 0)), al[i]);
@@ -753,6 +771,23 @@ bool Gs::read_frame(Frame& out) {
   std::lock_guard<std::recursive_mutex> g(mu_);
   BackendScope bs(impl_->backend.get());
   return impl_->frame_compose(out);
+}
+
+bool Gs::can_present() const { return impl_->backend && impl_->backend->can_present(); }
+
+bool Gs::present() {
+  std::lock_guard<std::recursive_mutex> g(mu_);
+  GsBackend* be = impl_->backend.get();
+  if (!be || !be->can_present()) return false;
+  BackendScope bs(be);
+  impl_->flush_batch();
+  be->flush();
+  GsDisplay disp;
+  if (!impl_->display_layout(disp)) return false;
+  if (be->present(disp)) return true;
+  Frame f;  // a buffer the backend holds no picture of (a movie frame, say): through local memory
+  if (!impl_->frame_compose(f)) return false;
+  return be->present_rgba(f.width, f.height, f.rgba.data());
 }
 
 }  // namespace ps2rt

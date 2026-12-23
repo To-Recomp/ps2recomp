@@ -462,6 +462,8 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/iop.hpp"
 #include "ps2rt/kernel.hpp"
 #include "ps2rt/png.hpp"
+#include "ps2rt/speed.hpp"
+#include "ps2rt/thread_cpu.hpp"
 #include "ps2rt/spu2.hpp"
 #include "ps2rt/vif.hpp"
 #ifdef PS2RT_SDL
@@ -503,7 +505,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -567,9 +569,11 @@ int main(int argc, char** argv) {
   struct CaptureReq { double at; std::uint64_t count; std::string path; };
   std::vector<CaptureReq> gs_captures, vu1_captures;   // --capture-gs / --capture-vu1 SECONDS COUNT FILE (see ps2rt/replay.hpp)
   int scale = 1;
+  bool speed_log = false;  // --speed: a line with the speed of the last wall second on stderr (the summary at the end is always printed)
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--trace") ps2rt::trace_enabled = true;
+    else if (a == "--speed") speed_log = true;
     else if (a == "--trace-depth" && i + 1 < argc) trace_depth = static_cast<std::size_t>(std::atoi(argv[++i]));
     else if (a == "--trace-first" && i + 1 < argc) {
       trace_first = static_cast<std::size_t>(std::atoi(argv[++i]));
@@ -715,13 +719,62 @@ int main(int argc, char** argv) {
     iop.set_cpu_trace(iop_cpu_log);
     iop.set_cpu_enabled(true);  // the program's own IOP modules (sound, streaming) run on the emulated IOP processor
     iop.attach(kernel);
+    // Speed: guest frames and guest seconds per wall second (ps2rt/speed.hpp). The window adds the pictures it shows.
+    const auto wall0 = std::chrono::steady_clock::now();
+    const std::atomic<std::uint64_t>* presented = nullptr;
+    const auto speed_sample = [&]() {
+      ps2rt::SpeedMeter::Sample s;
+      s.wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
+      s.guest_s = static_cast<double>(kernel.now_ns()) * 1e-9;
+      s.vblanks = kernel.vblanks();
+      s.presented = presented ? presented->load(std::memory_order_relaxed) : 0;
+      return s;
+    };
+    const auto speed_summary = [&]() {
+      std::fputs(ps2rt::SpeedMeter::summary(speed_sample()).c_str(), stderr);
+      const double guest = static_cast<double>(kernel.now_ns()) * 1e-9;
+      std::fprintf(stderr, "speed: CPU seconds per guest second by thread (the threads alive now): %s\n",
+                   ps2rt::format_thread_cpu(ps2rt::sample_thread_cpu(), {}, guest).c_str());
+    };
     ps2rt::Gs gs;
     std::unique_ptr<ps2rt::Gs> shadow_gs;
     if (gs_kind != "software" && gs_kind != "gl") throw std::runtime_error("--gs is software or gl");
+#ifdef PS2RT_SDL
+    // The window comes first when the GS is to draw on it: the OpenGL backend uses the window's context and shows the picture itself.
+    std::unique_ptr<ps2rt::SdlFrontend> window;
+    if (!headless) {
+      ps2rt::FrontendOptions fo;
+      fo.title = "@NS@";
+      fo.scale = scale;
+      fo.fullscreen = fullscreen;
+      fo.status = [&, meter = std::make_shared<ps2rt::SpeedMeter>()]() {
+        ps2rt::SpeedMeter::Rates r;
+        return meter->tick(speed_sample(), &r, 1.0) ? ps2rt::SpeedMeter::title("@NS@", r) : std::string();
+      };
+      for (const bool opengl : {true, false}) {
+        if (opengl && gs_kind != "gl") continue;
+        try {
+          fo.opengl = opengl;
+          window = std::make_unique<ps2rt::SdlFrontend>(gs, iop.pad_input(), fo);
+          break;
+        } catch (const std::exception& e) {
+          std::fprintf(stderr, "no %swindow (%s)%s\n", opengl ? "OpenGL " : "", e.what(), opengl ? ": trying a plain one" : ": running without one");
+        }
+      }
+      if (window) {
+        presented = &window->presented();
+        window->set_audio_source([&spu2](std::int16_t* out, std::size_t frames) { return spu2.pull(out, frames); });
+      }
+    }
+#endif
     if (gs_kind == "gl" || gs_compare) {
       std::string why;
       if (gs_kind == "gl") {
-        auto be = ps2rt::make_gl_backend(gs.vram(), &why);
+        std::unique_ptr<ps2rt::GlHost> host;
+#ifdef PS2RT_SDL
+        if (window) host = window->take_gl_host();  // null for a window without a context of its own
+#endif
+        auto be = ps2rt::make_gl_backend(gs.vram(), &why, std::move(host));
         if (!be) throw std::runtime_error("--gs gl: " + why);
         gs.set_backend(std::move(be));
       }
@@ -765,6 +818,25 @@ int main(int argc, char** argv) {
     }
 
     Helpers helpers;
+    if (speed_log) {
+      helpers.threads.emplace_back([&] {
+        ps2rt::SpeedMeter meter;
+        std::map<std::string, double> cpu_before;
+        double guest_before = 0;
+        while (!helpers.finished) {
+          helpers.sleep_unless_finished(1.0);
+          ps2rt::SpeedMeter::Rates r;
+          const ps2rt::SpeedMeter::Sample s = speed_sample();
+          if (meter.tick(s, &r, 0.5)) {
+            const auto cpu = ps2rt::sample_thread_cpu();
+            std::fprintf(stderr, "[speed] guest %.1f s: %.1f fps, %.2fx real time, %.1f pictures shown per second; CPU per guest second: %s\n", s.guest_s, r.guest_fps, r.realtime, r.present_fps,
+                         ps2rt::format_thread_cpu(cpu, cpu_before, s.guest_s - guest_before).c_str());
+            cpu_before = cpu;
+            guest_before = s.guest_s;
+          }
+        }
+      });
+    }
     std::map<std::uint32_t, unsigned> samples, thread_samples;
     if (profile) {
       helpers.threads.emplace_back([&] {
@@ -825,6 +897,7 @@ int main(int argc, char** argv) {
         helpers.sleep_unless_finished(timeout);
         if (helpers.finished) return;
         std::fprintf(stderr, "stopped after %.1f s:\n%s", timeout, kernel.describe_threads().c_str());
+        speed_summary();
         dump_trace();
         stats();
         std::fputs(hardware.stats().c_str(), stderr);
@@ -994,6 +1067,7 @@ int main(int argc, char** argv) {
     if (stop_at > 0) {
       kernel.at(to_ns(stop_at), [&] {
         std::fprintf(stderr, "stopped at %.3f s of the program's time:\n%s", stop_at, kernel.describe_threads().c_str());
+        speed_summary();
         gif.flush();
         std::fputs(gs.stats().c_str(), stderr);
         if (gs_compare) std::fprintf(stderr, "[gs-compare] at the end:\n%s", gs.compare_shadow().c_str());
@@ -1009,19 +1083,6 @@ int main(int argc, char** argv) {
     const std::uint32_t entry = elf.entry();
     const auto program = [entry](ps2rt::Cpu& c) { ps2rt::call(c, entry); };
 #ifdef PS2RT_SDL
-    std::unique_ptr<ps2rt::SdlFrontend> window;
-    if (!headless) {
-      try {
-        ps2rt::FrontendOptions fo;
-        fo.title = "@NS@";
-        fo.scale = scale;
-        fo.fullscreen = fullscreen;
-        window = std::make_unique<ps2rt::SdlFrontend>(gs, iop.pad_input(), fo);
-        window->set_audio_source([&spu2](std::int16_t* out, std::size_t frames) { return spu2.pull(out, frames); });
-      } catch (const std::exception& e) {
-        std::fprintf(stderr, "no window (%s): running without one\n", e.what());
-      }
-    }
     if (window) {  // the machine runs on its own thread, the main thread shows the picture and reads the controller
       std::atomic<bool> stop{false};
       std::exception_ptr failure;
@@ -1034,6 +1095,7 @@ int main(int argc, char** argv) {
         stop = true;
       });
       if (window->run(stop)) {  // the window was closed
+        speed_summary();
         std::fflush(stderr);
         std::_Exit(0);
       }
@@ -1048,6 +1110,7 @@ int main(int argc, char** argv) {
     (void)scale;
     kernel.run(program);
 #endif
+    speed_summary();
     std::printf("program ended, exit code %d\n", kernel.exit_code());
   } catch (const std::exception& e) {
     std::fprintf(stderr, "stopped: %s\n", e.what());

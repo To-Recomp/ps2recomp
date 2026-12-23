@@ -2,7 +2,7 @@
 // ps2-replay: runs a capture file (see ps2rt/replay.hpp) through one implementation of the unit it was taken from and prints hashes, so
 // that two implementations (or two builds) can be compared on the same input without the game.
 //
-//   ps2-replay vu1 FILE [--engine fast|ref] [--limit N] [--times N]
+//   ps2-replay vu1 FILE [--engine fast|ref] [--sse2] [--limit N] [--times N]
 //       (ref: the frozen interpreter of tests/vu1_ref) every recorded microprogram run is started again from the recorded machine; the state hash after the run and the hash of
 //       the packets it sent are compared with the ones the capturing run recorded (they come from the interpreter). Prints the
 //       counts, the wall time and a hash of all results; exit status 1 when a run differs.
@@ -159,7 +159,7 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fputs("usage: ps2-replay vu1 FILE [--engine fast|ref] [--limit N] [--times N]\n"
+    std::fputs("usage: ps2-replay vu1 FILE [--engine fast|ref] [--sse2] [--limit N] [--times N]\n"
                "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--chunk OPS] [--times N]\n", stderr);
     return 2;
   }
@@ -177,6 +177,7 @@ int main(int argc, char** argv) {
     else if (a == "--hash-every" && i + 1 < argc) hash_every = std::strtoull(argv[++i], nullptr, 0);
     else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
     else if (a == "--compare") compare = true;
+    else if (a == "--sse2") vu1::force_sse2(true);
     else if (a == "--chunk" && i + 1 < argc) chunk = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 0));
     else if (a == "--times" && i + 1 < argc) times = std::atoi(argv[++i]);
     else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }

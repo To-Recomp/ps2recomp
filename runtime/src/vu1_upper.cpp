@@ -192,7 +192,9 @@ void Core::decode(Dec& d, u64 word) {
   const auto pick = [&](Kind k, Src s, bool acc) {
     d.ufn = table.fn[static_cast<int>(k)][static_cast<int>(s)];
     d.uacc = acc;
-    d.fast = std::getenv("NOFAST") ? nullptr : fast_for(static_cast<int>(k), static_cast<int>(s), dest);
+    static const bool nofast = std::getenv("NOFAST") != nullptr;  // debugging: the scalar routines only
+    d.fast = nofast ? nullptr : fast_for(static_cast<int>(k), static_cast<int>(s), dest);
+    d.dropl = d.fast && !acc && fd && d.lvf == fd;
   };
   static const Kind kBc[7] = {Kind::Add, Kind::Sub, Kind::Madd, Kind::Msub, Kind::Max, Kind::Mini, Kind::Mul};
   if (f < 0x1C) {
@@ -211,6 +213,15 @@ void Core::decode(Dec& d, u64 word) {
     if (idx < 16) {
       static const Kind k4[4] = {Kind::Add, Kind::Sub, Kind::Madd, Kind::Msub};
       pick(k4[idx >> 2], bc(idx), true);
+    } else if ((idx >= 16 && idx <= 23) || idx == 29 || idx == 31) {
+      // conversions, ABS (the result goes to the vf register in the ft field) and CLIP (no register: the clip flag, and an FCSET in the
+      // lower half cannot act with it): the vector routines of vu1_fast.cpp
+      static const bool nofast_special = std::getenv("NOFAST") != nullptr;
+      d.fast = nofast_special ? nullptr : fast_special(idx, dest);
+      if (d.fast) {
+        d.ufd = idx == 31 ? 0 : static_cast<u8>(ft);
+        d.dropl = idx == 31 ? d.lfcset : (d.ufd && d.lvf == d.ufd);
+      }
     } else if (idx >= 24 && idx <= 27) {
       pick(Kind::Mul, bc(idx), true);
     } else if (idx == 28) {

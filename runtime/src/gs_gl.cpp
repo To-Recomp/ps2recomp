@@ -170,6 +170,148 @@ void main() {
 }
 )";
 
+// Shows the video output: a quad over the window, each fragment finds its canvas pixel and composes the two read circuits as the CPU
+// does (Gs::frame_compose), with the same integer arithmetic. A circuit's picture is a host surface (colour, RGBA8, alpha as the GS keeps
+// it: 0..255 for CT32, 0 or 128 for the other formats) or, for a CPU-composed picture, a texture of the finished canvas.
+const char kPresentVertex[] = R"(#version 330 core
+void main() {
+  vec2 p = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+const char kPresentFragment[] = R"(#version 330 core
+uniform sampler2D s0;
+uniform sampler2D s1;
+uniform ivec4 l0;     // circuit 0 on the canvas: x, y, w, h (w <= 0: off)
+uniform ivec4 l1;
+uniform ivec4 t0;     // dbx, dby, double lines, 0
+uniform ivec4 t1;
+uniform ivec4 mode;   // mmod, amod, slbg, alp
+uniform ivec4 bgc;    // background r, g, b, 0
+uniform ivec2 canvas; // canvas width, height
+uniform vec4 view;    // the canvas's rectangle on the window: x, y, w, h in pixels (y up)
+out vec4 o;
+void main() {
+  vec2 p = gl_FragCoord.xy;
+  int cx = clamp(int(floor((p.x - view.x) / view.z * float(canvas.x))), 0, canvas.x - 1);
+  int cy = clamp(int(floor((view.y + view.w - p.y) / view.w * float(canvas.y))), 0, canvas.y - 1);
+  ivec3 col0 = ivec3(0), col1 = ivec3(0);
+  int al0 = 128, al1 = 128;
+  bool has0 = l0.z > 0 && cx >= l0.x && cy >= l0.y && cx < l0.x + l0.z && cy < l0.y + l0.w;
+  bool has1 = l1.z > 0 && cx >= l1.x && cy >= l1.y && cx < l1.x + l1.z && cy < l1.y + l1.w;
+  if (has0) {
+    ivec4 t = ivec4(texelFetch(s0, ivec2(t0.x + cx - l0.x, t0.y + ((cy - l0.y) >> t0.z)), 0) * 255.0 + 0.5);
+    col0 = t.rgb; al0 = t.a;
+  }
+  if (has1) {
+    ivec4 t = ivec4(texelFetch(s1, ivec2(t1.x + cx - l1.x, t1.y + ((cy - l1.y) >> t1.z)), 0) * 255.0 + 0.5);
+    col1 = t.rgb; al1 = t.a;
+  }
+  ivec3 res = bgc.rgb;
+  if (has1 && l0.z > 0) {
+    ivec3 base = (has0 && mode.z == 0) ? col0 : bgc.rgb;
+    int a = mode.x != 0 ? mode.w : (mode.y != 0 ? al1 : al0);
+    a = min(a, 128);
+    res = (col1 * a + base * (128 - a)) >> 7;
+  } else if (has1) {
+    res = col1;
+  } else if (has0) {
+    res = col0;
+  }
+  o = vec4(vec3(res) / 255.0, 1.0);
+}
+)";
+
+// A texture whose memory is (partly) held by a host surface that is newer than local memory (the game reads its depth buffer as a T8
+// texture, page by page): the texels of those pages are made on the GPU from the surface's own picture instead of writing the pages back
+// (a read-back stalls until the GPU is idle, about a millisecond each on this machine, and the game does it dozens of times a frame).
+// Each fragment is one texel of the texture: its address in local memory is worked out with the page tables of the texture's format, the
+// memory word that holds it is rebuilt from the surface's pixels (page tables of the surface's format, run backwards), and the texel is
+// taken out of the word and run through the CLUT or the colour format exactly as decode_texture does.
+const char kReinterpFragment[] = R"(#version 330 core
+uniform usampler2D u_fwd;   // the texture format's page: unit offset by (x, y) inside the page
+uniform usampler2D u_inv;   // the surface format's page: (y << pw | x) of the pixel that holds a unit
+uniform sampler2D u_src;    // the surface (colour RGBA8 or depth)
+uniform sampler2D u_clut;   // 512 x 1: the CLUT as decoded with TEXA
+uniform ivec4 a0;           // texture: tbp (blocks), pages per row, pw_sh, ph_sh
+uniform ivec4 a1;           // texture: units per block, unit bits, kind, csa
+uniform ivec4 a2;           // texture: cap_mask, ta0, ta1, aem
+uniform ivec4 b0;           // surface: page0, pages per row, pw_sh, ph_sh
+uniform ivec4 b1;           // surface: kind (0 CT32, 1 CT16, 2 Z16), unit bits, height, 0
+uniform ivec4 dirty0, dirty1, dirty2, dirty3;  // one bit per local memory page: the pages to take from the surface
+out vec4 o;
+
+bool is_dirty(int mp) {
+  int wi = (mp >> 5) & 15;
+  ivec4 v = (wi >> 2) == 0 ? dirty0 : ((wi >> 2) == 1 ? dirty1 : ((wi >> 2) == 2 ? dirty2 : dirty3));
+  int w = (wi & 3) == 0 ? v.x : ((wi & 3) == 1 ? v.y : ((wi & 3) == 2 ? v.z : v.w));
+  return ((w >> (mp & 31)) & 1) != 0;
+}
+
+// The raw 16 or 32 bit value the surface's pixel holds in local memory.
+uint raw_of(ivec2 p) {
+  if (b1.x == 2) return uint(floor(texelFetch(u_src, p, 0).r * 65535.0 + 0.5));
+  ivec4 t = ivec4(texelFetch(u_src, p, 0) * 255.0 + 0.5);
+  if (b1.x == 0) return uint(t.r) | (uint(t.g) << 8) | (uint(t.b) << 16) | (uint(t.a) << 24);
+  return uint((t.r >> 3) | ((t.g >> 3) << 5) | ((t.b >> 3) << 10) | ((t.a >> 7) << 15));
+}
+
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int pw = a0.z, ph = a0.w;
+  int page = (p.y >> ph) * a0.y + (p.x >> pw);
+  uint off = texelFetch(u_fwd, ivec2(p.x & ((1 << pw) - 1), p.y & ((1 << ph) - 1)), 0).r;
+  uint unit = (uint(a0.x + page * 32) * uint(a1.x) + off) & uint(a2.x);
+  uint bytepos = a1.y == 4 ? (unit >> 1) : (unit * uint(a1.y >> 3));
+  int mp = int(bytepos >> 13);
+  if (!is_dirty(mp)) discard;
+  int wu = int((bytepos & 8191u) >> 2);   // word of the page that holds the texel
+  int sp = mp - b0.x;
+  int spx = sp % b0.y, spy = sp / b0.y;
+  int spw = b0.z, sph = b0.w;
+  uint word;
+  if (b1.y == 32) {
+    uint loc = texelFetch(u_inv, ivec2(wu & ((1 << spw) - 1), wu >> spw), 0).r;
+    ivec2 sxy = ivec2((spx << spw) + int(loc & uint((1 << spw) - 1)), (spy << sph) + int(loc >> spw));
+    if (sxy.y >= b1.z) discard;
+    word = raw_of(sxy);
+  } else {
+    int k0 = wu * 2, k1 = wu * 2 + 1;
+    uint l0 = texelFetch(u_inv, ivec2(k0 & ((1 << spw) - 1), k0 >> spw), 0).r;
+    uint l1 = texelFetch(u_inv, ivec2(k1 & ((1 << spw) - 1), k1 >> spw), 0).r;
+    ivec2 s0 = ivec2((spx << spw) + int(l0 & uint((1 << spw) - 1)), (spy << sph) + int(l0 >> spw));
+    ivec2 s1 = ivec2((spx << spw) + int(l1 & uint((1 << spw) - 1)), (spy << sph) + int(l1 >> spw));
+    if (s0.y >= b1.z || s1.y >= b1.z) discard;
+    word = raw_of(s0) | (raw_of(s1) << 16);
+  }
+  int kind = a1.z;
+  uint c;
+  if (kind == 0) {          // CT32
+    c = word;
+  } else if (kind == 1) {   // CT24
+    uint a = (a2.w != 0 && (word & 0xFFFFFFu) == 0u) ? 0u : uint(a2.y);
+    c = (word & 0xFFFFFFu) | (a << 24);
+  } else if (kind == 2) {   // CT16
+    uint v = (bytepos & 2u) != 0u ? (word >> 16) : (word & 0xFFFFu);
+    uint a = (a2.w != 0 && (v & 0x7FFFu) == 0u) ? 0u : (((v & 0x8000u) != 0u) ? uint(a2.z) : uint(a2.y));
+    c = ((v & 31u) << 3) | (((v >> 5) & 31u) << 11) | (((v >> 10) & 31u) << 19) | (a << 24);
+  } else {                  // indexed
+    uint idx;
+    if (kind == 3) idx = (word >> (8u * (bytepos & 3u))) & 255u;                                        // T8
+    else if (kind == 4) { uint b = (word >> (8u * (bytepos & 3u))) & 255u; idx = ((unit & 1u) != 0u ? (b >> 4) : (b & 15u)) + uint(a1.w * 16); }  // T4
+    else if (kind == 5) idx = word >> 24;                                                                // T8H
+    else if (kind == 6) idx = ((word >> 24) & 15u) + uint(a1.w * 16);                                    // T4HL
+    else idx = (word >> 28) + uint(a1.w * 16);                                                           // T4HH
+    idx &= 511u;
+    vec4 e = texelFetch(u_clut, ivec2(int(idx), 0), 0);
+    o = e;
+    return;
+  }
+  o = vec4(float(c & 255u), float((c >> 8) & 255u), float((c >> 16) & 255u), float(c >> 24)) / 255.0;
+}
+)";
+
 bool blend_supported(const GsDraw& d);
 // The blend the fixed-function path cannot do exactly: it is computed in the shader against a copy of the frame.
 inline bool shader_blend(const GsDraw& d) {
@@ -263,6 +405,9 @@ public:
     gl_->BindBufferBase(UNIFORM_BUFFER, 0, ubo_);
     gl_->GenFramebuffers(1, &fbo_);
     if (!build_program(why)) { ctx_->release(); return false; }
+    gl_->GenVertexArrays(1, &pvao_);  // no attributes: the quads of the presenting and texture passes come from gl_VertexID
+    if (ctx_->can_swap() && !build_present_program(why)) { ctx_->release(); return false; }
+    if (!build_reinterp_program(why)) { ctx_->release(); return false; }
     gl_->Enable(SCISSOR_TEST);
     gl_->Disable(DITHER);
     gl_->PixelStorei(UNPACK_ALIGNMENT, 4);
@@ -282,12 +427,21 @@ public:
 
   bool draw(const GsDraw& d, const GsVtx* v, int n) override;
   void flush() override { flush_batch(); }
+  bool can_present() const override { return ctx_->can_swap(); }
+  bool present(const GsDisplay& d) override;
+  bool present_rgba(int w, int h, const u32* rgba) override;
   void read_memory(u32 lo, u32 hi) override;
   void write_memory(u32 lo, u32 hi) override;
   std::string stats() const override;
 
 private:
   bool build_program(std::string* why);
+  bool build_present_program(std::string* why);
+  bool build_reinterp_program(std::string* why);
+  void present_quad(const GsDisplay& d, GLuint tex0, GLuint tex1);
+  GLuint table_texture(const gsmem::Fmt& f, bool inverse);
+  bool can_reinterpret(const Surf& s, const GsDraw& d) const;
+  void reinterpret_pass(GLuint dst, const GsDraw& d, const Surf& s, const u32* dirty_bits);
   bool refuse(const char* why) {
     ++refused_[why];
     return false;
@@ -317,6 +471,15 @@ private:
   int depth_ = 0;
   std::string desc_;
   GLuint vao_ = 0, vbo_ = 0, ubo_ = 0, fbo_ = 0, prog_ = 0;
+  GLuint pvao_ = 0, pprog_ = 0, ptex_ = 0;  // presenting: an empty vertex array, the program and the texture of a CPU-composed picture
+  int ptex_w_ = 0, ptex_h_ = 0;
+  GLint ploc_[10] = {};  // s0 s1 l0 l1 t0 t1 mode bgc canvas view
+  GLuint rprog_ = 0, clut_tex_ = 0;  // texels made from a host surface (kReinterpFragment): the program and the CLUT as a texture
+  GLint rloc_[14] = {};              // u_fwd u_inv u_src u_clut a0 a1 a2 b0 b1 dirty0..3
+  std::map<const gsmem::Fmt*, GLuint> fwd_tabs_, inv_tabs_;  // page tables of the formats as textures
+  u64 n_tex_gpu_ = 0;
+  bool gpu_textures_ = std::getenv("PS2RT_GL_NO_GPU_TEXTURES") == nullptr;  // debugging: read the pages back as before
+  u64 n_presented_ = 0, n_presented_cpu_ = 0;
   std::vector<std::unique_ptr<Surf>> surfs_;
   std::map<TexKey, Tex> texs_;
   u64 page_ver_[kPages] = {};
@@ -423,30 +586,34 @@ void GlBackend::upload_pages(Surf& s, int px0, int py0, int px1, int py1) {
   gl_->BindTexture(TEXTURE_2D, s.tex);
   if (!s.depth) {
     scratch_pix_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
-    for (int y = 0; y < h; ++y) {
-      u32* row = &scratch_pix_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w)];
-      for (int x = 0; x < w; ++x) {
-        const u32 idx = gsmem::index_of(f, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y));
-        if (s.psm == gsmem::kCT32) row[x] = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
-        else if (s.psm == gsmem::kCT24) row[x] = (rd32(vram_ + static_cast<std::size_t>(idx) * 4) & 0xFFFFFFu) | 0x80000000u;
-        else {
-          const u32 v = rd16(vram_ + static_cast<std::size_t>(idx) * 2);
-          row[x] = ((v & 31u) << 3) | (((v >> 5) & 31u) << 11) | (((v >> 10) & 31u) << 19) | ((v & 0x8000u) ? 0x80000000u : 0u);
-        }
-      }
+    u32* out = scratch_pix_.data();
+    const std::size_t ww = static_cast<std::size_t>(w);
+    const u32 ux = static_cast<u32>(x0), uy = static_cast<u32>(y0);
+    const u32 ux1 = static_cast<u32>(x1), uy1 = static_cast<u32>(y1);
+    if (s.psm == gsmem::kCT32) {
+      gsmem::for_each_index(f, s.bp, s.bw, ux, uy, ux1, uy1, [&](u32 x, u32 y, u32 idx) { out[(y - uy) * ww + (x - ux)] = rd32(vram_ + static_cast<std::size_t>(idx) * 4); });
+    } else if (s.psm == gsmem::kCT24) {
+      gsmem::for_each_index(f, s.bp, s.bw, ux, uy, ux1, uy1,
+                            [&](u32 x, u32 y, u32 idx) { out[(y - uy) * ww + (x - ux)] = (rd32(vram_ + static_cast<std::size_t>(idx) * 4) & 0xFFFFFFu) | 0x80000000u; });
+    } else {
+      gsmem::for_each_index(f, s.bp, s.bw, ux, uy, ux1, uy1, [&](u32 x, u32 y, u32 idx) {
+        const u32 v = rd16(vram_ + static_cast<std::size_t>(idx) * 2);
+        out[(y - uy) * ww + (x - ux)] = ((v & 31u) << 3) | (((v >> 5) & 31u) << 11) | (((v >> 10) & 31u) << 19) | ((v & 0x8000u) ? 0x80000000u : 0u);
+      });
     }
     gl_->TexSubImage2D(TEXTURE_2D, 0, x0, y0, w, h, RGBA, UNSIGNED_BYTE, scratch_pix_.data());
   } else {
     scratch_z_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+    float* out = scratch_z_.data();
+    const std::size_t ww = static_cast<std::size_t>(w);
+    const u32 ux = static_cast<u32>(x0), uy = static_cast<u32>(y0);
     const bool z16 = s.psm == gsmem::kZ16 || s.psm == gsmem::kZ16S;
     const double scale = z16 ? 1.0 / 65535.0 : (s.psm == gsmem::kZ24 ? 1.0 / 16777215.0 : 1.0 / 4294967295.0);
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        const u32 idx = gsmem::index_of(f, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y));
-        u32 raw = z16 ? rd16(vram_ + static_cast<std::size_t>(idx) * 2) : rd32(vram_ + static_cast<std::size_t>(idx) * 4);
-        if (s.psm == gsmem::kZ24) raw &= 0xFFFFFFu;
-        scratch_z_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] = static_cast<float>(static_cast<double>(raw) * scale);
-      }
+    const u32 mask = s.psm == gsmem::kZ24 ? 0xFFFFFFu : 0xFFFFFFFFu;
+    gsmem::for_each_index(f, s.bp, s.bw, ux, uy, static_cast<u32>(x1), static_cast<u32>(y1), [&](u32 x, u32 y, u32 idx) {
+      const u32 raw = z16 ? rd16(vram_ + static_cast<std::size_t>(idx) * 2) : (rd32(vram_ + static_cast<std::size_t>(idx) * 4) & mask);
+      out[(y - uy) * ww + (x - ux)] = static_cast<float>(static_cast<double>(raw) * scale);
+    });
     gl_->TexSubImage2D(TEXTURE_2D, 0, x0, y0, w, h, DEPTH_COMPONENT, FLOAT, scratch_z_.data());
   }
 }
@@ -601,42 +768,46 @@ void GlBackend::writeback_range(Surf& s, u64 lo, u64 hi) {
           scratch_pix_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
           gl_->ReadPixels(x0, y0, w, h, RGBA, UNSIGNED_BYTE, scratch_pix_.data());
           const gsmem::Fmt& fm = gsmem::fmt_of(s.psm);
-          for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-              const u32 p = scratch_pix_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
-              const u32 idx = gsmem::index_of(fm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y));
-              if (s.psm == gsmem::kCT32) {
-                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &p, 4);
-              } else if (s.psm == gsmem::kCT24) {  // the top byte of the word stays
-                u32 old = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
-                old = (old & 0xFF000000u) | (p & 0xFFFFFFu);
-                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &old, 4);
-              } else {
-                const std::uint16_t raw = static_cast<std::uint16_t>(((p & 0xFF) >> 3) | ((((p >> 8) & 0xFF) >> 3) << 5) | ((((p >> 16) & 0xFF) >> 3) << 10) | ((p >> 31) << 15));
-                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 2, &raw, 2);
-              }
-            }
+          const u32* in = scratch_pix_.data();
+          const std::size_t ww = static_cast<std::size_t>(w);
+          const u32 ux = static_cast<u32>(x0), uy = static_cast<u32>(y0), ux1 = static_cast<u32>(x1), uy1 = static_cast<u32>(y1);
+          if (s.psm == gsmem::kCT32) {
+            gsmem::for_each_index(fm, s.bp, s.bw, ux, uy, ux1, uy1, [&](u32 x, u32 y, u32 idx) { std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &in[(y - uy) * ww + (x - ux)], 4); });
+          } else if (s.psm == gsmem::kCT24) {  // the top byte of the word stays
+            gsmem::for_each_index(fm, s.bp, s.bw, ux, uy, ux1, uy1, [&](u32 x, u32 y, u32 idx) {
+              u32 old = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
+              old = (old & 0xFF000000u) | (in[(y - uy) * ww + (x - ux)] & 0xFFFFFFu);
+              std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &old, 4);
+            });
+          } else {
+            gsmem::for_each_index(fm, s.bp, s.bw, ux, uy, ux1, uy1, [&](u32 x, u32 y, u32 idx) {
+              const u32 p = in[(y - uy) * ww + (x - ux)];
+              const std::uint16_t raw = static_cast<std::uint16_t>(((p & 0xFF) >> 3) | ((((p >> 8) & 0xFF) >> 3) << 5) | ((((p >> 16) & 0xFF) >> 3) << 10) | ((p >> 31) << 15));
+              std::memcpy(vram_ + static_cast<std::size_t>(idx) * 2, &raw, 2);
+            });
+          }
         } else {
           scratch_z_.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
           gl_->ReadPixels(x0, y0, w, h, DEPTH_COMPONENT, FLOAT, scratch_z_.data());
           const gsmem::Fmt& fm = gsmem::fmt_of(s.psm);
-          for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-              const double zf = scratch_z_[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
-              const double zz = std::floor(zf * zscale + 0.5);
-              const u32 raw = zz <= 0 ? 0u : (zz >= zscale ? static_cast<u32>(zscale) : static_cast<u32>(zz));
-              const u32 idx = gsmem::index_of(fm, s.bp, s.bw, static_cast<u32>(x0 + x), static_cast<u32>(y0 + y));
-              if (z16) {
-                const std::uint16_t r16 = static_cast<std::uint16_t>(raw);
-                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 2, &r16, 2);
-              } else if (s.psm == gsmem::kZ24) {
-                u32 old = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
-                old = (old & 0xFF000000u) | (raw & 0xFFFFFFu);
-                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &old, 4);
-              } else {
-                std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &raw, 4);
-              }
+          const float* in = scratch_z_.data();
+          const std::size_t ww = static_cast<std::size_t>(w);
+          const u32 ux = static_cast<u32>(x0), uy = static_cast<u32>(y0), ux1 = static_cast<u32>(x1), uy1 = static_cast<u32>(y1);
+          gsmem::for_each_index(fm, s.bp, s.bw, ux, uy, ux1, uy1, [&](u32 x, u32 y, u32 idx) {
+            const double zf = in[(y - uy) * ww + (x - ux)];
+            const double zz = std::floor(zf * zscale + 0.5);
+            const u32 raw = zz <= 0 ? 0u : (zz >= zscale ? static_cast<u32>(zscale) : static_cast<u32>(zz));
+            if (z16) {
+              const std::uint16_t r16 = static_cast<std::uint16_t>(raw);
+              std::memcpy(vram_ + static_cast<std::size_t>(idx) * 2, &r16, 2);
+            } else if (s.psm == gsmem::kZ24) {
+              u32 old = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
+              old = (old & 0xFF000000u) | (raw & 0xFFFFFFu);
+              std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &old, 4);
+            } else {
+              std::memcpy(vram_ + static_cast<std::size_t>(idx) * 4, &raw, 4);
             }
+          });
         }
       }
       for (int k = px; k <= e; ++k) {
@@ -650,6 +821,146 @@ void GlBackend::writeback_range(Surf& s, u64 lo, u64 hi) {
     gl_->DrawBuffers(1, &back);
   }
   gl_->Enable(SCISSOR_TEST);
+}
+
+bool GlBackend::build_reinterp_program(std::string* why) {
+  auto compile = [&](GLenum type, const char* src) -> GLuint {
+    GLuint s = gl_->CreateShader(type);
+    gl_->ShaderSource(s, 1, &src, nullptr);
+    gl_->CompileShader(s);
+    GLint ok = 0;
+    gl_->GetShaderiv(s, COMPILE_STATUS, &ok);
+    if (!ok) {
+      char log[2048] = {};
+      gl_->GetShaderInfoLog(s, sizeof log - 1, nullptr, log);
+      *why = std::string("texture pass ") + (type == VERTEX_SHADER ? "vertex" : "fragment") + " shader: " + log;
+      return 0;
+    }
+    return s;
+  };
+  GLuint vs = compile(VERTEX_SHADER, kPresentVertex), fs = vs ? compile(FRAGMENT_SHADER, kReinterpFragment) : 0;
+  if (!vs || !fs) return false;
+  rprog_ = gl_->CreateProgram();
+  gl_->AttachShader(rprog_, vs);
+  gl_->AttachShader(rprog_, fs);
+  gl_->LinkProgram(rprog_);
+  GLint ok = 0;
+  gl_->GetProgramiv(rprog_, LINK_STATUS, &ok);
+  if (!ok) {
+    char log[2048] = {};
+    gl_->GetProgramInfoLog(rprog_, sizeof log - 1, nullptr, log);
+    *why = std::string("texture pass program: ") + log;
+    return false;
+  }
+  gl_->DeleteShader(vs);
+  gl_->DeleteShader(fs);
+  static const char* const names[14] = {"u_fwd", "u_inv", "u_src", "u_clut", "a0", "a1", "a2", "b0", "b1", "dirty0", "dirty1", "dirty2", "dirty3", "u_unused"};
+  for (int i = 0; i < 13; ++i) rloc_[i] = gl_->GetUniformLocation(rprog_, names[i]);
+  gl_->UseProgram(rprog_);
+  gl_->Uniform1i(rloc_[0], 2);  // texture units: 0 and 1 belong to the drawing shader's texture and frame copy
+  gl_->Uniform1i(rloc_[1], 3);
+  gl_->Uniform1i(rloc_[2], 4);
+  gl_->Uniform1i(rloc_[3], 5);
+  gl_->UseProgram(prog_);
+  gl_->GenTextures(1, &clut_tex_);
+  gl_->BindTexture(TEXTURE_2D, clut_tex_);
+  gl_->TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST);
+  gl_->TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST);
+  gl_->TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE);
+  gl_->TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE);
+  gl_->TexImage2D(TEXTURE_2D, 0, RGBA8, 512, 1, 0, RGBA, UNSIGNED_BYTE, nullptr);
+  return true;
+}
+
+// The page table of a format as an integer texture of one page (pw x ph): forward, the unit offset of the pixel (x, y); inverse, indexed by
+// a unit offset (x = low bits, y = high bits), the pixel (y << pw | x) that holds it.
+GLuint GlBackend::table_texture(const gsmem::Fmt& f, bool inverse) {
+  auto& cache = inverse ? inv_tabs_ : fwd_tabs_;
+  const auto it = cache.find(&f);
+  if (it != cache.end()) return it->second;
+  const int w = 1 << f.pw_sh, h = 1 << f.ph_sh;
+  std::vector<std::uint16_t> tab(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+  for (int i = 0; i < w * h; ++i) {
+    if (!inverse) tab[static_cast<std::size_t>(i)] = f.pix[i];
+    else tab[f.pix[i]] = static_cast<std::uint16_t>(i);
+  }
+  GLuint id = 0;
+  gl_->GenTextures(1, &id);
+  gl_->BindTexture(TEXTURE_2D, id);
+  gl_->TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST);
+  gl_->TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST);
+  gl_->TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE);
+  gl_->TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE);
+  gl_->PixelStorei(UNPACK_ALIGNMENT, 2);
+  gl_->TexImage2D(TEXTURE_2D, 0, R16UI, w, h, 0, RED_INTEGER, UNSIGNED_SHORT, tab.data());
+  gl_->PixelStorei(UNPACK_ALIGNMENT, 4);
+  cache[&f] = id;
+  return id;
+}
+
+// Can the pages of `s` that are newer than local memory be turned into the texels of d's texture on the GPU?
+bool GlBackend::can_reinterpret(const Surf& s, const GsDraw& d) const {
+  switch (d.tpsm) {
+    case gsmem::kCT32: case gsmem::kCT24: case gsmem::kCT16: case gsmem::kCT16S: case gsmem::kT8: case gsmem::kT4: case gsmem::kT8H: case gsmem::kT4HL: case gsmem::kT4HH: break;
+    default: return false;
+  }
+  if (s.depth) return s.psm == gsmem::kZ16 || s.psm == gsmem::kZ16S;
+  return s.psm == gsmem::kCT32 || s.psm == gsmem::kCT16 || s.psm == gsmem::kCT16S;  // not CT24: the top byte of its words is not in the picture
+}
+
+// Draws the texels of d's texture that lie in the pages marked in `dirty_bits` (16 words, one bit per local memory page) into `dst`
+// (an RGBA8 texture of the texture's size, already holding the texels decoded from local memory) from the surface `s`.
+void GlBackend::reinterpret_pass(GLuint dst, const GsDraw& d, const Surf& s, const u32* dirty_bits) {
+  const gsmem::Fmt& tf = *d.tfmt;
+  const gsmem::Fmt& sf = gsmem::fmt_of(s.psm);
+  int kind;
+  switch (d.tpsm) {
+    case gsmem::kCT32: kind = 0; break;
+    case gsmem::kCT24: kind = 1; break;
+    case gsmem::kCT16: case gsmem::kCT16S: kind = 2; break;
+    case gsmem::kT8: kind = 3; break;
+    case gsmem::kT4: kind = 4; break;
+    case gsmem::kT8H: kind = 5; break;
+    case gsmem::kT4HL: kind = 6; break;
+    default: kind = 7; break;
+  }
+  u32 clut[512];
+  if (kind >= 3) std::memcpy(clut, d.clut, sizeof clut);
+  gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
+  gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, 0, 0);
+  gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, dst, 0);
+  const GLenum att = COLOR_ATTACHMENT0;
+  gl_->DrawBuffers(1, &att);
+  gl_->Disable(SCISSOR_TEST);
+  gl_->Disable(DEPTH_TEST);
+  gl_->Disable(BLEND);
+  gl_->ColorMask(TRUE_, TRUE_, TRUE_, TRUE_);
+  gl_->Viewport(0, 0, d.tw, d.th);
+  gl_->UseProgram(rprog_);
+  gl_->BindVertexArray(pvao_);
+  const u32 ppr_t = tf.wide ? ((d.tbw + 1) >> 1) : d.tbw;
+  gl_->Uniform4i(rloc_[4], static_cast<GLint>(d.tbp), static_cast<GLint>(ppr_t ? ppr_t : 1), tf.pw_sh, tf.ph_sh);
+  gl_->Uniform4i(rloc_[5], tf.upb, tf.unit_bits, kind, static_cast<GLint>(d.csa));
+  gl_->Uniform4i(rloc_[6], static_cast<GLint>(tf.cap_mask), static_cast<GLint>(d.ta0), static_cast<GLint>(d.ta1), d.aem ? 1 : 0);
+  gl_->Uniform4i(rloc_[7], static_cast<GLint>(s.page0), s.ppr, sf.pw_sh, sf.ph_sh);
+  gl_->Uniform4i(rloc_[8], s.depth ? 2 : (s.psm == gsmem::kCT32 ? 0 : 1), sf.unit_bits, s.h, 0);
+  for (int i = 0; i < 4; ++i)
+    gl_->Uniform4i(rloc_[9 + i], static_cast<GLint>(dirty_bits[i * 4]), static_cast<GLint>(dirty_bits[i * 4 + 1]), static_cast<GLint>(dirty_bits[i * 4 + 2]), static_cast<GLint>(dirty_bits[i * 4 + 3]));
+  gl_->ActiveTexture(TEXTURE0 + 2);
+  gl_->BindTexture(TEXTURE_2D, table_texture(tf, false));
+  gl_->ActiveTexture(TEXTURE0 + 3);
+  gl_->BindTexture(TEXTURE_2D, table_texture(sf, true));
+  gl_->ActiveTexture(TEXTURE0 + 4);
+  gl_->BindTexture(TEXTURE_2D, s.tex);
+  gl_->ActiveTexture(TEXTURE0 + 5);
+  gl_->BindTexture(TEXTURE_2D, clut_tex_);
+  if (kind >= 3) gl_->TexSubImage2D(TEXTURE_2D, 0, 0, 0, 512, 1, RGBA, UNSIGNED_BYTE, clut);
+  gl_->DrawArrays(TRIANGLE_STRIP, 0, 4);
+  gl_->ActiveTexture(TEXTURE0);
+  gl_->UseProgram(prog_);
+  gl_->BindVertexArray(vao_);
+  gl_->Enable(SCISSOR_TEST);
+  ++n_tex_gpu_;
 }
 
 void GlBackend::sync_dirty(u64 lo, u64 hi) {
@@ -689,33 +1000,48 @@ void GlBackend::decode_texture(const GsDraw& d, std::vector<u32>& out) {
   const int w = d.tw, h = d.th;
   out.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
   const gsmem::Fmt& f = *d.tfmt;
-  for (int y = 0; y < h; ++y)
-    for (int x = 0; x < w; ++x) {
-      const u32 idx = gsmem::index_of(f, d.tbp, d.tbw, static_cast<u32>(x), static_cast<u32>(y));
-      u32 c = 0;
-      switch (d.tpsm) {
-        case gsmem::kCT32: case gsmem::kZ32: c = rd32(vram_ + static_cast<std::size_t>(idx) * 4); break;
-        case gsmem::kCT24: case gsmem::kZ24: {
-          const u32 v = rd32(vram_ + static_cast<std::size_t>(idx) * 4);
-          const u32 a = (d.aem && (v & 0xFFFFFF) == 0) ? 0 : d.ta0;
-          c = (v & 0xFFFFFFu) | (a << 24);
-          break;
-        }
-        case gsmem::kCT16: case gsmem::kCT16S: case gsmem::kZ16: case gsmem::kZ16S: {
-          const u32 v = rd16(vram_ + static_cast<std::size_t>(idx) * 2);
-          const u32 a = (d.aem && (v & 0x7FFF) == 0) ? 0 : ((v & 0x8000) ? d.ta1 : d.ta0);
-          c = ((v & 31u) << 3) | (((v >> 5) & 31u) << 11) | (((v >> 10) & 31u) << 19) | (a << 24);
-          break;
-        }
-        case gsmem::kT8: c = d.clut[vram_[idx]]; break;
-        case gsmem::kT4: c = d.clut[(d.csa * 16 + ((vram_[idx >> 1] >> ((idx & 1) * 4)) & 0xF)) & 0x1FF]; break;
-        case gsmem::kT8H: c = d.clut[rd32(vram_ + static_cast<std::size_t>(idx) * 4) >> 24]; break;
-        case gsmem::kT4HL: c = d.clut[(d.csa * 16 + ((rd32(vram_ + static_cast<std::size_t>(idx) * 4) >> 24) & 0xF)) & 0x1FF]; break;
-        case gsmem::kT4HH: c = d.clut[(d.csa * 16 + (rd32(vram_ + static_cast<std::size_t>(idx) * 4) >> 28)) & 0x1FF]; break;
-        default: break;
-      }
-      out[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] = c;
+  u32* o = out.data();
+  const std::size_t ww = static_cast<std::size_t>(w);
+  const u32 uw = static_cast<u32>(w), uh = static_cast<u32>(h);
+  const u8* v8 = vram_;
+  const u32* clut = d.clut;
+  // one loop per format: the page walk calls the lambda for every texel, so a switch inside it would be taken per texel
+  const auto each = [&](auto&& fn) { gsmem::for_each_index(f, d.tbp, d.tbw, 0, 0, uw, uh, fn); };
+  switch (d.tpsm) {
+    case gsmem::kCT32: case gsmem::kZ32: each([&](u32 x, u32 y, u32 idx) { o[y * ww + x] = rd32(v8 + static_cast<std::size_t>(idx) * 4); }); break;
+    case gsmem::kCT24: case gsmem::kZ24:
+      each([&](u32 x, u32 y, u32 idx) {
+        const u32 v = rd32(v8 + static_cast<std::size_t>(idx) * 4);
+        const u32 a = (d.aem && (v & 0xFFFFFF) == 0) ? 0 : d.ta0;
+        o[y * ww + x] = (v & 0xFFFFFFu) | (a << 24);
+      });
+      break;
+    case gsmem::kCT16: case gsmem::kCT16S: case gsmem::kZ16: case gsmem::kZ16S:
+      each([&](u32 x, u32 y, u32 idx) {
+        const u32 v = rd16(v8 + static_cast<std::size_t>(idx) * 2);
+        const u32 a = (d.aem && (v & 0x7FFF) == 0) ? 0 : ((v & 0x8000) ? d.ta1 : d.ta0);
+        o[y * ww + x] = ((v & 31u) << 3) | (((v >> 5) & 31u) << 11) | (((v >> 10) & 31u) << 19) | (a << 24);
+      });
+      break;
+    case gsmem::kT8: each([&](u32 x, u32 y, u32 idx) { o[y * ww + x] = clut[v8[idx]]; }); break;
+    case gsmem::kT4: {
+      const u32 base = d.csa * 16;
+      each([&](u32 x, u32 y, u32 idx) { o[y * ww + x] = clut[(base + ((v8[idx >> 1] >> ((idx & 1) * 4)) & 0xF)) & 0x1FF]; });
+      break;
     }
+    case gsmem::kT8H: each([&](u32 x, u32 y, u32 idx) { o[y * ww + x] = clut[rd32(v8 + static_cast<std::size_t>(idx) * 4) >> 24]; }); break;
+    case gsmem::kT4HL: {
+      const u32 base = d.csa * 16;
+      each([&](u32 x, u32 y, u32 idx) { o[y * ww + x] = clut[(base + ((rd32(v8 + static_cast<std::size_t>(idx) * 4) >> 24) & 0xF)) & 0x1FF]; });
+      break;
+    }
+    case gsmem::kT4HH: {
+      const u32 base = d.csa * 16;
+      each([&](u32 x, u32 y, u32 idx) { o[y * ww + x] = clut[(base + (rd32(v8 + static_cast<std::size_t>(idx) * 4) >> 28)) & 0x1FF]; });
+      break;
+    }
+    default: std::fill(out.begin(), out.end(), 0u); break;
+  }
 }
 
 GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
@@ -736,17 +1062,6 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
   }
   u64 lo, hi;
   gs_page_range(*d.tfmt, d.tbp, d.tbw, 0, th - 1, lo, hi);
-  wb_why_ = "texture decoded from memory";
-  if (std::getenv("PS2RT_GL_DEBUG")) {
-    static int shown = 0;
-    for (auto& up : surfs_)
-      if (up->ndirty && up->lo < hi && lo < up->hi && shown < 14) {
-        ++shown;
-        std::fprintf(stderr, "[gs-gl] texture psm %02x bp %u bw %u %dx%d wrap %d,%d region %d-%d,%d-%d overlaps dirty surface %s psm %02x bp %u bw %u %dx%d\n", d.tpsm, d.tbp, d.tbw, d.tw, d.th, d.wms, d.wmt, d.minu, d.maxu, d.minv, d.maxv,
-                     up->depth ? "depth" : "colour", up->psm, up->bp, up->bw, up->w, up->h);
-      }
-  }
-  sync_dirty(lo, hi);
   const bool indexed = d.tpsm == gsmem::kT8 || d.tpsm == gsmem::kT4 || d.tpsm == gsmem::kT8H || d.tpsm == gsmem::kT4HL || d.tpsm == gsmem::kT4HH;
   TexKey key;
   std::memset(&key, 0, sizeof key);
@@ -771,6 +1086,41 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
     ++n_tex_hit_;
     return it->second.id;
   }
+  // Pages of the texture that a host surface holds newer than local memory: the ones the GPU can turn into texels itself are left (the
+  // decode below reads stale bytes for them, which the pass overwrites); the others are written back first.
+  struct GpuSrc {
+    Surf* s;
+    u32 bits[16];
+  };
+  std::vector<GpuSrc> gpu;
+  wb_why_ = "texture decoded from memory";
+  if (std::getenv("PS2RT_GL_DEBUG")) {
+    static int shown = 0;
+    for (auto& up : surfs_)
+      if (up->ndirty && up->lo < hi && lo < up->hi && shown < 14) {
+        ++shown;
+        std::fprintf(stderr, "[gs-gl] texture psm %02x bp %u bw %u %dx%d wrap %d,%d region %d-%d,%d-%d overlaps dirty surface %s psm %02x bp %u bw %u %dx%d\n", d.tpsm, d.tbp, d.tbw, d.tw, d.th, d.wms, d.wmt, d.minu, d.maxu, d.minv, d.maxv,
+                     up->depth ? "depth" : "colour", up->psm, up->bp, up->bw, up->w, up->h);
+      }
+  }
+  for (auto& up : surfs_) {
+    Surf* s = up.get();
+    if (!s->ndirty || !(s->lo < hi && lo < s->hi)) continue;
+    GpuSrc g;
+    g.s = s;
+    std::memset(g.bits, 0, sizeof g.bits);
+    bool any = false;
+    for (int p = p0; p < p1; ++p) {
+      const int pi = surf_page(*s, static_cast<u32>(p));
+      if (pi >= 0 && (s->st[static_cast<std::size_t>(pi)] & 1)) {
+        g.bits[(p >> 5) & 15] |= 1u << (p & 31);
+        any = true;
+      }
+    }
+    if (!any) continue;
+    if (gpu_textures_ && can_reinterpret(*s, d)) gpu.push_back(g);
+    else writeback_range(*s, lo, hi);
+  }
   Tex& t = texs_[key];
   std::vector<u32> pix;
   decode_texture(d, pix);
@@ -784,6 +1134,7 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
   }
   gl_->BindTexture(TEXTURE_2D, t.id);
   gl_->TexImage2D(TEXTURE_2D, 0, RGBA8, d.tw, d.th, 0, RGBA, UNSIGNED_BYTE, pix.data());
+  for (const GpuSrc& g : gpu) reinterpret_pass(t.id, d, *g.s, g.bits);
   t.w = d.tw; t.h = d.th; t.page_lo = p0; t.page_hi = p1; t.stamp = epoch_; t.used = ++tick_;
   ++n_tex_up_;
   // Keep the cache bounded.
@@ -1106,12 +1457,156 @@ void GlBackend::flush_batch() {
   }
 }
 
+bool GlBackend::build_present_program(std::string* why) {
+  auto compile = [&](GLenum type, const char* src) -> GLuint {
+    GLuint s = gl_->CreateShader(type);
+    gl_->ShaderSource(s, 1, &src, nullptr);
+    gl_->CompileShader(s);
+    GLint ok = 0;
+    gl_->GetShaderiv(s, COMPILE_STATUS, &ok);
+    if (!ok) {
+      char log[2048] = {};
+      gl_->GetShaderInfoLog(s, sizeof log - 1, nullptr, log);
+      *why = std::string("present ") + (type == VERTEX_SHADER ? "vertex" : "fragment") + " shader: " + log;
+      return 0;
+    }
+    return s;
+  };
+  GLuint vs = compile(VERTEX_SHADER, kPresentVertex), fs = vs ? compile(FRAGMENT_SHADER, kPresentFragment) : 0;
+  if (!vs || !fs) return false;
+  pprog_ = gl_->CreateProgram();
+  gl_->AttachShader(pprog_, vs);
+  gl_->AttachShader(pprog_, fs);
+  gl_->LinkProgram(pprog_);
+  GLint ok = 0;
+  gl_->GetProgramiv(pprog_, LINK_STATUS, &ok);
+  if (!ok) {
+    char log[2048] = {};
+    gl_->GetProgramInfoLog(pprog_, sizeof log - 1, nullptr, log);
+    *why = std::string("present program: ") + log;
+    return false;
+  }
+  gl_->DeleteShader(vs);
+  gl_->DeleteShader(fs);
+  static const char* const names[10] = {"s0", "s1", "l0", "l1", "t0", "t1", "mode", "bgc", "canvas", "view"};
+  for (int i = 0; i < 10; ++i) ploc_[i] = gl_->GetUniformLocation(pprog_, names[i]);
+  gl_->UseProgram(pprog_);
+  gl_->Uniform1i(ploc_[0], 0);
+  gl_->Uniform1i(ploc_[1], 1);
+  gl_->UseProgram(prog_);
+  return true;
+}
+
+// Draws the canvas of `d` (its circuits' pictures are tex0 and tex1) on the window, fitted at 4:3, and swaps.
+void GlBackend::present_quad(const GsDisplay& d, GLuint tex0, GLuint tex1) {
+  int dw = 0, dh = 0;
+  ctx_->drawable_size(&dw, &dh);
+  if (dw <= 0 || dh <= 0 || d.width <= 0 || d.height <= 0) return;
+  // the picture is shown at 4:3 whatever its pixel size, as the renderer of the SDL front end does with a logical size
+  const double lw = d.width, lh = d.width * 3.0 / 4.0;
+  const double scale = std::min(dw / lw, dh / lh);
+  const int vw = std::max(1, static_cast<int>(lw * scale)), vh = std::max(1, static_cast<int>(lh * scale));
+  const int vx = (dw - vw) / 2, vy = (dh - vh) / 2;
+  flush_batch();
+  gl_->BindFramebuffer(FRAMEBUFFER, 0);
+  gl_->Disable(SCISSOR_TEST);
+  gl_->Disable(DEPTH_TEST);
+  gl_->Disable(BLEND);
+  gl_->ColorMask(TRUE_, TRUE_, TRUE_, TRUE_);
+  gl_->Viewport(0, 0, dw, dh);
+  gl_->ClearColor(0, 0, 0, 1);
+  gl_->Clear(COLOR_BUFFER_BIT);
+  gl_->Viewport(vx, vy, vw, vh);
+  gl_->UseProgram(pprog_);
+  gl_->BindVertexArray(pvao_);
+  const GsCircuit& c0 = d.c[0];
+  const GsCircuit& c1 = d.c[1];
+  const int dl = d.double_lines ? 1 : 0;
+  gl_->Uniform4i(ploc_[2], c0.on ? c0.x : 0, c0.y, c0.on ? c0.w : 0, c0.h);
+  gl_->Uniform4i(ploc_[3], c1.on ? c1.x : 0, c1.y, c1.on ? c1.w : 0, c1.h);
+  gl_->Uniform4i(ploc_[4], static_cast<GLint>(c0.dbx), static_cast<GLint>(c0.dby), dl, 0);
+  gl_->Uniform4i(ploc_[5], static_cast<GLint>(c1.dbx), static_cast<GLint>(c1.dby), dl, 0);
+  gl_->Uniform4i(ploc_[6], d.mmod, d.amod, d.slbg, static_cast<GLint>(d.alp));
+  gl_->Uniform4i(ploc_[7], static_cast<GLint>(d.bg & 0xFF), static_cast<GLint>((d.bg >> 8) & 0xFF), static_cast<GLint>((d.bg >> 16) & 0xFF), 0);
+  gl_->Uniform2i(ploc_[8], d.width, d.height);
+  gl_->Uniform4f(ploc_[9], static_cast<float>(vx), static_cast<float>(vy), static_cast<float>(vw), static_cast<float>(vh));
+  gl_->ActiveTexture(TEXTURE0 + 1);
+  gl_->BindTexture(TEXTURE_2D, tex1 ? tex1 : tex0);
+  gl_->ActiveTexture(TEXTURE0);
+  gl_->BindTexture(TEXTURE_2D, tex0);
+  gl_->DrawArrays(TRIANGLE_STRIP, 0, 4);
+  gl_->UseProgram(prog_);
+  gl_->BindVertexArray(vao_);
+  gl_->Enable(SCISSOR_TEST);
+  ctx_->swap();
+  ++n_presented_;
+}
+
+bool GlBackend::present(const GsDisplay& d) {
+  if (!ctx_->can_swap()) return false;
+  Surf* s[2] = {nullptr, nullptr};
+  for (int i = 0; i < 2; ++i) {
+    const GsCircuit& c = d.c[i];
+    if (!c.on) continue;
+    s[i] = find_surface(false, c.psm, c.fbp, c.fbw);
+    if (!s[i]) return false;
+    const int rows = ((c.h - 1) >> (d.double_lines ? 1 : 0)) + 1;
+    if (static_cast<int>(c.dby) + rows > s[i]->h || static_cast<int>(c.dbx) + c.w > s[i]->w) return false;  // part of it was never drawn
+  }
+  if (!s[0] && !s[1]) return false;
+  flush_batch();
+  for (int i = 0; i < 2; ++i) {
+    if (!s[i]) continue;
+    const GsCircuit& c = d.c[i];
+    const int rows = ((c.h - 1) >> (d.double_lines ? 1 : 0)) + 1;
+    // memory that is newer than the host picture (a transfer, the software rasterizer) comes in first
+    acquire(*s[i], static_cast<int>(c.dbx) >> s[i]->pw_sh, static_cast<int>(c.dby) >> s[i]->ph_sh, (static_cast<int>(c.dbx) + c.w - 1) >> s[i]->pw_sh,
+            (static_cast<int>(c.dby) + rows - 1) >> s[i]->ph_sh);
+  }
+  present_quad(d, s[0] ? s[0]->tex : 0, s[1] ? s[1]->tex : 0);
+  return true;
+}
+
+bool GlBackend::present_rgba(int w, int h, const u32* rgba) {
+  if (!ctx_->can_swap() || w <= 0 || h <= 0) return false;
+  if (!ptex_) {
+    gl_->GenTextures(1, &ptex_);
+    gl_->BindTexture(TEXTURE_2D, ptex_);
+    gl_->TexParameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST);
+    gl_->TexParameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST);
+    gl_->TexParameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE);
+    gl_->TexParameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE);
+  }
+  gl_->BindTexture(TEXTURE_2D, ptex_);
+  if (ptex_w_ != w || ptex_h_ != h) {
+    gl_->TexImage2D(TEXTURE_2D, 0, RGBA8, w, h, 0, RGBA, UNSIGNED_BYTE, rgba);
+    ptex_w_ = w;
+    ptex_h_ = h;
+  } else {
+    gl_->TexSubImage2D(TEXTURE_2D, 0, 0, 0, w, h, RGBA, UNSIGNED_BYTE, rgba);
+  }
+  GsDisplay d;
+  d.width = w;
+  d.height = h;
+  d.c[0].on = true;
+  d.c[0].w = w;
+  d.c[0].h = h;
+  present_quad(d, ptex_, 0);
+  ++n_presented_cpu_;
+  return true;
+}
+
 std::string GlBackend::stats() const {
   std::string out = "GS gl: " + desc_ + "\n";
   char b[256];
-  std::snprintf(b, sizeof b, "GS gl: %llu primitives, %llu batches (%llu with the blend in the shader), %llu textures decoded, %llu cache hits, %llu textures from surfaces, %llu surfaces made, %llu write-backs, %llu dirty surfaces dropped\n",
+  if (n_presented_ || n_presented_cpu_) {
+    std::snprintf(b, sizeof b, "GS gl: %llu pictures shown on the window (%llu of them composed on the CPU from local memory, the rest straight from host surfaces)\n", static_cast<unsigned long long>(n_presented_),
+                  static_cast<unsigned long long>(n_presented_cpu_));
+    out += b;
+  }
+  std::snprintf(b, sizeof b, "GS gl: %llu primitives, %llu batches (%llu with the blend in the shader), %llu textures decoded (%llu passes made texels on the GPU from surfaces), %llu cache hits, %llu textures from surfaces, %llu surfaces made, %llu write-backs, %llu dirty surfaces dropped\n",
                 static_cast<unsigned long long>(n_draws_), static_cast<unsigned long long>(n_batches_), static_cast<unsigned long long>(n_shader_blends_), static_cast<unsigned long long>(n_tex_up_),
-                static_cast<unsigned long long>(n_tex_hit_), static_cast<unsigned long long>(n_tex_surf_), static_cast<unsigned long long>(n_surf_new_),
+                static_cast<unsigned long long>(n_tex_gpu_), static_cast<unsigned long long>(n_tex_hit_), static_cast<unsigned long long>(n_tex_surf_), static_cast<unsigned long long>(n_surf_new_),
                 static_cast<unsigned long long>(n_writebacks_), static_cast<unsigned long long>(n_lost_));
   out += b;
   for (const auto& up : surfs_) {
@@ -1129,9 +1624,9 @@ std::string GlBackend::stats() const {
 
 bool gl_backend_built() { return true; }
 
-std::unique_ptr<GsBackend> make_gl_backend(std::uint8_t* vram, std::string* why) {
+std::unique_ptr<GsBackend> make_gl_backend(std::uint8_t* vram, std::string* why, std::unique_ptr<GlHost> host) {
   std::string reason;
-  auto ctx = gl::create_context(&reason);
+  auto ctx = host ? std::move(host) : gl::create_context(&reason);
   if (!ctx) {
     if (why) *why = reason;
     return nullptr;

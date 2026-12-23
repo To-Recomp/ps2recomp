@@ -108,6 +108,8 @@ public:
     devices_.push_back({std::move(tick), ~0ull});
   }
   u64 now_ns() { return clock_->now_ns(); }
+  // Vertical blanks raised so far (one per guest frame at vblank_hz): with the wall time it is the speed counter of a run.
+  u64 vblanks() const { return vblank_count_.load(std::memory_order_relaxed); }
   // Runs `fn` on a thread of the program (outside the kernel's lock, between two slices of code) once the clock reaches `at_ns`.
   // Events due together run in the order they were added. For scripted input, screenshots and memory dumps at a guest time.
   void at(u64 at_ns, std::function<void()> fn);
@@ -252,6 +254,7 @@ private:
   u32 gs_imr_ = 0, vsync_flag1_ = 0, vsync_flag2_ = 0, osd_config_ = 0, osd_config2_ = 0;
   u64 next_vblank_ns_ = 0;
   bool vblank_end_next_ = false;
+  std::atomic<u64> vblank_count_{0};
 };
 
 }  // namespace ps2rt

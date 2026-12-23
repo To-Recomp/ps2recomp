@@ -56,6 +56,7 @@ public:
   // Used by the instruction files.
   u64 cycle = 0;
   u64 vf_ready[32][4] = {};  // per lane: the cycle a result written to the lane can be read
+  u64 vf_all[32] = {};       // per register: the latest of its lanes (the cycle of its last write plus 4): when it is past, nothing can stall
   u64 ialu_ready[16] = {};   // ILW/ILWR results: only a branch waits for them
   bool q_pend = false, p_pend = false;
   float q_new = 0, p_new = 0;
@@ -72,12 +73,13 @@ public:
 
   // Lane masks use the instruction's dest layout: bit 3 = x ... bit 0 = w.
   void need_vf(unsigned r, unsigned mask = 0xF) {
-    if (!r) return;
+    if (!r || vf_all[r] <= cycle) return;
     for (int k = 0; k < 4; ++k) if (((mask >> (3 - k)) & 1) && vf_ready[r][k] > cycle) cycle = vf_ready[r][k];
   }
   void vf_written(unsigned r, unsigned mask) {
     if (!r) return;
     for (int k = 0; k < 4; ++k) if ((mask >> (3 - k)) & 1) vf_ready[r][k] = cycle + 4;
+    vf_all[r] = cycle + 4;  // the clock never goes back: this is the newest of the lanes
   }
   void vi_backup(unsigned r);                // called before an integer op writes VI register r
   void need_branch_vi(unsigned r) { if (r && ialu_ready[r] > cycle) cycle = ialu_ready[r]; }
@@ -108,6 +110,10 @@ public:
   u32 umac = 0;
   bool uflags = false;
   static FastFn fast_for(int kind, int src, u32 dest);
+  // ITOF0/4/12/15 (idx 16-19), FTOI0/4/12/15 (20-23), ABS (29) and CLIP (31) of the special group (idx = (fd << 2) | (f & 3)), or null.
+  static FastFn fast_special(int idx, u32 dest);
+  u32 uclipbits = 0;  // CLIP: the bits the vector routine made (queued by commit_fast)
+  bool uclip = false;
   void commit_fast(const Dec& d);
   using ArithFn = void (*)(Core&, Pending&, u32 dest, unsigned fs, unsigned ft, bool to_acc, unsigned fd);
   struct Dec {
@@ -118,11 +124,18 @@ public:
     bool uacc = false, unop = false;
     bool lnop = false;      // `move vf0,vf0`: the lower half does nothing
     bool lfcset = false;    // FCSET: it and an upper half that sets the clip flag cannot both act
+    bool dropl = false;     // a vector routine writes the vf register the lower half writes: the lower half is dropped
     u8 lvf = 0;             // the vf register the lower half writes (0: none)
   };
   Dec dec[2048];
   void decode(Dec& d, u64 word);
 };
+
+// The FMAC routines come in an SSE2 and an AVX2 version (vu1_fast.cpp) that give identical results; AVX2 is used when the CPU has it.
+// force_sse2(true) makes pairs decoded from then on use the SSE2 ones (a Core keeps the routine a pair was decoded with), so tests can
+// run both; avx2_active() says which a pair decoded now gets.
+void force_sse2(bool on);
+bool avx2_active();
 
 }  // namespace vu1
 }  // namespace ps2rt

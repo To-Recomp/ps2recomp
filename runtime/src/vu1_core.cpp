@@ -179,6 +179,12 @@ inline void Core::lower_fast(u32 raw) {
       vi_backup(it);
       if (it) vi[it] = static_cast<u16>(vi[is] - (((raw >> 10) & 0x7800) | (raw & 0x7FF)));
       return;
+    case 0x12: flush_flags(); vi[1] = static_cast<u16>((clip & (raw & 0xFFFFFF)) != 0); return;                               // FCAND
+    case 0x13: flush_flags(); vi[1] = static_cast<u16>(((clip | (raw & 0xFFFFFF)) & 0xFFFFFF) == 0xFFFFFF); return;         // FCOR
+    case 0x16: flush_flags(); if (it) vi[it] = static_cast<u16>(status & (((raw >> 10) & 0x800) | (raw & 0x7FF))); return;  // FSAND
+    case 0x17: flush_flags(); if (it) vi[it] = static_cast<u16>((status & 0xFFF) | (((raw >> 10) & 0x800) | (raw & 0x7FF))); return;  // FSOR
+    case 0x1A: flush_flags(); if (it) vi[it] = static_cast<u16>((mac & 0xFFFF) & vi[is]); return;                          // FMAND
+    case 0x1C: flush_flags(); if (it) vi[it] = static_cast<u16>(clip & 0xFFF); return;                                     // FCGET
     case 0x20: taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;  // B
     case 0x2C: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) < 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;   // IBLTZ
     case 0x2D: need_branch_vi(is); if (static_cast<s16>(branch_vi(is)) > 0) taken = static_cast<int>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF); return;   // IBGTZ
@@ -201,6 +207,36 @@ inline void Core::lower_fast(u32 raw) {
                 if ((dest >> (3 - k)) & 1) vf[ft].w[k] = vf[fs].w[k];
             }
             vf_written(ft, dest);
+            return;
+          }
+          if (fd != 13) break;
+          [[fallthrough]];
+        case 0x3E:
+          if (fd == 13) {  // LQI (0x3C) / LQD (0x3E): vf[ft] from the quad vi[is] points at, which then moves
+            const u32 dest = (raw >> 21) & 0xF;
+            vi_backup(is);
+            if (f == 0x3E && is) vi[is] = static_cast<u16>(vi[is] - 1);
+            u8 m[16];
+            std::memcpy(m, data + (static_cast<u32>(vi[is]) & 0x3FF) * 16, 16);
+            if (ft) {
+              for (int k = 0; k < 4; ++k)
+                if ((dest >> (3 - k)) & 1) std::memcpy(&vf[ft].w[k], m + 4 * k, 4);
+            }
+            vf_written(ft, dest);
+            if (f == 0x3C && is) vi[is] = static_cast<u16>(vi[is] + 1);
+            return;
+          }
+          break;
+        case 0x3D: case 0x3F:
+          if (fd == 13) {  // SQI (0x3D) / SQD (0x3F): vf in the fs field, base in the ft field
+            const u32 dest = (raw >> 21) & 0xF;
+            need_vf(fs, dest);
+            vi_backup(it);
+            if (f == 0x3F && it) vi[it] = static_cast<u16>(vi[it] - 1);
+            u8* p = data + (static_cast<u32>(vi[it]) & 0x3FF) * 16;
+            for (int k = 0; k < 4; ++k)
+              if ((dest >> (3 - k)) & 1) std::memcpy(p + 4 * k, &vf[fs].w[k], 4);
+            if (f == 0x3D && it) vi[it] = static_cast<u16>(vi[it] + 1);
             return;
           }
           break;
@@ -236,19 +272,23 @@ void Core::run(u32 start) {
     Dec& dc = dec[pc];
     if (dc.raw != w) decode(dc, w);
     // (the flag pipeline is applied when something reads it: flush_flags() in the readers and at the end of the run)
-    Pending pd;
-    const bool fast = dc.fast != nullptr;
-    if (fast) dc.fast(*this, dc);
-    else if (dc.ufn) dc.ufn(*this, pd, dc.udest, dc.ufs, dc.uft, dc.uacc, dc.ufd);
-    else if (!dc.unop) upper(hi, pd);
-    if (!ibit && !dc.lnop) {
-      // A pair whose halves write the same vf register, or both the clip flag, keeps the upper result only.
-      const bool both_vf = fast ? (!dc.uacc && dc.ufd && dc.lvf == dc.ufd) : (pd.vf && pd.fd && dc.lvf == pd.fd);
-      const bool both_clip = pd.clip && dc.lfcset;
-      if (!both_vf && !both_clip) lower_fast(lo);
+    if (dc.fast) {
+      // The commonest pair: a vector FMAC op (which never sets the clip flag) and an ordinary lower op.
+      dc.fast(*this, dc);
+      if (!ibit && !dc.lnop && !dc.dropl) lower_fast(lo);
+      commit_fast(dc);
+    } else {
+      Pending pd;
+      if (dc.ufn) dc.ufn(*this, pd, dc.udest, dc.ufs, dc.uft, dc.uacc, dc.ufd);
+      else if (!dc.unop) upper(hi, pd);
+      if (!ibit && !dc.lnop) {
+        // A pair whose halves write the same vf register, or both the clip flag, keeps the upper result only.
+        const bool both_vf = pd.vf && pd.fd && dc.lvf == pd.fd;
+        const bool both_clip = pd.clip && dc.lfcset;
+        if (!both_vf && !both_clip) lower_fast(lo);
+      }
+      if (pd.vf | pd.acc | pd.flags | pd.clip) commit(pd);
     }
-    if (fast) commit_fast(dc);
-    else if (pd.vf | pd.acc | pd.flags | pd.clip) commit(pd);
     if (ibit) std::memcpy(&i, &lo, 4);  // LOI: the immediate reaches I after this pair; the upper instruction used the old value
     ++cycle;
     if (hi & 0x40000000u) e_hit = true;

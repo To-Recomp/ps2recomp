@@ -38,6 +38,7 @@ struct Fmt {
   std::uint32_t cap_mask; // storage units in local memory minus one
   std::uint8_t blk[32];   // block number by (block_y << grid_sh) + block_x
   std::uint16_t col[512]; // unit offset inside a block by (y << bw_sh) + x
+  const std::uint16_t* pix = nullptr;  // unit offset inside a page by (y << pw_sh) + x (y, x inside the page): block and column in one lookup
 };
 const Fmt& fmt_of(int psm);
 
@@ -55,6 +56,28 @@ inline std::uint32_t index_of(const Fmt& f, std::uint32_t bp, std::uint32_t bw, 
 
 inline std::uint32_t pixel_index(int psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y) {
   return index_of(fmt_of(psm), bp, bw, x, y);
+}
+
+// Calls fn(x, y, index) once for every pixel of the rectangle [x0, x1) x [y0, y1) of a buffer, page by page (rows of one page, then the
+// next page of the row of pages), with the same `index` as index_of() but computed with one table lookup and an add per pixel: the way
+// to walk a whole texture, surface or transfer area.
+template <class Fn>
+inline void for_each_index(const Fmt& f, std::uint32_t bp, std::uint32_t bw, std::uint32_t x0, std::uint32_t y0, std::uint32_t x1, std::uint32_t y1, Fn&& fn) {
+  if (x1 <= x0 || y1 <= y0) return;
+  std::uint32_t ppr = f.wide ? ((bw + 1) >> 1) : bw;
+  if (ppr == 0) ppr = 1;
+  const std::uint32_t pw = 1u << f.pw_sh, ph = 1u << f.ph_sh;
+  for (std::uint32_t py = y0 >> f.ph_sh; py <= ((y1 - 1) >> f.ph_sh); ++py) {
+    const std::uint32_t ya = py << f.ph_sh, ys = y0 > ya ? y0 : ya, ye = y1 < ya + ph ? y1 : ya + ph;
+    for (std::uint32_t px = x0 >> f.pw_sh; px <= ((x1 - 1) >> f.pw_sh); ++px) {
+      const std::uint32_t xa = px << f.pw_sh, xs = x0 > xa ? x0 : xa, xe = x1 < xa + pw ? x1 : xa + pw;
+      const std::uint64_t base = (static_cast<std::uint64_t>(bp) + static_cast<std::uint64_t>(py * ppr + px) * 32u) * static_cast<std::uint64_t>(f.upb);
+      for (std::uint32_t y = ys; y < ye; ++y) {
+        const std::uint16_t* row = f.pix + ((y - ya) << f.pw_sh);
+        for (std::uint32_t x = xs; x < xe; ++x) fn(x, y, static_cast<std::uint32_t>(base + row[x - xa]) & f.cap_mask);
+      }
+    }
+  }
 }
 
 // Raw pixel value of the format: 32 bits for CT32/Z32, 24 for CT24/Z24, 16, 8, 4; T8H is the top byte of the word, T4HL/T4HH its
