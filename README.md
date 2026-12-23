@@ -26,10 +26,6 @@ ps2-analyze overlay <image#FILE> [--base 0xADDR] [--list]
 
 `<exe>` is an ELF (PS2), a `PS-X EXE` (PS1, detected by its magic), or `image.cue#NAME`: the file NAME read from a disc image. `bios` lists the PS1 kernel call stubs (`A0`/`B0`/`C0` + function number). `overlay` analyses a code file the game loads at run time; without `--base` the load address is the one that most `jal` targets and `addiu sp,sp,-N` function starts agree on, and the command fails when none stands out.
 
-## AArch64 (Nintendo Switch NRO modules)
-
-`Nro` parses a plain NRO (segments, MOD0, dynamic symbols, relocations including RELR, init array); `a64::decode` / `a64::disassemble` handle the A64 instructions such a module uses (integer, load/store including exclusives, branches, scalar floating point, the few Advanced SIMD instructions compilers emit for constants and register saves; the rest is `Invalid`); `a64-gen module.nro out-dir --namespace game` writes C++ that runs on `a64rt` (see [ADR 0006](docs/adr/0006-aarch64-front-end.md): guest pointers are host pointers, the semantics are shared `constexpr`-decoded functions). `a64rt::load_module` maps the module, relocates it and binds its imports to the host's `a64rt::Imports`. `a64-dis module.nro [--text]` disassembles the text segment. `tools/a64_difftest.py` and `tools/a64_functest.py` compare the semantics and the recompiled functions with Unicorn.
-
 ## Generating and running code
 
 ```
