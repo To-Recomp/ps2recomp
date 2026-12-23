@@ -14,6 +14,13 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
 #include "ps1rt/dispatch.hpp"
 #include "ps1rt/machine.hpp"
 #include "ps2rt/disc.hpp"
@@ -32,7 +39,8 @@ struct ShotAt { u64 frame; std::string path; };                // --shot-at FRAM
 
 struct Options {
   std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram, hash_log, wav, title = "PlayStation";
-  u64 frames = 0, shot_every = 0, shot_from = 0;
+  u64 frames = 0, shot_every = 0, shot_from = 0, serve_frame = 0;
+  std::string serve_path;  // --serve PATH:FRAME
   int scale = 3;
   bool realtime = false, window = true, fullscreen = false, trace = false, interpret = false;
   u32 cpi = 0;
@@ -153,6 +161,13 @@ bool parse(int argc, char** argv, Options& o) {
       o.presses.push_back(p);
     } else if (a == "--realtime") o.realtime = true;
     else if (a == "--no-window") o.window = false;
+    else if (a == "--serve" && (v = next())) {
+      const std::string t = v;
+      const auto c = t.rfind(':');
+      if (c == std::string::npos) return false;
+      o.serve_path = t.substr(0, c);
+      o.serve_frame = std::strtoull(t.c_str() + c + 1, nullptr, 10);
+    }
     else if (a == "--wav" && (v = next())) o.wav = v;
     else if (a == "--scale" && (v = next())) o.scale = std::max(1, std::atoi(v));
     else if (a == "--fullscreen") o.fullscreen = true;
@@ -315,6 +330,68 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     lid_closes_at = f + 180;
     lid_path = path;
   };
+  // --serve PATH:FRAME: at the end of frame FRAME the process stops and listens on a Unix socket. A client sends the arguments of a run
+  // (--press, --poke, --shot-at, --frames, --hash-log, --wav, --memcard-a, ... one per line, a blank line ends the request); the server forks, and the
+  // child (its standard output and error are the connection) carries on from the machine as it is, so a state that took a long script to reach
+  // is reused by any number of runs. A fork is a snapshot of every device, the memory and the native call stack of generated code, which a file
+  // cannot hold. Frame numbers stay absolute; scripted events of frame FRAME itself and before are not replayed.
+  auto serve = [&]() -> bool {
+#ifndef _WIN32
+    const int ls = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    sockaddr_un sa{};
+    sa.sun_family = AF_UNIX;
+    if (ls < 0 || o.serve_path.size() >= sizeof sa.sun_path) return false;
+    std::memcpy(sa.sun_path, o.serve_path.c_str(), o.serve_path.size() + 1);
+    ::unlink(o.serve_path.c_str());
+    if (::bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || ::listen(ls, 8) != 0) {
+      std::fprintf(stderr, "cannot listen on %s\n", o.serve_path.c_str());
+      return false;
+    }
+    ::signal(SIGCHLD, SIG_IGN);
+    std::fprintf(stderr, "serving %s at frame %llu\n", o.serve_path.c_str(), static_cast<unsigned long long>(o.serve_frame));
+    std::fflush(stderr);
+    for (;;) {
+      const int cs = ::accept(ls, nullptr, nullptr);
+      if (cs < 0) continue;
+      std::string req;
+      char ch;
+      while (::read(cs, &ch, 1) == 1) {
+        req.push_back(ch);
+        if (req.size() >= 2 && req[req.size() - 1] == '\n' && req[req.size() - 2] == '\n') break;
+      }
+      if (req.empty() || req == "\n") { ::close(cs); continue; }  // a client that only probes
+      std::vector<std::string> args{"serve"};
+      for (std::size_t pos = 0; pos < req.size();) {
+        const auto nl = req.find('\n', pos);
+        if (nl > pos) args.push_back(req.substr(pos, nl - pos));
+        pos = nl + 1;
+      }
+      if (args.size() == 2 && args[1] == "--stop") { ::close(cs); ::unlink(o.serve_path.c_str()); std::_Exit(0); }
+      const pid_t pid = ::fork();
+      if (pid != 0) { ::close(cs); continue; }
+      ::close(ls);
+      ::dup2(cs, 1);
+      ::dup2(cs, 2);
+      ::close(cs);
+      Options n = o;
+      n.presses.clear(); n.pokes.clear(); n.peeks.clear(); n.pc_rings.clear(); n.pc_hists.clear(); n.shots_at.clear(); n.ram_at.clear();
+      n.swaps.clear(); n.shot.clear(); n.shot_vram.clear(); n.dump_ram.clear(); n.hash_log.clear(); n.wav.clear(); n.memcard_a.clear(); n.memcard_b.clear();
+      n.shot_every = n.shot_from = n.frames = 0; n.trace = false; n.serve_frame = 0;
+      std::vector<char*> av;
+      for (std::string& a : args) av.push_back(a.data());
+      if (!parse(static_cast<int>(av.size()), av.data(), n)) std::_Exit(2);
+      o = n;
+      if (!o.memcard_a.empty()) m.sio.set_memcard(0, o.memcard_a);
+      if (!o.memcard_b.empty()) m.sio.set_memcard(1, o.memcard_b);
+      if (!o.wav.empty() && !wav.open(o.wav)) { std::fprintf(stderr, "cannot write %s\n", o.wav.c_str()); std::_Exit(1); }
+      hash_file = o.hash_log.empty() ? nullptr : std::fopen(o.hash_log.c_str(), "wb");
+      if (!o.hash_log.empty() && !hash_file) { std::fprintf(stderr, "cannot write %s\n", o.hash_log.c_str()); std::_Exit(1); }
+      return true;
+    }
+#else
+    return false;
+#endif
+  };
   m.on_event = [&] {
     const u64 f = m.gpu.frames();
     if (f == last_frame) return;
@@ -412,6 +489,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     if (f % 120 == 0) m.sio.flush();  // a save reaches the card file within two seconds, not only when the game ends (a kill or a crash must not lose it)
     if (o.shot_every && f >= o.shot_from && f % o.shot_every == 0) m.gpu.save_png(o.shot_prefix + std::to_string(f) + ".png");
     if (o.realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(f * 1000000 / 60));
+    if (o.serve_frame && f == o.serve_frame && !serve()) std::_Exit(1);
     if (o.frames && f >= o.frames) {
       if (!o.shot.empty() && !m.gpu.save_png(o.shot)) std::fprintf(stderr, "cannot write %s\n", o.shot.c_str());
       if (!o.shot_vram.empty() && !m.gpu.save_png(o.shot_vram, true)) std::fprintf(stderr, "cannot write %s\n", o.shot_vram.c_str());

@@ -33,6 +33,10 @@ namespace ps1rt {
 //   --title TEXT              window title (default: `title` of run_game, else "PlayStation")
 //   --wav PATH                headless: write the sound the game makes (44.1 kHz stereo, 735 frames per video frame) as a .wav file
 //   --scale N                 window size is N times 320x240 (default 3); F11 or --fullscreen: full screen
+//   --serve PATH:FRAME        (POSIX) at the end of frame FRAME stop and listen on the Unix socket PATH. A client sends the arguments of one run
+//                             (one per line, a blank line ends the request; "--stop" ends the server); the server forks and the child, whose output
+//                             is the connection, continues from the machine as it is (a fork is a snapshot of the memory, every device and the native
+//                             stack of generated code). Frame numbers stay absolute; --memcard-a/-b swap the card at the start of the child's run.
 //   --fullscreen
 //   --cpi N                   cycles charged per instruction (default 3)
 //   --no-window               headless even when built with SDL2 (a window is the default when it is)
