@@ -48,6 +48,10 @@ struct SdlFrontend::Impl {
   bool fresh = false;
   std::deque<s16> samples;  // interleaved stereo waiting for the device
   bool playing = false;     // false until kPrebuffer frames are queued (and again after an underrun): the device gets silence meanwhile
+  bool started = false;     // the first prebuffer was played: silence from now on is a dropout
+  u64 underruns = 0;        // times the device found the queue empty while playing
+  u64 silent_frames = 0;    // stereo frames of silence the device played after the start (underruns and the refill that follows)
+  u64 dropped_frames = 0;   // stereo frames discarded because the game ran more than half a second ahead of the device
 };
 
 // The game thread delivers one video frame of sound (~735 frames) per presented frame; a late frame must not leave holes in the sound, so playing
@@ -84,11 +88,12 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen) : impl_(
     std::lock_guard<std::mutex> lk(im.mu);
     s16* o = reinterpret_cast<s16*>(out);
     const int n = len / 2;
-    if (!im.playing && im.samples.size() >= kPrebuffer) im.playing = true;
+    if (!im.playing && im.samples.size() >= kPrebuffer) im.playing = im.started = true;
     for (int i = 0; i < n; ++i) {
       if (!im.playing || im.samples.empty()) {
         o[i] = 0;
-        if (im.playing) im.playing = false;  // underrun: refill before playing on
+        if (im.started && !(i & 1)) ++im.silent_frames;
+        if (im.playing) { im.playing = false; ++im.underruns; }  // underrun: refill before playing on
       } else {
         o[i] = im.samples.front();
         im.samples.pop_front();
@@ -103,7 +108,10 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen) : impl_(
 
 SdlFrontend::~SdlFrontend() {
   Impl& s = *impl_;
-  if (s.audio) SDL_CloseAudioDevice(s.audio);
+  if (s.audio) {
+    SDL_CloseAudioDevice(s.audio);
+    std::fprintf(stderr, "sound: %llu underruns, %.0f ms of silence after the start, %.0f ms dropped\n", static_cast<unsigned long long>(s.underruns), s.silent_frames * 1000.0 / 44100, s.dropped_frames * 1000.0 / 44100);
+  }
   if (s.pad) SDL_GameControllerClose(s.pad);
   if (s.texture) SDL_DestroyTexture(s.texture);
   if (s.renderer) SDL_DestroyRenderer(s.renderer);
@@ -123,7 +131,11 @@ void SdlFrontend::queue_audio(const s16* stereo, u32 frames) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->samples.insert(impl_->samples.end(), stereo, stereo + 2 * static_cast<size_t>(frames));
   constexpr size_t kMax = 44100 * 2 / 2;  // half a second: drop the oldest when the game runs ahead of the device
-  while (impl_->samples.size() > kMax) impl_->samples.pop_front();
+  while (impl_->samples.size() > kMax) {
+    impl_->samples.pop_front();
+    impl_->samples.pop_front();
+    ++impl_->dropped_frames;
+  }
 }
 
 void SdlFrontend::run(const std::function<bool()>& stop, const std::function<void(u32 buttons, u8 lx, u8 ly)>& input) {
