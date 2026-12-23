@@ -41,6 +41,7 @@ u32 AtracPlayer::set_loop_num(s32 n) {
 }
 
 u32 AtracPlayer::decode(s16* out, u32* samples, u32* finish) {
+  prof::Scope stage(prof::kAtrac);
   *samples = 0;
   *finish = 0;
   const u32 frame = pos_ / kAtracSamples, offset = pos_ % kAtracSamples;

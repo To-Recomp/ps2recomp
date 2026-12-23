@@ -6,6 +6,7 @@
 
 #include "psprt/cpu.hpp"
 #include "psprt/ge.hpp"
+#include "psprt/profile.hpp"
 
 namespace psprt {
 
@@ -476,6 +477,7 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
 // ---- Primitives -----------------------------------------------------------------------------------------------------------------------
 void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
   ++triangles;
+  prof::Scope stage(prof::kGeTriangle);
   Vtx a = a0, b = b0, c = c0;
   float area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
   if (area == 0 || std::isnan(area)) return;
@@ -531,6 +533,7 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
 
 void Ge::rect(const Vtx& a, const Vtx& b) {
   ++sprites;
+  prof::Scope stage(prof::kGeSprite);
   if (a.x == b.x || a.y == b.y) return;
   const float x0 = std::min(a.x, b.x), x1 = std::max(a.x, b.x), y0 = std::min(a.y, b.y), y1 = std::max(a.y, b.y);
   const int ix0 = std::max(t_.sx1, static_cast<int>(std::ceil(x0 - 0.5f))), ix1 = std::min(t_.sx2, static_cast<int>(std::ceil(x1 - 0.5f))),
@@ -549,6 +552,7 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
 }
 
 void Ge::line(const Vtx& a, const Vtx& b) {
+  prof::Scope stage(prof::kGeOther);
   const float dx = b.x - a.x, dy = b.y - a.y;
   const int steps = static_cast<int>(std::ceil(std::max(std::fabs(dx), std::fabs(dy))));
   const int n = std::min(steps, 4096);
@@ -563,12 +567,14 @@ void Ge::line(const Vtx& a, const Vtx& b) {
 }
 
 void Ge::point(const Vtx& a) {
+  prof::Scope stage(prof::kGeOther);
   if (t_.tex) set_lod(1.0f);
   fragment(static_cast<int>(std::floor(a.x)), static_cast<int>(std::floor(a.y)), a.z, a.iw, a.u, a.v, a.c, a.sc, a.fog);
 }
 
 // Clips against the near plane (when the clip is enabled) and w > 0, then converts to screen space.
 void Ge::tri3d(const Vtx& a, const Vtx& b, const Vtx& c) {
+  prof::Scope stage(prof::kGeVertex);
   const bool clip = reg_[0x1c] & 1;
   auto dist = [&](const Vtx& v) { return clip ? v.z + v.iw : v.iw - 1e-5f; };
   Vtx poly[8];

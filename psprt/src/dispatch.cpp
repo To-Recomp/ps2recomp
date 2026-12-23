@@ -23,6 +23,7 @@ struct Bound {
   std::string library, name;
   u32 nid = 0;
   u64 calls = 0;
+  int prof_id = -1;  // the profiling stage of this function (PSPRT_PROFILE)
 };
 std::vector<Bound> g_bound;
 std::unordered_map<u32, u32> g_stub_index;  // stub address -> index into g_bound
@@ -104,6 +105,7 @@ void bind_imports(Machine& m, const ModuleDesc& module) {
     } else {
       ++missing;
     }
+    if (prof::g_on) b.prof_id = prof::register_hle(b.library + ":" + (b.name.empty() ? "nid" : b.name));
     g_stub_index[d.stub] = static_cast<u32>(i);
     g_stub_lo = std::min(g_stub_lo, d.stub & 0x1fffffffu);
     g_stub_hi = std::max(g_stub_hi, d.stub & 0x1fffffffu);
@@ -126,7 +128,10 @@ void import_call(Cpu& c, u32 index) {
                  c.th ? c.th->name.c_str() : "?");
   if (b.fn) {
     const u32 before = PSPRT_UNLIKELY(g_watch_hi != 0) ? c.m.rd32g(g_watch_lo | 0x08000000u) : 0;  // PSPRT_WATCH: HLE writes bypass the store hook
-    b.fn(c);
+    {
+      prof::Scope stage(b.prof_id);
+      b.fn(c);
+    }
     if (PSPRT_UNLIKELY(g_watch_hi != 0)) {
       const u32 after = c.m.rd32g(g_watch_lo | 0x08000000u);
       if (after != before) std::fprintf(stderr, "psprt: watch: %s:%s changed 0x%08x from 0x%x to 0x%x (thread %s, frame %llu, args %08x %08x %08x %08x)\n", b.library.c_str(), b.name.c_str(), g_watch_lo, before, after, c.th ? c.th->name.c_str() : "?", static_cast<unsigned long long>(c.m.frames_shown), c.r[4], c.r[5], c.r[6], c.r[7]);

@@ -137,6 +137,7 @@ void Machine::finish_thread(Thread* t, s32 status) {
   }
   std::unique_lock<std::mutex> lk(baton);
   cur = next;
+  if (prof::g_on) prof::switch_to(&next->prof);
   intr_disabled = next->saved_intr_disabled;
   next->state = Thread::State::Running;
   next->go = true;
@@ -152,6 +153,7 @@ void Machine::yield_to(Thread* next) {
   }
   std::unique_lock<std::mutex> lk(baton);
   cur = next;
+  if (prof::g_on) prof::switch_to(&next->prof);
   // The interrupt mask belongs to the thread: one that blocks inside a CpuSuspendIntr section leaves the others running with interrupts enabled.
   self->saved_intr_disabled = intr_disabled;
   intr_disabled = next->saved_intr_disabled;
@@ -343,23 +345,34 @@ void Machine::on_vblank() {
   ge->on_vblank();
   ++frames_shown;
   if (opt.shot_every && frames_shown >= opt.shot_from && frames_shown % opt.shot_every == 0 && !opt.shot_prefix.empty()) {
+    prof::Scope stage(prof::kCapture);
     char name[512];
     std::snprintf(name, sizeof name, "%s%06llu.png", opt.shot_prefix.c_str(), static_cast<unsigned long long>(frames_shown));
     write_shot(name);
   }
   if (opt.hash_log) {
+    prof::Scope stage(prof::kCapture);
     char line[64];
     std::snprintf(line, sizeof line, "%llu %016llx", static_cast<unsigned long long>(frames_shown), static_cast<unsigned long long>(frame_hash()));
     hash_lines.push_back(line);
     std::printf("%s\n", line);
   }
-  if (present) present(capture_frame());
+  if (present) {
+    Frame f;
+    {
+      prof::Scope stage(prof::kCapture);
+      f = capture_frame();
+    }
+    prof::Scope stage(prof::kPresent);
+    present(f);
+  }
   if (opt.realtime) {
     static auto next = std::chrono::steady_clock::now();
     next += std::chrono::microseconds(kVblankUs);
     std::this_thread::sleep_until(next);
   }
   if (frame_hook) frame_hook();
+  if (prof::g_on) prof::frame_done();
   if (opt.frames && frames_shown >= opt.frames) {
     quitting = true;
     stop_flag = true;

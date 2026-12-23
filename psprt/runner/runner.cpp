@@ -206,7 +206,10 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
   if (ui) {
     machine.present = [&](const Frame& f) {
       ui->publish_frame(f);
-      audio.update();
+      {
+        prof::Scope stage(prof::kAudio);
+        audio.update();
+      }
       ui->pace();  // the machine itself does not sleep with a window (opt.realtime stays off)
     };
     std::atomic<bool> finished{false};
