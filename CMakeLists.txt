@@ -240,8 +240,10 @@ if(BUILD_TESTING)
   target_link_libraries(ps2rt_memcard_tests PRIVATE ps2rt)
   add_test(NAME ps2rt_memcard_tests COMMAND ps2rt_memcard_tests)
   add_executable(ps2rt_gs_tests tests/test_gs.cpp)
+  target_include_directories(ps2rt_gs_tests PRIVATE runtime/src)
   target_link_libraries(ps2rt_gs_tests PRIVATE ps2rt)
   add_test(NAME ps2rt_gs_tests COMMAND ps2rt_gs_tests)
+  set_tests_properties(ps2rt_gs_tests PROPERTIES TIMEOUT 600)  # a lost wake-up in the row pool shows as a hang
   add_executable(ps2rt_vu1_engine_tests tests/test_vu1_engines.cpp tests/vu1_ref/ref_vu1_core.cpp tests/vu1_ref/ref_vu1_lower.cpp
                  tests/vu1_ref/ref_vu1_upper.cpp tests/vu1_ref/ref_vu1_efu.cpp)
   target_include_directories(ps2rt_vu1_engine_tests PRIVATE runtime/src tests/vu1_ref)

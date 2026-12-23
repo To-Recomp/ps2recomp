@@ -10,6 +10,7 @@
 #include <set>
 #include <vector>
 
+#include "gs_pool.hpp"
 #include "ps2rt/gif.hpp"
 #include "ps2rt/gs.hpp"
 #include "ps2rt/gs_mem.hpp"
@@ -1671,7 +1672,28 @@ static void test_triangle_batches() {
   }
 }
 
+// The row pool runs every chunk of every run exactly once, however late its workers wake. Many tiny runs one after another is what
+// exposed a worker taking a chunk of the next run with the counters of the last (a chunk ran twice, the count overshot and the caller
+// waited for ever: a hang once in a few runs of the old pool).
+void test_row_pool_stress() {
+  RowPool& pool = RowPool::instance();
+  if (pool.threads() < 2) return;
+  static std::atomic<int> hits[32];
+  long runs_with_error = 0;
+  for (int iter = 0; iter < 30000; ++iter) {
+    const int n = 2 + iter % 23;
+    for (int i = 0; i < 32; ++i) hits[i] = 0;
+    pool.run(0, n, [&](std::int64_t b, std::int64_t e) {
+      for (std::int64_t r = b; r < e; ++r) ++hits[r];
+    }, 1);
+    for (int i = 0; i < n; ++i) runs_with_error += hits[i] != 1;
+    for (int i = n; i < 32; ++i) runs_with_error += hits[i] != 0;
+  }
+  CHECK_EQ(runs_with_error, 0);
+}
+
 int main() {
+  test_row_pool_stress();
   test_triangle_batches();
   test_pipelined_gif();
   test_flush_under_load();
