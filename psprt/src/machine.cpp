@@ -328,6 +328,10 @@ int Machine::run() {
     std::unique_lock<std::mutex> lk(baton);
     Thread* first = pick_next();
     cur = first;
+    if (prof::g_on) {
+      prof::start();
+      prof::switch_to(&first->prof);
+    }
     first->state = Thread::State::Running;
     first->go = true;
     first->cv.notify_one();
@@ -345,6 +349,7 @@ int Machine::run() {
   }
   for (auto& [id, th] : threads)
     if (th->host.joinable()) th->host.join();
+  prof::print_report();
   if (std::getenv("PSPRT_STATS")) {
     std::fprintf(stderr, "psprt: %llu frames, %llu prims (%llu triangles, %llu sprites), %llu instructions\n", static_cast<unsigned long long>(frames_shown),
                  static_cast<unsigned long long>(ge->prims), static_cast<unsigned long long>(ge->triangles), static_cast<unsigned long long>(ge->sprites),

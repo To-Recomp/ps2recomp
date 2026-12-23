@@ -138,6 +138,7 @@ void Machine::audio_output(Cpu& c, int chn, u32 buf, bool blocking, s32 vl, s32 
   const u64 dur = us_to_clock(static_cast<u64>(ch.samples) * 1000000ull / 44100ull);
   const bool stereo = (ch.format & 0x10) == 0;
   if (opt.audio_sink && buf) {
+    prof::Scope stage(prof::kAudio);
     const u32 frames = ch.samples;
     if (const u8* p = host_ptr(buf, frames * (stereo ? 4 : 2))) {
       std::vector<s16> tmp(frames * 2);

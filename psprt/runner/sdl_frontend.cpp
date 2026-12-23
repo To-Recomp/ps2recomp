@@ -173,7 +173,10 @@ void SdlFrontend::pace() {
     ++s.fill_samples;
     ++s.paced_frames;
     const u32 wait = s.pacer.wait_us(fill);
-    if (wait) std::this_thread::sleep_for(std::chrono::microseconds(wait));
+    if (wait) {
+      prof::Scope stage(prof::kIdle);
+      std::this_thread::sleep_for(std::chrono::microseconds(wait));
+    }
     s.next_frame = clk::now();  // the clock resumes from here if the device stops
     return;
   }
@@ -181,6 +184,7 @@ void SdlFrontend::pace() {
   auto t = clk::now();
   if (s.next_frame.time_since_epoch().count() == 0 || t - s.next_frame > std::chrono::milliseconds(100)) s.next_frame = t;  // do not run fast to catch up
   s.next_frame += kFrame;
+  prof::Scope stage(prof::kIdle);
   std::this_thread::sleep_until(s.next_frame);
 }
 
@@ -231,6 +235,7 @@ void SdlFrontend::run(const std::function<bool()>& stop, const std::function<voi
         const u64 t = now_ns();
         SDL_UpdateTexture(s.texture, nullptr, shown.data(), 480 * 4);
         s.max_upload_ns = std::max(s.max_upload_ns, now_ns() - t);
+        if (prof::g_on) prof::add_external("window: texture upload", now_ns() - t);
         upload = false;
       }
     }
@@ -240,6 +245,7 @@ void SdlFrontend::run(const std::function<bool()>& stop, const std::function<voi
     SDL_RenderPresent(s.renderer);
     const u64 present_ns = now_ns() - t_present;
     s.max_present_ns = std::max(s.max_present_ns, present_ns);
+    if (prof::g_on) prof::add_external("window: render present", present_ns);
     if (present_ns > 100000000ull) ++s.slow_presents;
     SDL_Delay(4);
   }

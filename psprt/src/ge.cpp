@@ -11,6 +11,7 @@
 
 #include "psprt/cpu.hpp"
 #include "psprt/machine.hpp"
+#include "psprt/profile.hpp"
 
 namespace psprt {
 
@@ -115,6 +116,7 @@ void Ge::deliver_events() {
 void Ge::signal_event(bool finish, const List& l, u32 value) { events_.push_back({finish, l.cb, value & 0xffff, static_cast<u32>(l.id)}); }
 
 void Ge::run() {
+  prof::Scope stage(prof::kGeList);
   u64 budget = 100000000;
   while (!queue_.empty()) {
     List& l = queue_.front();
@@ -334,19 +336,22 @@ void Ge::prim(u32 data) {
   }
   // The vertices may be anywhere in the index range: bound the memory needed.
   std::vector<Vtx> verts(count);
-  if (!isz) {
-    const u8* vb = mem(vaddr_, count * L.size);
-    if (!vb) return;
-    for (u32 i = 0; i < count; i++) decode_vertex(vb + i * L.size, verts[i]);
-    vaddr_ += count * L.size;
-  } else {
-    for (u32 i = 0; i < count; i++) {
-      const u32 ix = isz == 1 ? ib[i] : isz == 2 ? detail::load<u16>(ib + 2 * i) : detail::load<u32>(ib + 4 * i);
-      const u8* vp = mem(vaddr_ + ix * L.size, L.size);
-      if (!vp) return;
-      decode_vertex(vp, verts[i]);
+  {
+    prof::Scope vertex_stage(prof::kGeVertex);
+    if (!isz) {
+      const u8* vb = mem(vaddr_, count * L.size);
+      if (!vb) return;
+      for (u32 i = 0; i < count; i++) decode_vertex(vb + i * L.size, verts[i]);
+      vaddr_ += count * L.size;
+    } else {
+      for (u32 i = 0; i < count; i++) {
+        const u32 ix = isz == 1 ? ib[i] : isz == 2 ? detail::load<u16>(ib + 2 * i) : detail::load<u32>(ib + 4 * i);
+        const u8* vp = mem(vaddr_ + ix * L.size, L.size);
+        if (!vp) return;
+        decode_vertex(vp, verts[i]);
+      }
+      iaddr_ += count * isz;
     }
-    iaddr_ += count * isz;
   }
   if (trace_env && m_.frames_shown >= static_cast<u64>(std::strtoull(trace_env, nullptr, 10))) {
     std::fprintf(stderr, "[ge]   shade %u fixA %06x fixB %06x:", reg_[0x50] & 1, reg_[0xe0], reg_[0xe1]);

@@ -35,12 +35,15 @@ void SasCoreImpl(Cpu& c, bool with_mix) {
   std::vector<s16> buf(static_cast<size_t>(grain) * 2);
   u32 playing = 0;
   for (u32 i = 0; i < kSasMaxVoices; ++i) playing += g_sas.voice(i).playing;
-  g_sas.mix(buf.data(), [&](u32 addr, u32 len) -> const u8* { return c.m.host_ptr(addr, len); });
-  if (with_mix) {
-    std::vector<s16> in(buf.size());
-    std::memcpy(in.data(), out, in.size() * 2);
-    sas_mix_with_input(in.data(), buf.data(), grain, static_cast<s32>(ARG(2)), static_cast<s32>(ARG(3)));
-    buf.swap(in);
+  {
+    prof::Scope stage(prof::kSas);
+    g_sas.mix(buf.data(), [&](u32 addr, u32 len) -> const u8* { return c.m.host_ptr(addr, len); });
+    if (with_mix) {
+      std::vector<s16> in(buf.size());
+      std::memcpy(in.data(), out, in.size() * 2);
+      sas_mix_with_input(in.data(), buf.data(), grain, static_cast<s32>(ARG(2)), static_cast<s32>(ARG(3)));
+      buf.swap(in);
+    }
   }
   std::memcpy(out, buf.data(), buf.size() * 2);
   c.m.block(WaitKind::Delay, 0, static_cast<s64>(kMixBaseUs + kMixVoiceUs * playing), false);

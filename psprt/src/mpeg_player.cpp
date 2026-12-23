@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "psprt/profile.hpp"
+
 namespace psprt {
 
 namespace {
@@ -78,11 +80,13 @@ bool MpegPlayer::next_video(Psmf::AccessUnit& au) {
 bool MpegPlayer::next_audio(Psmf::AudioUnit& au) { return started_ && demux_.next_audio(au); }
 
 bool MpegPlayer::decode_video(const Psmf::AccessUnit& au, h264::Frame& out) {
+  prof::Scope stage(prof::kVideo);
   dec_.decode(au.data.data(), au.data.size(), au.pts);
   return dec_.next_frame(out);
 }
 
 void MpegPlayer::decode_audio(const Psmf::AudioUnit& au, s16* out) {
+  prof::Scope stage(prof::kAtrac);
   const unsigned ch = static_cast<unsigned>(std::clamp(au.channels, 1, 2));
   const unsigned block = static_cast<unsigned>(au.data.size());
   if (ch != atrac_channels_ || block != atrac_block_) {

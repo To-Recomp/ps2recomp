@@ -17,6 +17,7 @@
 
 #include "psprt/cpu.hpp"
 #include "psprt/dispatch.hpp"
+#include "psprt/profile.hpp"
 
 namespace ps2rt { class Disc; }
 
@@ -83,6 +84,7 @@ struct Thread {
   std::condition_variable cv;
   bool go = false;
   std::vector<u32> end_waiters;  // threads in sceKernelWaitThreadEnd on this one
+  prof::Ctx prof;                // the open profiling stages of this thread (PSPRT_PROFILE)
 };
 
 struct Semaphore {
