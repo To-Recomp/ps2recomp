@@ -83,6 +83,8 @@ void preempt_slow(Cpu& c);
 // it: a program that polls a register for a completion must give the kernel, which finishes the device's work, a chance within a
 // few polls rather than after thousands.
 extern thread_local int* running_budget;
+// What a read of a device register spends of the budget besides the poll that counts it (see Memory::slow_read).
+constexpr int kDeviceReadCost = 64;
 // Polls the thread that entered the kernel through preempt_slow spent since its last slice (device reads count extra): the work the
 // kernel charges to the guest clock.
 extern thread_local int slice_polls;

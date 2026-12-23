@@ -8,6 +8,7 @@
 #include "ps2rt/fpu.hpp"
 #include "ps2rt/mmi.hpp"
 #include "ps2rt/ops.hpp"
+#include "ps2rt/runtime.hpp"
 #include "ps2rt/vu0.hpp"
 
 using namespace ps2rt;
@@ -658,7 +659,59 @@ void test_vu0() {
 
 }  // namespace
 
+namespace {
+int g_ran = 0;
+void fn_a(Cpu&) { g_ran = 1; }
+void fn_b(Cpu&) { g_ran = 2; }
+void fn_ov1(Cpu&) { g_ran = 3; }
+void fn_ov2(Cpu&) { g_ran = 4; }
+
+// call() remembers the target of an address; the memory must be the one that decides whenever it changes: a new function table, another
+// overlay over the same range, a range that stops matching.
+void test_call_targets_follow_tables_and_overlays() {
+  Machine m;
+  Cpu& c = m.cpu;
+  const FuncEntry t1[] = {{0x100000, fn_a}};
+  register_functions(t1, 1);
+  g_ran = 0;
+  call(c, 0x100000);
+  CHECK(g_ran == 1);
+  g_ran = 0;
+  call(c, 0x100000);  // from the cache
+  CHECK(g_ran == 1);
+  const FuncEntry t2[] = {{0x100000, fn_b}};
+  register_functions(t2, 1);
+  call(c, 0x100000);
+  CHECK(g_ran == 2);
+
+  u8* p = m.mem->ptr(0x200000, 16);
+  std::memset(p, 0x11, 16);
+  const u64 h1 = overlay_hash(p, 16);
+  std::memset(p, 0x22, 16);
+  const u64 h2 = overlay_hash(p, 16);
+  const FuncEntry o1[] = {{0x200000, fn_ov1}}, o2[] = {{0x200000, fn_ov2}};
+  register_overlay({"one", 0x200000, 16, h1}, o1, 1);
+  register_overlay({"two", 0x200000, 16, h2}, o2, 1);
+  std::memset(p, 0x11, 16);
+  call(c, 0x200000);
+  CHECK(g_ran == 3);
+  call(c, 0x200000);
+  CHECK(g_ran == 3);
+  std::memset(p, 0x22, 16);
+  invalidate_overlays(0x200000, 0x200010);  // another file was loaded over the first overlay
+  call(c, 0x200000);
+  CHECK(g_ran == 4);
+  std::memset(p, 0x33, 16);
+  invalidate_overlays(0x200000, 0x200010);  // nothing matches any more: the old target must not run
+  g_ran = 0;
+  CHECK_THROWS(call(c, 0x200000));
+  CHECK(g_ran == 0);
+  CHECK_THROWS(call(c, 0x300000));
+}
+}  // namespace
+
 int main() {
+  test_call_targets_follow_tables_and_overlays();
   test_alu();
   test_hilo();
   test_memory_access();

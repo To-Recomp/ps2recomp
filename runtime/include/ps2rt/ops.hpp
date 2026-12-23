@@ -15,10 +15,11 @@
 namespace ps2rt {
 
 // ---- register access ------------------------------------------------------------------------------------------------
-inline u64 U(const Cpu& c, unsigned i) { return c.r[i].d[0]; }
-inline s64 S(const Cpu& c, unsigned i) { return c.r[i].sd[0]; }
-inline u32 W(const Cpu& c, unsigned i) { return c.r[i].w[0]; }
-inline s32 SW(const Cpu& c, unsigned i) { return c.r[i].sw[0]; }
+// $zero reads as a constant: the register numbers are constants in recompiled code, so no load of r[0] is made.
+inline u64 U(const Cpu& c, unsigned i) { return i ? c.r[i].d[0] : 0; }
+inline s64 S(const Cpu& c, unsigned i) { return i ? c.r[i].sd[0] : 0; }
+inline u32 W(const Cpu& c, unsigned i) { return i ? c.r[i].w[0] : 0; }
+inline s32 SW(const Cpu& c, unsigned i) { return i ? c.r[i].sw[0] : 0; }
 inline void wd(Cpu& c, unsigned rd, u64 v) { if (rd) c.r[rd].d[0] = v; }
 inline void ws(Cpu& c, unsigned rd, s32 v) { if (rd) c.r[rd].sd[0] = v; }
 inline void w128(Cpu& c, unsigned rd, const Reg128& v) { if (rd) c.r[rd] = v; }

@@ -69,9 +69,23 @@ std::string hex8(u32 v) {
 }
 }  // namespace
 
+namespace {
+// Indirect calls (jalr, jr through a register, a branch out of a function) find their target here before the sorted tables are searched:
+// direct mapped on the word address, filled by call(), emptied whenever the function an address stands for may change (a table is
+// registered, an overlay becomes active or inactive). Only the thread that holds the kernel's baton runs recompiled code, so it needs no lock.
+constexpr u32 kCallCacheSlots = 4096;
+struct CallSlot {
+  u32 addr;
+  Func fn;
+};
+CallSlot g_call_cache[kCallCacheSlots];
+void clear_call_cache() { std::fill(std::begin(g_call_cache), std::end(g_call_cache), CallSlot{0, nullptr}); }
+}  // namespace
+
 void register_functions(const FuncEntry* entries, std::size_t count) {
   table().assign(entries, entries + count);
   std::sort(table().begin(), table().end(), [](const FuncEntry& a, const FuncEntry& b) { return a.addr < b.addr; });
+  clear_call_cache();
 }
 
 namespace {
@@ -103,12 +117,15 @@ void register_overlay(const OverlayInfo& info, const FuncEntry* entries, std::si
   o.functions.assign(entries, entries + count);
   std::sort(o.functions.begin(), o.functions.end(), [](const FuncEntry& a, const FuncEntry& b) { return a.addr < b.addr; });
   overlays().push_back(std::move(o));
+  clear_call_cache();
 }
 
 void invalidate_overlays(u32 lo, u32 hi) {
+  bool changed = false;
   for (auto& o : overlays()) {
-    if (o.active && lo < o.info.base + o.info.size && o.info.base < hi) o.active = false;
+    if (o.active && lo < o.info.base + o.info.size && o.info.base < hi) { o.active = false; changed = true; }
   }
+  if (changed) clear_call_cache();
 }
 
 Func find_function(u32 addr) {
@@ -129,6 +146,7 @@ bool activate_overlay(Cpu& c, u32 addr) {
       if (&other != &o && other.info.base < o.info.base + o.info.size && o.info.base < other.info.base + other.info.size) other.active = false;
     }
     o.active = true;
+    clear_call_cache();
     return true;
   }
   return false;
@@ -151,13 +169,16 @@ thread_local u64 slice_serial = 0;
 std::atomic<unsigned long long> spin_skipped_polls{0};
 
 void spin_check(Cpu& c, u32 site) {
-  // Off unless PS2RT_SPIN is set: in the US scripted run it leaves the picture and every hash up to 392 s as they were but changes the
-  // hash of main memory at 400 s (cause not found), so it is not the default.
-  static const bool on = std::getenv("PS2RT_SPIN") != nullptr;
+  // On unless PS2RT_SPIN=0. The state compared is everything a pass could change without a store: the integer, FPU and COP0 registers
+  // and the whole of VU0.
+  static const bool on = [] {
+    const char* e = std::getenv("PS2RT_SPIN");
+    return !(e && e[0] == '0');
+  }();
   if (!on) return;
   SpinState& s = spin_tl;
   const unsigned char* base = reinterpret_cast<const unsigned char*>(&c.r);
-  const std::size_t n = static_cast<std::size_t>(reinterpret_cast<const unsigned char*>(&c.vu) - base);
+  const std::size_t n = static_cast<std::size_t>(reinterpret_cast<const unsigned char*>(&c.mem) - base);  // r ... vu
   if (s.slice != slice_serial || s.site != site) {
     s.slice = slice_serial;
     s.site = site;
@@ -169,7 +190,12 @@ void spin_check(Cpu& c, u32 site) {
   }
   if (s.misses > 8) return;  // not a wait: stop looking in this slice
   const int d = s.budget - c.budget;
-  if (!s.impure && d > 0 && std::memcmp(s.regs, base, n) == 0) {
+  // Two visits are consecutive passes only when nothing else ran between them. The loop holds one poll (this one) and device reads that
+  // cost kDeviceReadCost each, so d is 1 + k * kDeviceReadCost; any other poll since the last visit (a function entry or a back
+  // edge: the loop was left and entered again, with stores and calls in between) makes it differ. Registers that happen to match
+  // then say nothing about the loop's next pass: skipping on them charged time for passes the loop would not have made (the memory
+  // hash of the scripted run differed from 387 s).
+  if (!s.impure && d > 0 && (d - 1) % kDeviceReadCost == 0 && std::memcmp(s.regs, base, n) == 0) {
     const int m = c.budget / d;
     c.budget -= m * d;
     spin_skipped_polls.fetch_add(static_cast<unsigned long long>(m) * static_cast<unsigned long long>(d), std::memory_order_relaxed);
@@ -183,12 +209,15 @@ void spin_check(Cpu& c, u32 site) {
 
 void call(Cpu& c, u32 addr) {
   spin_tl.impure = true;
+  CallSlot& slot = g_call_cache[(addr >> 2) & (kCallCacheSlots - 1)];
+  if (slot.addr == addr && slot.fn) return slot.fn(c);
   Func f = find_function(addr);
   if (!f && activate_overlay(c, addr)) f = find_function(addr);
   if (!f) {
     c.pc_hint = addr;
     throw Fault("call to 0x" + hex8(addr) + ", which is not the start of a recompiled function");
   }
+  slot = {addr, f};
   f(c);
 }
 
