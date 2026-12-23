@@ -84,6 +84,35 @@ int main() {
     }
     CHECK(passes > 3 * 4000, "a loop with calls ran %ld passes", passes);
   }
+  // VU0 state is part of what a pass may change: a loop that only moves a vector register is not a wait.
+  {
+    Cpu c;
+    g_flag = 0;
+    g_slices = 0;
+    c.budget = 4096;
+    long passes = 0;
+    while (!g_flag) {
+      ++passes;
+      c.vu.vf[3].f[1] += 1.0f;
+      spin_poll(c, 0x4000);
+    }
+    CHECK(passes > 3 * 4000, "a loop that changes a VU0 register ran %ld passes", passes);
+  }
+  // Other code ran between two visits (a function was entered, a loop of its own went round): the registers match, but the visits are not
+  // consecutive passes of one loop, so nothing may be skipped (the passes would be charged although the loop might not make them).
+  {
+    Cpu c;
+    g_flag = 0;
+    g_slices = 0;
+    c.budget = 4096;
+    long passes = 0;
+    while (!g_flag) {
+      ++passes;
+      spin_poll(c, 0x5000);
+      poll(c);
+    }
+    CHECK(passes > 3 * 2000, "a loop with another poll in it ran %ld passes", passes);
+  }
   if (g_fail) return 1;
   std::printf("spin tests passed\n");
   return 0;

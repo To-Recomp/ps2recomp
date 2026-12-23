@@ -66,7 +66,7 @@ u64 Memory::slow_read(u32 addr, unsigned bytes) {
     last_unmapped = addr;
     return 0;
   }
-  if (running_budget) *running_budget -= 64;  // a device poll: let the kernel finish the device's work soon
+  if (running_budget) *running_budget -= kDeviceReadCost;  // a device poll: let the kernel finish the device's work soon
   return hardware->read(addr & 0x1FFFFFFFu, bytes);
 }
 
@@ -92,8 +92,7 @@ void Memory::slow_write(u32 addr, unsigned bytes, u64 value) {
   hardware->write(addr & 0x1FFFFFFFu, bytes, value);
 }
 
-Reg128 Memory::rd128(u32 addr) {
-  addr &= ~15u;
+Reg128 Memory::rd128_slow(u32 addr) {
   if (is_accelerated_ram(addr)) addr &= 0x01FFFFFFu;
   const u32 p = addr & 0x1FFFFFFFu;
   Reg128 v;
@@ -116,11 +115,7 @@ Reg128 Memory::rd128(u32 addr) {
   return v;
 }
 
-void Memory::wr128(u32 addr, const Reg128& v) {
-  addr &= ~15u;
-#ifdef PS2RT_STORE_WATCH
-  if (watch_hi) note_write(addr, 16, v.d[0], "store128");
-#endif
+void Memory::wr128_slow(u32 addr, const Reg128& v) {
   if (is_accelerated_ram(addr)) addr &= 0x01FFFFFFu;
   const u32 p = addr & 0x1FFFFFFFu;
   if (p <= kRamSize - 16) {

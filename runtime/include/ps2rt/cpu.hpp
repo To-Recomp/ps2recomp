@@ -88,8 +88,29 @@ public:
     }
     slow_write(addr, sizeof(T), static_cast<u64>(v));
   }
-  Reg128 rd128(u32 addr);  // the low four address bits are ignored, like lq
-  void wr128(u32 addr, const Reg128& v);
+  // The low four address bits are ignored, like lq/sq. RAM is the inline path; everything else is rd128_slow/wr128_slow.
+  Reg128 rd128(u32 addr) {
+    addr &= ~15u;
+    const u32 p = addr & 0x1FFFFFFFu;
+    if (p <= kRamSize - 16) {
+      Reg128 v;
+      std::memcpy(&v, ram_.data() + p, 16);
+      return v;
+    }
+    return rd128_slow(addr);
+  }
+  void wr128(u32 addr, const Reg128& v) {
+    addr &= ~15u;
+#ifdef PS2RT_STORE_WATCH
+    if (watch_hi) note_write(addr, 16, v.d[0], "store128");
+#endif
+    const u32 p = addr & 0x1FFFFFFFu;
+    if (p <= kRamSize - 16) {
+      std::memcpy(ram_.data() + p, &v, 16);
+      return;
+    }
+    wr128_slow(addr, v);
+  }
 
   // Store watch, a debugging aid: writes to the physical range [watch_lo, watch_hi) are reported to `watch_fn` (value 0 for bulk
   // writes). Bulk writers (DMA, disc and IOP transfers) report through wptr()/note_write(); stores of the program are reported only
@@ -118,6 +139,8 @@ public:
 private:
   u64 slow_read(u32 addr, unsigned bytes);
   void slow_write(u32 addr, unsigned bytes, u64 value);
+  Reg128 rd128_slow(u32 addr);
+  void wr128_slow(u32 addr, const Reg128& v);
   std::vector<u8> ram_;
   u8 scratch_[kScratchSize];
   u8 vu0_data_[4096];
