@@ -8,11 +8,14 @@
 #include <cstdlib>
 #include <cctype>
 #include <cstring>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
 
 #include "psprt/audio.hpp"
+#include "psprt/control.hpp"
+#include "psprt/ge.hpp"
 #include "psprt/machine.hpp"
 #ifdef PSPRT_SDL
 #include "sdl_frontend.hpp"
@@ -21,15 +24,6 @@
 namespace psprt {
 
 namespace {
-
-u32 button_bit(const std::string& n) {
-  static const struct { const char* name; u32 bit; } k[] = {
-      {"select", 0x1}, {"start", 0x8}, {"up", 0x10}, {"right", 0x20}, {"down", 0x40}, {"left", 0x80}, {"l", 0x100}, {"r", 0x200},
-      {"triangle", 0x1000}, {"circle", 0x2000}, {"cross", 0x4000}, {"square", 0x8000}};
-  for (const auto& e : k)
-    if (n == e.name) return e.bit;
-  return 0;
-}
 
 bool parse_poke(const std::string& s, Poke& out) {
   const auto a = s.find(':'), b = s.rfind(':');
@@ -71,6 +65,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
   int scale = 2;
   std::string window_title = title ? title : "PlayStation Portable";
   std::string wav_path;
+  bool control = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -106,6 +101,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       o.aliases.emplace_back(s.substr(0, eq), s.substr(eq + 1));
     } else if (a == "--hash-log") o.hash_log = true;
     else if (a == "--interpret") o.interpret = true;
+    else if (a == "--control") control = true;
     else if (a == "--realtime") o.realtime = true;
     else if (a == "--no-window") window = false;
     else if (a == "--window") force_window = true;
@@ -121,19 +117,20 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     std::fprintf(stderr, "usage: %s --disc GAME.iso [--frames N] [--shot out.png] [--press FRAME:BUTTONS:HOLD]...\n", argv[0]);
     return 2;
   }
+  if (control && !force_window) window = false;  // a session is driven by commands, not by a person at a window
   const auto t0 = std::chrono::steady_clock::now();
   hle_init_all();
   register_game();
   // --wav: everything the game plays, mixed to 44.1 kHz stereo in virtual time, up to the machine's final clock.
   WavWriter wav;
-  bool use_window = false;
+  bool use_window = false, window_paced = false;
 #ifdef PSPRT_SDL
   std::unique_ptr<SdlFrontend> ui;
   if (window && (!o.frames || force_window)) {  // a run with a frame limit is a test run: no window unless --window
     try {
       ui = std::make_unique<SdlFrontend>(window_title, scale, fullscreen);
       use_window = true;
-      o.realtime = true;
+      window_paced = true;
     } catch (const std::exception& e) {
       std::fprintf(stderr, "no window: %s\n", e.what());
     }
@@ -153,11 +150,51 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
   if (!wav_path.empty() || use_window) o.audio_sink = audio.sink();
   Machine machine(o);
   int status = 0;
+  struct MachineHost : ControlHost {
+    Machine& m;
+    explicit MachineHost(Machine& mm) : m(mm) {}
+    u64 frame() const override { return m.frames_shown; }
+    void press(u32 mask, u64 hold) override {
+      // expired presses are dropped so a long session does not scan an ever longer list every frame
+      auto& v = m.opt.presses;
+      v.erase(std::remove_if(v.begin(), v.end(), [&](const Press& p) { return p.frame + p.hold <= m.frames_shown; }), v.end());
+      v.push_back(Press{m.frames_shown, mask, hold});
+    }
+    bool shot(const std::string& path) override { m.write_shot(path); return true; }
+    bool peek(u32 addr, u32 len, std::vector<u8>& out) override {
+      const u8* p = m.host_ptr(addr, len);
+      if (!p) return false;
+      out.assign(p, p + len);
+      return true;
+    }
+    bool poke(u32 addr, const std::vector<u8>& b) override {
+      u8* p = m.host_ptr(addr, static_cast<u32>(b.size()));
+      if (!p) return false;
+      std::memcpy(p, b.data(), b.size());
+      return true;
+    }
+    bool dump(const std::string& path) override {
+      std::FILE* f = std::fopen(path.c_str(), "wb");
+      if (!f) return false;
+      const bool ok = std::fwrite(m.ram.data(), 1, m.ram.size(), f) == m.ram.size();
+      return std::fclose(f) == 0 && ok;
+    }
+    u64 hash() override { return m.frame_hash(); }
+    std::vector<std::pair<std::string, u64>> stats() override {
+      std::vector<std::pair<std::string, u64>> v{{"frames", m.frames_shown}, {"prims", m.ge->prims}, {"triangles", m.ge->triangles}, {"sprites", m.ge->sprites}};
+      for (const auto& [name, n] : m.ge->features) v.emplace_back(name, n);
+      return v;
+    }
+    void quit() override { m.quitting = true; m.stop_flag = true; }
+  } host(machine);
+  ControlSession session(std::cin, std::cout, host);
+  if (control) machine.frame_hook = [&] { session.on_frame(); };
 #ifdef PSPRT_SDL
   if (ui) {
     machine.present = [&](const Frame& f) {
       ui->publish_frame(f);
       audio.update();
+      ui->pace();  // the machine itself does not sleep with a window (opt.realtime stays off)
     };
     std::atomic<bool> finished{false};
     std::thread game([&] {
@@ -178,7 +215,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
   } else
 #endif
     status = machine.run();
-  if (o.realtime) {
+  if (o.realtime || window_paced) {
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "ran %.2f s, %llu frames (%.2f frames per second)\n", secs, static_cast<unsigned long long>(machine.frames_shown),
                  secs > 0 ? static_cast<double>(machine.frames_shown) / secs : 0.0);

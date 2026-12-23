@@ -260,6 +260,7 @@ public:
   u64 frames_shown = 0;
   std::atomic<u32> pad_buttons{0};
   std::atomic<u32> pad_lx{128}, pad_ly{128};
+  std::function<void()> frame_hook;  // called at the end of every vblank, on the machine's thread (the runner's --control session)
   std::function<void(const Frame&)> present;  // called at vblank when set (the SDL front end)
   void write_shot(const std::string& path) const;
   std::vector<std::string> hash_lines;

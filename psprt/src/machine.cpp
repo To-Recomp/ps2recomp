@@ -350,6 +350,7 @@ int Machine::run() {
                  static_cast<unsigned long long>(ge->prims), static_cast<unsigned long long>(ge->triangles), static_cast<unsigned long long>(ge->sprites),
                  static_cast<unsigned long long>(clock));
     std::fprintf(stderr, "  interpreted instructions: %llu\n", static_cast<unsigned long long>(g_interpreted_instructions));
+    for (const auto& [name, n] : ge->features) std::fprintf(stderr, "  ge feature %-24s %llu primitives\n", name.c_str(), static_cast<unsigned long long>(n));
     for (const auto& [cmd, n] : ge->command_counts) std::fprintf(stderr, "  ge cmd 0x%02x: %llu\n", cmd, static_cast<unsigned long long>(n));
     print_hle_stats();
     for (auto& [id, th] : threads)

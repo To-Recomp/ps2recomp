@@ -181,7 +181,9 @@ void Ge::exec(List& l, u32 op, u32 data) {
     case 0x01: vaddr_ = rel_addr(data); break;
     case 0x02: iaddr_ = rel_addr(data); break;
     case 0x04: prim(data); break;
-    case 0x05: case 0x06: std::fprintf(stderr, "ge: %s skipped\n", op == 5 ? "BEZIER" : "SPLINE"); break;
+    case 0x05: case 0x06:
+      if (++features[op == 5 ? "bezier patch (not drawn)" : "spline patch (not drawn)"] == 1) std::fprintf(stderr, "ge: %s skipped\n", op == 5 ? "BEZIER" : "SPLINE");
+      break;
     case 0x08: l.pc = rel_addr(data) & ~3u; break;
     case 0x0a:
       if (l.calls.size() < 32) l.calls.push_back(l.pc);
@@ -305,6 +307,24 @@ void Ge::prim(u32 data) {
   L.size = ((off + maxal - 1) & ~(maxal - 1)) * morph;
   if (!L.pfmt || count == 0 || L.size == 0) return;
   if (type > 6) return;
+  char key[96];
+  if (!L.through) {
+    if (reg_[0x17] & 1) {
+      std::snprintf(key, sizeof key, "lighting lights %u%u%u%u types %u%u%u%u", reg_[0x18] & 1, reg_[0x19] & 1, reg_[0x1a] & 1, reg_[0x1b] & 1, (reg_[0x5f] >> 8) & 3,
+                    (reg_[0x60] >> 8) & 3, (reg_[0x61] >> 8) & 3, (reg_[0x62] >> 8) & 3);
+      ++features[key];
+    }
+    if (reg_[0x1f] & 1) ++features["fog"];
+  }
+  if (reg_[0x24] & 1) {
+    std::snprintf(key, sizeof key, "stencil test func %u ref %02x mask %02x ops %u/%u/%u", reg_[0xdc] & 7, (reg_[0xdc] >> 8) & 0xff, (reg_[0xdc] >> 16) & 0xff, reg_[0xdd] & 7,
+                  (reg_[0xdd] >> 8) & 7, (reg_[0xdd] >> 16) & 7);
+    ++features[key];
+  }
+  if ((reg_[0x1e] & 1) && (reg_[0xc3] & 15) >= 8 && (reg_[0xc3] & 15) <= 10) ++features["DXT texture"];
+  if (morph > 1) ++features["morph"];
+  if (L.wfmt) ++features["skinning"];
+  if (idx) ++features["indexed vertices"];
 
   const int isz = idx == 1 ? 1 : idx == 2 ? 2 : idx == 3 ? 4 : 0;
   const u8* ib = nullptr;
