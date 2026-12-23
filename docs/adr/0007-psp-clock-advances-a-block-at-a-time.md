@@ -9,7 +9,7 @@ The generated code charged the machine clock at function entries and at the targ
 - code after a call, after a branch not taken or at a forward branch target was never charged in generated code (a function of ten blocks paid for the first one and the loops), while the interpreter paid for every instruction;
 - timers, vblank and the GE are served, and interrupts and thread switches happen, when the clock reaches the next event, so the two engines switched threads and delivered the vblank at different instructions.
 
-A replay of 151 530 frames of Tales of Phantasia Full Voice Edition (new game, Toltus, world map, field battles, a second new game with the cheat-party opening battle) gave different picture hashes in 142 869 frames and different sound from the 13th second on, between the generated code and `--interpret`.
+A replay of 151 530 frames of Tales of Phantasia Full Voice Edition (new game, Toltus, world map, field battles, a second new game with the cheat-party opening battle) gave different picture hashes in 146 368 frames (from frame 72 on) between the generated code and `--interpret`.
 
 ## Decision
 
@@ -22,5 +22,7 @@ Time is defined per block, by both engines:
 ## Consequences
 
 - The generated code and the interpreter have the same clock at every instruction that reads it, the same device ticks and the same interrupt and thread switch points: `psp_e2e` compares the clock of the synthetic program at its end (threads, loops, calls, a call that returns to somewhere else, jump targets in blocks) in both engines, `psprt_test_interp` pins the charge of a hand-counted program (entry block, loop jumping into the middle of a block, call, return).
-- Every instruction is charged now, so a game gets fewer of them per microsecond of guest time than before in generated code (the old count missed forward-branch and after-call blocks); the constant of 111 instructions per microsecond is unchanged.
-- An interrupt is delivered up to one block after an exact per-instruction model would; both engines share that. Code size grows by one tick per block (about 40 %), see `docs/psp.md` of `top-recomp` for the measured speed.
+- Every instruction is charged now, in both engines (the old generated count missed forward-branch and after-call blocks); the constant of 111 instructions per microsecond is unchanged.
+- An interrupt is delivered up to one block after an exact per-instruction model would; both engines share that.
+- Measured on Full Voice Edition (Release, `-O3`): the generated code has 106 274 `tick` calls instead of 8 752 (12 times as many); the generated C++ is 21.1 MB instead of 19.1 MB (+11 %) and its object code 18.0 MB instead of 11.2 MB (+61 %). Speed does not change in a way that matters: 10 000 frames from boot with the same scripted input took 86.0 s (old) and 87.6 s (new) as generated code, 98.5 s (new) with `--interpret`; the time is mostly the GE.
+- Measured with the same replay of 151 530 frames (new game, Toltus, world map, field battles): the new generated code and the new `--interpret` give 0 different picture hashes and byte-identical sound (445 MB), the old generated code and `--interpret` differed in 146 368 frames.
