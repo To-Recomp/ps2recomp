@@ -84,7 +84,10 @@ target_include_directories(psprt PUBLIC psprt/include)
 target_include_directories(psprt PRIVATE psprt/src)
 target_link_libraries(psprt PUBLIC Threads::Threads ps2recomp ps2rt)
 if(MSVC)
-  target_compile_options(psprt PRIVATE /W4 /Od)  # CL.exe 14.52 crashes (0xC0000005) optimising one of the psprt sources; no optimisation avoids it
+  target_compile_options(psprt PRIVATE /W4)
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")  # clang-cl also sets MSVC but is not affected by the CL.exe crash; unoptimised it made the GE and the interpreter far too slow
+    target_compile_options(psprt PRIVATE /Od)  # CL.exe 14.52 crashes (0xC0000005) optimising one of the psprt sources; no optimisation avoids it
+  endif()
 else()
   target_compile_options(psprt PRIVATE -Wall -Wextra)
 endif()
