@@ -193,7 +193,21 @@ void Machine::call_guest(Cpu& c, u32 addr, u32 a0, u32 a1, u32 a2, u32 a3) {
 }
 
 // ---- Display -----------------------------------------------------------------------------------------------------------------------
+namespace {
+// 5 and 6 bit colour components to 8 bits: v * 255 / 31 and v * 255 / 63, tabulated.
+struct Expand {
+  u8 v5[32], v6[64];
+  Expand() {
+    for (u32 i = 0; i < 32; ++i) v5[i] = static_cast<u8>(i * 255 / 31);
+    for (u32 i = 0; i < 64; ++i) v6[i] = static_cast<u8>(i * 255 / 63);
+  }
+};
+const Expand g_expand;
+}  // namespace
+
 Frame Machine::capture_frame() const {
+  const u8* kExpand5 = g_expand.v5;
+  const u8* kExpand6 = g_expand.v6;
   Frame f;
   f.width = 480;
   f.height = 272;
@@ -211,15 +225,31 @@ Frame Machine::capture_frame() const {
     if ((y + 1) * stride > avail && y * stride + 480 * bpp > avail) break;
     const u8* row = base + y * stride;
     u32* out = &f.rgba[y * 480];
-    for (u32 x = 0; x < 480; ++x) {
-      u32 r, g, b;
-      switch (display.format) {
-        case 0: { const u16 v = detail::load<u16>(row + 2 * x); r = (v & 31) * 255 / 31; g = ((v >> 5) & 63) * 255 / 63; b = ((v >> 11) & 31) * 255 / 31; break; }
-        case 1: { const u16 v = detail::load<u16>(row + 2 * x); r = (v & 31) * 255 / 31; g = ((v >> 5) & 31) * 255 / 31; b = ((v >> 10) & 31) * 255 / 31; break; }
-        case 2: { const u16 v = detail::load<u16>(row + 2 * x); r = (v & 15) * 17; g = ((v >> 4) & 15) * 17; b = ((v >> 8) & 15) * 17; break; }
-        default: { const u32 v = detail::load<u32>(row + 4 * x); r = v & 255; g = (v >> 8) & 255; b = (v >> 16) & 255; break; }
-      }
-      out[x] = 0xff000000u | (b << 16) | (g << 8) | r;
+    switch (display.format) {
+      case 0:
+        for (u32 x = 0; x < 480; x++) {
+          const u16 v = detail::load<u16>(row + 2 * x);
+          out[x] = 0xff000000u | (kExpand5[v >> 11] << 16) | (kExpand6[(v >> 5) & 63] << 8) | kExpand5[v & 31];
+        }
+        break;
+      case 1:
+        for (u32 x = 0; x < 480; x++) {
+          const u16 v = detail::load<u16>(row + 2 * x);
+          out[x] = 0xff000000u | (kExpand5[(v >> 10) & 31] << 16) | (kExpand5[(v >> 5) & 31] << 8) | kExpand5[v & 31];
+        }
+        break;
+      case 2:
+        for (u32 x = 0; x < 480; x++) {
+          const u16 v = detail::load<u16>(row + 2 * x);
+          out[x] = 0xff000000u | (((v >> 8) & 15) * 17u << 16) | (((v >> 4) & 15) * 17u << 8) | ((v & 15) * 17u);
+        }
+        break;
+      default:
+        for (u32 x = 0; x < 480; x++) {
+          const u32 v = detail::load<u32>(row + 4 * x);
+          out[x] = 0xff000000u | (v & 0x00ffffffu);
+        }
+        break;
     }
   }
   return f;
@@ -354,6 +384,8 @@ int Machine::run() {
     std::fprintf(stderr, "psprt: %llu frames, %llu prims (%llu triangles, %llu sprites), %llu instructions\n", static_cast<unsigned long long>(frames_shown),
                  static_cast<unsigned long long>(ge->prims), static_cast<unsigned long long>(ge->triangles), static_cast<unsigned long long>(ge->sprites),
                  static_cast<unsigned long long>(clock));
+    std::fprintf(stderr, "  pixels: %llu in sprites, %llu in triangles; %llu textured, %llu blended\n", static_cast<unsigned long long>(ge->sprite_pixels),
+                 static_cast<unsigned long long>(ge->triangle_pixels), static_cast<unsigned long long>(ge->textured_pixels), static_cast<unsigned long long>(ge->blended_pixels));
     std::fprintf(stderr, "  interpreted instructions: %llu\n", static_cast<unsigned long long>(g_interpreted_instructions));
     for (const auto& [name, n] : ge->features) std::fprintf(stderr, "  ge feature %-24s %llu primitives\n", name.c_str(), static_cast<unsigned long long>(n));
     for (const auto& [cmd, n] : ge->command_counts) std::fprintf(stderr, "  ge cmd 0x%02x: %llu\n", cmd, static_cast<unsigned long long>(n));

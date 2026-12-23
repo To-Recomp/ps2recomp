@@ -226,7 +226,10 @@ void Ge::load_clut() {
   const u32 n = std::min<u32>((reg_[0xc4] & 0x3f) * 32, 1024);
   if (n == 0) return;
   const u8* p = mem(addr, n);
-  if (p) std::memcpy(clut_raw_, p, n);
+  if (p) {
+    std::memcpy(clut_raw_, p, n);
+    clut_ok_ = false;
+  }
 }
 
 void Ge::transfer() {

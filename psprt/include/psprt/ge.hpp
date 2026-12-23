@@ -67,6 +67,7 @@ class Ge {
   // Statistics: how often each command number was executed, and the primitives drawn.
   std::map<u32, u64> command_counts;
   u64 prims = 0, triangles = 0, sprites = 0;
+  u64 sprite_pixels = 0, triangle_pixels = 0, textured_pixels = 0, blended_pixels = 0;  // pixels the rasteriser covered (before the tests)
   // Primitives (and patch commands) drawn with state the rasteriser may only approximate: lighting, fog, stencil test, DXT textures, morphing,
   // skinning, indexed vertices, patches. Printed with PSPRT_STATS; a feature that never shows up in a game's pictures needs no further work.
   std::map<std::string, u64> features;
@@ -104,6 +105,7 @@ class Ge {
     float fog;           // 0..1, 1 = no fog
   };
 
+  struct Target;
   void run();
   void deliver_events();
   u8* mem(u32 addr, u32 len) const;
@@ -127,10 +129,27 @@ class Ge {
   void fragment(int x, int y, float z, float iw, float u, float v, const float* col, const float* sc, float fog);
   bool setup_target();
   bool setup_tex();
-  u32 tex_texel(const TexLevel& L, int x, int y) const;
-  u32 tex_level_sample(int level, float u, float v) const;
-  u32 tex_sample(float u, float v) const;
+  // How a primitive samples its texture: decided once from the level of detail (the same for every pixel of the primitive).
+  struct Plan {
+    int l0 = 0, l1 = -1;  // the level, and the second level of a blend (-1: none)
+    bool lin0 = false, lin1 = false;
+    float f = 0, ru0 = 1, rv0 = 1, ru1 = 1, rv1 = 1;  // blend weight of l1; texel scale of each level relative to the base image
+  };
+  u32 texel(const TexLevel& L, int x, int y) const;
+  u32 texel_dxt(const TexLevel& L, int x, int y) const;
+  void decode_run(const TexLevel& L, int tx0, int ty, int n, u32* out) const;
+  u32 level_nearest(const TexLevel& L, float ru, float rv, float u, float v) const;
+  u32 level_linear(const TexLevel& L, float ru, float rv, float u, float v) const;
+  u32 sample(float u, float v) const;
+  u32 sample_blend(float u, float v) const;
   void set_lod(float texels_per_pixel);
+  void ensure_clut();
+  void blend_px(const Target& T, const int* src, u32 old, int* res) const;
+  void tex_func(const Target& T, int& r, int& g, int& b, int& a, u32 tx) const;
+  void shade(const Target& T, int x, int y, float z, int r, int g, int b, int a, u32 tx, const int* sc, int fogf) const;
+  void clear_fragment(const Target& T, int x, int y, float z, int r, int g, int b, int a) const;
+  void composite_simple(const Target& T, int y, int x0, int n, const u32* texels, int r, int g, int b, int a) const;
+  void clear_row(const Target& T, int y, int x0, int x1, float z, int r, int g, int b, int a) const;
   void signal_event(bool finish, const List& l, u32 value);
   u32 rel_addr(u32 data) const;
   float fl(u32 idx) const;
@@ -140,6 +159,9 @@ class Ge {
   u32 world_i_ = 0, view_i_ = 0, proj_i_ = 0, tgen_i_ = 0, bone_i_ = 0;
   u32 base_ = 0, offset_addr_ = 0, origin_ = 0, vaddr_ = 0, iaddr_ = 0;
   u8 clut_raw_[1024] = {};
+  u32 clut_dec_[512] = {};  // the CLUT in 8888 (256 entries in the 32-bit format, else 512), valid when clut_ok_ and decoded for clut_dec_fmt_
+  int clut_dec_fmt_ = -1;
+  bool clut_ok_ = false;
   u32 prev_signal_ = 0;
   bool prev_was_signal_ = false;
 
@@ -153,8 +175,23 @@ class Ge {
     bool blend = false, atest = false, stest = false, ztest = false, zwrite = false, logic = false, tex = false, fog = false, flat = false;
     int tfunc = 0;
     bool talpha = false, tdouble = false;
+    // The registers the pixel pipeline reads, decoded once per draw.
+    u32 wmask = 0, pm16 = 0;  // colour/alpha write mask (a set bit keeps the old value) and its packing to the 16-bit format
+    int env[3] = {};          // texture environment colour
+    bool ctest = false;
+    u32 cfunc = 0, cmask = 0, cref = 0;
+    u32 afunc = 0;
+    int amask = 0, aref = 0;  // alpha test: the reference already masked
+    int fogc[3] = {};
+    u32 sfunc = 0, sop_fail = 0, sop_zfail = 0, sop_pass = 0;
+    int sref = 0, smask = 0;
+    u32 zfunc = 0;
+    u32 bsrc = 0, bdst = 0, beq = 0;
+    int fixa[4] = {}, fixb[4] = {};
+    u32 lop = 0;
   } t_;
   Tex tex_;
+  Plan plan_;
   float lod_ = 0;  // level of detail (log2 of texels per pixel plus the bias) of the primitive being drawn
   Machine& m_;
 
