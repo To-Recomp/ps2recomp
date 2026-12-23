@@ -8,6 +8,9 @@
 //   peek ADDR LEN          "ok HEXBYTES" (guest address, 0x08... hex)
 //   poke ADDR HEXBYTES     write bytes into guest memory
 //   dump PATH              write the whole RAM (guest 0x08000000 on) to PATH
+//   ring PATH [N]          write the last N (default 4096, at most 65536) basic blocks that ran, oldest first, one line each: the block's address and the 32
+//                          registers at its entry, hex. Needs code generated with `psp-gen --trace-blocks` and PSPRT_BLOCK_RING=1; the difference between the
+//                          blocks of two scenes shows which branch tells them apart (e.g. a greyed menu entry)
 //   hash                   "ok HEX" picture hash
 //   frame                  "ok frame F"
 //   stats                  "ok name=value name=value ...": counters of the game so far (primitives drawn, the GE feature counts of PSPRT_STATS: a scene
@@ -36,6 +39,7 @@ struct ControlHost {
   virtual bool peek(u32 addr, u32 len, std::vector<u8>& out) = 0;
   virtual bool poke(u32 addr, const std::vector<u8>& bytes) = 0;
   virtual bool dump(const std::string& path) = 0;
+  virtual bool ring(const std::string& path, u32 count) = 0;
   virtual u64 hash() = 0;
   virtual std::vector<std::pair<std::string, u64>> stats() = 0;
   virtual void quit() = 0;

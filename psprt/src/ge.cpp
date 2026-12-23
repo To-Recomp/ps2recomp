@@ -466,39 +466,54 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
     rgb(0x57, spec_m);
     if (hascol && (mu & 4)) std::memcpy(spec_m, vc, sizeof vc);
     for (int k = 0; k < 3; k++) res[k] = emi[k] + scene[k] * amb_m[k];
+    // The light equations follow the hardware as PPSSPP's software renderer (verified against a PSP) has them: GPU/Software/Lighting.cpp.
+    const float spec_exp = fl(0x5b);  // the material's specular power
     for (int i = 0; i < 4; i++) {
       if (!(reg_[0x18 + i] & 1)) continue;
+      const u32 kind = reg_[0x5f + i] & 3;  // 0 ambient and diffuse, 1 also specular, 2 diffuse raised to the material's specular power
       const int type = (reg_[0x5f + i] >> 8) & 3;
       float lp[3] = {fl(0x63 + 3 * i), fl(0x64 + 3 * i), fl(0x65 + 3 * i)};
       float L3[3];
       float att = 1;
       if (type == 0) {
         std::memcpy(L3, lp, sizeof lp);
+        const float ll = std::sqrt(L3[0] * L3[0] + L3[1] * L3[1] + L3[2] * L3[2]);
+        if (ll > 0) for (float& f : L3) f /= ll;
       } else {
         for (int k = 0; k < 3; k++) L3[k] = lp[k] - wp[k];
-        const float d = std::sqrt(L3[0] * L3[0] + L3[1] * L3[1] + L3[2] * L3[2]);
-        att = 1.0f / std::max(fl(0x7b + 3 * i) + fl(0x7c + 3 * i) * d + fl(0x7d + 3 * i) * d * d, 1e-6f);
-        att = std::min(att, 1.0f);
+        const float d2 = L3[0] * L3[0] + L3[1] * L3[1] + L3[2] * L3[2];
+        const float d = std::sqrt(d2);
+        if (d > 0) {
+          for (float& f : L3) f /= d;
+        } else {
+          L3[0] = L3[1] = 0;
+          L3[2] = 1;
+        }
+        const float den = fl(0x7b + 3 * i) + fl(0x7c + 3 * i) * d + fl(0x7d + 3 * i) * d2;  // the quadratic term takes the squared length
+        att = den > 0 ? std::min(1.0f / den, 1.0f) : 0.0f;
       }
-      const float ll = std::sqrt(L3[0] * L3[0] + L3[1] * L3[1] + L3[2] * L3[2]);
-      if (ll > 0) for (float& f : L3) f /= ll;
       if (type == 2) {
+        // The spot direction register points the way the light shines; its dot with the unit vector to the light (the cone's axis seen from the vertex) is compared with the cut-off.
         float d3[3] = {fl(0x6f + 3 * i), fl(0x70 + 3 * i), fl(0x71 + 3 * i)};
         const float dl = std::sqrt(d3[0] * d3[0] + d3[1] * d3[1] + d3[2] * d3[2]);
-        float cosang = dl > 0 ? -(L3[0] * d3[0] + L3[1] * d3[1] + L3[2] * d3[2]) / dl : 0;
+        const float cosang = dl > 0 ? (L3[0] * d3[0] + L3[1] * d3[1] + L3[2] * d3[2]) / dl : 0;
         if (cosang < fl(0x8b + i)) att = 0;
         else att *= std::pow(std::max(cosang, 0.0f), fl(0x87 + i));
       }
-      const float ndl = std::max(nn[0] * L3[0] + nn[1] * L3[1] + nn[2] * L3[2], 0.0f);
+      float ndl_raw = nn[0] * L3[0] + nn[1] * L3[1] + nn[2] * L3[2];
+      float ndl = std::max(ndl_raw, 0.0f);
+      if (kind == 2) ndl = std::pow(ndl, spec_exp);
       float la[3], ld[3];
       rgb(0x8f + 3 * i, la);
       rgb(0x90 + 3 * i, ld);
       for (int k = 0; k < 3; k++) res[k] += att * (la[k] * amb_m[k] + ld[k] * dif_m[k] * ndl);
-      if ((reg_[0x5f + i] & 3) == 1 && ndl > 0) {  // diffuse and specular component: half vector between the light and the eye looking down -z
+      if (kind == 1 && ndl_raw >= 0) {  // diffuse and specular component: half vector between the light and the eye looking down +z (a zero sum is the eye itself)
         float h[3] = {L3[0], L3[1], L3[2] + 1};
         const float hl = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
-        const float ndh = hl > 0 ? std::max((nn[0] * h[0] + nn[1] * h[1] + nn[2] * h[2]) / hl, 0.0f) : 0.0f;
-        const float sp = std::pow(ndh, fl(0x5b));
+        if (hl > 0) for (float& f : h) f /= hl;
+        else h[2] = 1;
+        const float ndh = std::max(nn[0] * h[0] + nn[1] * h[1] + nn[2] * h[2], 0.0f);
+        const float sp = std::pow(ndh, spec_exp);
         float ls[3];
         rgb(0x91 + 3 * i, ls);
         for (int k = 0; k < 3; k++) spec[k] += att * ls[k] * spec_m[k] * sp;
@@ -510,7 +525,8 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
       for (int k = 0; k < 3; k++) res[k] += spec[k];
     }
     for (int k = 0; k < 3; k++) col[k] = clamp01(res[k]) * 255.f;
-    col[3] = (hascol && (mu & 1)) ? col[3] : static_cast<float>(reg_[0x58] & 0xff);
+    // The alpha is the material ambient alpha (the vertex alpha when it supplies the ambient colour) times the scene ambient alpha.
+    col[3] = clamp01(((hascol && (mu & 1)) ? col[3] : static_cast<float>(reg_[0x58] & 0xff)) / 255.f * static_cast<float>(reg_[0x5d] & 0xff) / 255.f) * 255.f;
   }
 
   // Texture coordinates.
@@ -549,14 +565,13 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
   o.z = P[2] * vp[0] + P[6] * vp[1] + P[10] * vp[2] + P[14];
   o.iw = P[3] * vp[0] + P[7] * vp[1] + P[11] * vp[2] + P[15];  // clip w until to_screen
   std::memcpy(o.c, col, sizeof col);
-  o.fog = 1;
+  // Fog: linear in the view space z (negative in front of the eye, so the factor is 1 at the near end and 0 at the end distance): (z + end) * slope, clamped.
+  o.fog = (reg_[0x1f] & 1) ? clamp01((vp[2] + fl(0xcd)) * fl(0xce)) : 1.0f;
 }
 
 // Clip space -> screen space (viewport, offset); iw becomes 1/w, texture coordinates are premultiplied by it.
 void Ge::to_screen(Vtx& v) const {
   const float w = v.iw, iw = 1.0f / w;
-  v.fog = 1;
-  if (t_.fog) v.fog = clamp01((fl(0xcd) - w) * fl(0xce));
   v.x = v.x * iw * fl(0x42) + fl(0x45) - static_cast<float>(reg_[0x4c] & 0xffff) / 16.0f;
   v.y = v.y * iw * fl(0x43) + fl(0x46) - static_cast<float>(reg_[0x4d] & 0xffff) / 16.0f;
   v.z = std::min(std::max(v.z * iw * fl(0x44) + fl(0x47), 0.0f), 65535.0f);

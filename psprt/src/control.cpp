@@ -83,6 +83,13 @@ bool ControlSession::command(const std::string& line) {
     reply(parse_u(a, addr) && parse_hex(b, bytes) && host_.poke(static_cast<u32>(addr), bytes) ? "ok" : "err poke ADDR HEXBYTES (main RAM or VRAM)");
   } else if (cmd == "dump") {
     reply(!a.empty() && host_.dump(a) ? "ok" : "err cannot write the dump");
+  } else if (cmd == "ring") {
+    u64 n = 4096;
+    std::string extra;
+    ss >> extra;
+    if (!b.empty() && !parse_u(b, n)) n = 0;
+    reply(!a.empty() && n > 0 && n <= 65536 && extra.empty() && host_.ring(a, static_cast<u32>(n)) ? "ok"
+                                                                                                   : "err ring PATH [N]: needs PSPRT_BLOCK_RING=1 and code from psp-gen --trace-blocks");
   } else if (cmd == "hash") {
     char buf[32];
     std::snprintf(buf, sizeof buf, "ok %016llx", static_cast<unsigned long long>(host_.hash()));
