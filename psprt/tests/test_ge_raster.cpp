@@ -58,9 +58,11 @@ struct List {
     std::memcpy(&b, &v, 4);
     return cmd(op, b >> 8);
   }
-  // Frame buffer 8888 at VRAM 0, 480x272, scissor to it.
+  // Frame buffer 8888 at VRAM 0, 480x272, scissor to it. The alpha of the buffer is its stencil, which only the stencil operations write: the pixels get
+  // alpha 0xff through the stencil test (ALWAYS, all operations REPLACE with reference 0xff), as games that read the alpha back set it up.
   List& target() {
     cmd(0x9c, 0).cmd(0x9d, 0x040000 | 512).cmd(0xd2, 3).cmd(0xd4, 0).cmd(0xd5, (271 << 10) | 479);
+    cmd(0x24, 1).cmd(0xdc, 1 | 0xff << 8 | 0xff << 16).cmd(0xdd, 2 | 2 << 8 | 2 << 16);
     return cmd(0x10, 0x080000);  // BASE
   }
   List& prim(u32 type, u32 count, u32 vaddr) { return cmd(0x01, vaddr & 0xffffff).cmd(0x04, type << 16 | count); }
@@ -315,7 +317,7 @@ void test_vram_offsets() {
   e.ge.enqueue(kList, 0, 0, 0, false);
   u32 v;
   std::memcpy(&v, e.vram.data() + 0x1000, 4);
-  CHECK_EQ(v, 0xff112233u);
+  CHECK_EQ(v, 0x00112233u);  // the alpha of the buffer is its stencil: with the test off the draw keeps the old alpha (0)
   u16 z;
   std::memcpy(&z, e.vram.data() + 0x90000, 2);
   CHECK_EQ(z, 7u);
@@ -338,7 +340,7 @@ void test_ram_target() {
   e.ge.enqueue(kList, 0, 0, 0, false);
   u32 v;
   std::memcpy(&v, e.p(0x08400000 + (3 * 64 + 2) * 4), 4);
-  CHECK_EQ(v, 0xff102030u);
+  CHECK_EQ(v, 0x00102030u);
   CHECK_EQ(e.px(2, 3), 0u);
 }
 
@@ -443,10 +445,15 @@ void test_no_vertex_colour() {
   e.put16(kVerts + 6, 2);
   e.put16(kVerts + 8, 2);
   e.put16(kVerts + 10, 0);
+  rect_col(e, kVerts + 0x100, 0xffff0000, 0, 0, 2, 2);  // blue background to see the alpha through the blend
   List l(e);
-  l.target().cmd(0x55, 0x112233).cmd(0x58, 0x80).cmd(0x5c, 0xffffff).cmd(0x5d, 0xff).cmd(0x12, 2 << 7 | 1u << 23).prim(6, 2, kVerts).end();
+  l.target().cmd(0x12, kVtCol).prim(6, 2, kVerts + 0x100);
+  l.cmd(0x55, 0x112233).cmd(0x58, 0x80).cmd(0x5c, 0xffffff).cmd(0x5d, 0xff).cmd(0x21, 1).cmd(0xdf, 2 | 3 << 4);
+  l.cmd(0x12, 2 << 7 | 1u << 23).prim(6, 2, kVerts).end();
   e.ge.enqueue(kList, 0, 0, 0, false);
-  CHECK_EQ(e.px(0, 0), 0x80112233u);  // 0xAABBGGRR
+  // The colour is the material ambient 0xBBGGRR = 0x112233 (not the scene ambient) at alpha 0x80 over blue: r = 0x33 * 128 / 255 = 26, g = 0x22 * 128 / 255 = 17,
+  // b = 0x11 * 128 / 255 + 255 * 127 / 255 = 9 + 127.
+  CHECK_EQ(e.px(0, 0), 0xff88111au);  // 0xAABBGGRR
 }
 
 // Stencil (the alpha byte of an 8888 buffer): every operation on a pixel holding 0x81, then a failing test.
@@ -480,15 +487,18 @@ void test_dxt3() {
   std::memcpy(e.p(kTex), blk, 16);
   vtex(e, kVerts, 0, 0, 0xffffffff, 10, 10);
   vtex(e, kVerts + 16, 4, 4, 0xffffffff, 14, 14);
+  rect_col(e, kVerts + 0x100, 0xff00ff00, 10, 10, 14, 14);  // green background: the texture alpha shows as the blend of red over it
   List l(e);
   l.target();
+  l.cmd(0x12, kVtCol).prim(6, 2, kVerts + 0x100);
   tex_state(l, kTex, 4, 2, 2, 9, 3 | 1 << 8);  // DXT3, replace with the texture alpha
+  l.cmd(0x21, 1).cmd(0xdf, 2 | 3 << 4);          // SRC_ALPHA, ONE_MINUS_SRC_ALPHA
   l.cmd(0x12, kVtTex).prim(6, 2, kVerts).end();
   e.ge.enqueue(kList, 0, 0, 0, false);
-  CHECK_EQ(e.px(10, 10), 0x110000ffu);
-  CHECK_EQ(e.px(13, 10), 0x440000ffu);
-  CHECK_EQ(e.px(10, 11), 0x000000ffu);
-  CHECK_EQ(e.px(13, 13), 0xff0000ffu);
+  CHECK_EQ(e.px(10, 10), 0xff00ee11u);  // alpha 0x11: red 0x11, green 255 - 0x11
+  CHECK_EQ(e.px(13, 10), 0xff00bb44u);  // alpha 0x44
+  CHECK_EQ(e.px(10, 11), 0xff00ff00u);  // alpha 0
+  CHECK_EQ(e.px(13, 13), 0xff0000ffu);  // alpha 0xff
 }
 
 // Float vertices for the 3D tests: [u v] colour normal position, identity world/view/projection and a viewport that maps clip space to a 480x272 screen.
@@ -526,19 +536,26 @@ u32 draw_lit(bool tex, u32 tex_texel, const std::function<void(List&)>& setup) {
   return e.px(240, 130);
 }
 
-// Fog: the fragment colour moves towards the fog colour by 1 - (end - w) / (end - start); w = 1 here.
+// Fog is linear in the view space depth: factor (z + end) * slope with z negative in front of the eye. The world matrix moves the (z = 0) triangle to z = -depth.
+// The blend is the hardware's: factor f = floor(256 * factor) (at most 255), colour = (c * f + fog * (255 - f) + 255) / 256.
 void test_fog() {
-  auto fogged = [](float end, float start) {
+  auto fogged = [](float end, float start, float depth) {
     return draw_lit(false, 0, [&](List& l) {
+      const float world[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -depth};
+      l.cmd(0x3a, 0);
+      for (float f : world) l.f(0x3b, f);
       l.cmd(0x1f, 1).f(0xcd, end).f(0xce, 1.0f / (end - start)).cmd(0xcf, 0x00ff00);
     });
   };
-  const u32 half = fogged(2, 0);  // factor 0.5: red and green halves
-  CHECK_EQ(half >> 24, 0xffu);
-  CHECK(std::abs(static_cast<int>(half & 255) - 128) <= 1 && std::abs(static_cast<int>((half >> 8) & 255) - 128) <= 1 && ((half >> 16) & 255) == 0);
-  CHECK_EQ(fogged(2, 1) & 0xffffff, 0x0000ffu);   // w = start: no fog yet
-  CHECK_EQ(fogged(1, 0) & 0xffffff, 0x00ff00u);   // w = end: all fog
-  CHECK_EQ(fogged(0.5f, 0) & 0xffffff, 0x00ff00u);  // beyond the end the factor clamps to 0
+  // Red (255, 0, 0) towards green (0, 255, 0). Factor 0.5: f = 128: r = (255 * 128 + 255) / 256 = 128, g = (255 * 127 + 255) / 256 = 127.
+  const u32 half = fogged(2, 0, 1);
+  CHECK_EQ(half & 0xffffff, 0x007f80u);
+  // z = -3, end 4, slope 1/4: factor 0.25, f = 64: r = (255 * 64 + 255) / 256 = 64, g = (255 * 191 + 255) / 256 = 191. The clip w is 1 here (identity projection): the view z decides.
+  CHECK_EQ(fogged(4, 0, 3) & 0xffffff, 0x00bf40u);
+  CHECK_EQ(fogged(2, 1, 1) & 0xffffff, 0x0000ffu);   // factor 1: f = 255 (not 256): (255 * 255 + 255) / 256 = 255, no fog
+  CHECK_EQ(fogged(1, 0, 1) & 0xffffff, 0x00ff00u);   // z = -end: all fog ((255 * 0 + 255) / 256 = 0, g = (255 * 255 + 255) / 256 = 255)
+  CHECK_EQ(fogged(0.5f, 0, 1) & 0xffffff, 0x00ff00u);  // beyond the end the factor clamps to 0
+  CHECK_EQ(fogged(4, 0, -1) & 0xffffff, 0x0000ffu);  // behind the eye (z > 0): factor above 1 clamps to 1
 }
 
 // Lighting: a directional light with the normal facing it, at a right angle, and the specular component.
@@ -583,6 +600,128 @@ void test_specular() {
     l.cmd(0x8f, 0).cmd(0x90, 0).cmd(0x91, 0x0000ff).cmd(0x55, 0).cmd(0x56, 0).cmd(0x57, 0xffffff).f(0x5b, 4).cmd(0x53, 0).cmd(0x5c, 0).cmd(0x58, 0xff);
   });
   CHECK(std::abs(static_cast<int>(off & 255) - 186) <= 2);
+}
+
+// The alpha channel of the buffer is its stencil: with the stencil test off a draw keeps the pixel's alpha; with it on, the operations decide.
+void test_alpha_is_stencil() {
+  GeEnv e;
+  for (int x = 0; x < 3; x++) e.put32(kFb + x * 4, 0x40000000);  // the buffer is VRAM at 0: alpha 0x40 under every pixel
+  std::memcpy(e.vram.data(), std::vector<u32>(3, 0x40000000).data(), 12);
+  rect_col(e, kVerts, 0xff0000ff, 0, 0, 1, 1);        // red, alpha 0xff
+  rect_col(e, kVerts + 0x100, 0x800000ff, 1, 0, 2, 1);
+  rect_col(e, kVerts + 0x200, 0xff0000ff, 2, 0, 3, 1);
+  List l(e);
+  l.target();
+  l.cmd(0x24, 0).cmd(0x12, kVtCol).prim(6, 2, kVerts).prim(6, 2, kVerts + 0x100);  // stencil test off: both keep 0x40
+  l.cmd(0x24, 1).cmd(0xdc, 1 | 0x7f << 8 | 0xff << 16).cmd(0xdd, 2 | 2 << 8 | 2 << 16).prim(6, 2, kVerts + 0x200);  // on: REPLACE with 0x7f
+  l.end();
+  e.ge.enqueue(kList, 0, 0, 0, false);
+  CHECK_EQ(e.px(0, 0), 0x400000ffu);
+  CHECK_EQ(e.px(1, 0), 0x400000ffu);
+  CHECK_EQ(e.px(2, 0), 0x7f0000ffu);
+}
+
+// Stencil in the 16 bit formats. 5551 has one stencil bit: increment sets it, decrement clears it, replace keeps bit 7 of the reference. 4444 steps by 0x10
+// (the nibble in 8 bit precision: 0x55 -> 0x65). 565 has none and compares as 0.
+void stencil_16(int fmt, u16 row0, u16 row1, const std::function<void(List&)>& setup, u32 op, u16 want0, u16 want1, int line) {
+  GeEnv e;
+  for (int x = 0; x < 2; x++) {
+    std::memcpy(e.vram.data() + (0 * 512 + x) * 2, &row0, 2);
+    std::memcpy(e.vram.data() + (1 * 512 + x) * 2, &row1, 2);
+  }
+  rect_col(e, kVerts, 0xff0000ff, 0, 0, 1, 2);
+  List l(e);
+  l.target();
+  l.cmd(0xd2, static_cast<u32>(fmt)).cmd(0xdd, op << 16);
+  setup(l);
+  l.cmd(0x12, kVtCol).prim(6, 2, kVerts).end();
+  e.ge.enqueue(kList, 0, 0, 0, false);
+  u16 got0, got1;
+  std::memcpy(&got0, e.vram.data() + 0, 2);
+  std::memcpy(&got1, e.vram.data() + 512 * 2, 2);
+  if (got0 != want0 || got1 != want1) {
+    std::printf("FAIL %s:%d: fmt %d op %u: rows %04x %04x, expected %04x %04x\n", __FILE__, line, fmt, op, got0, got1, want0, want1);
+    ++g_failures;
+  }
+}
+
+void test_stencil_formats() {
+  auto always = [](List& l) { l.cmd(0xdc, 1 | 0xff << 8 | 0xff << 16); };  // stencil test is on (target()): ALWAYS, reference 0xff
+  // 5551: red is 0x001f; rows start with the stencil bit clear (0x0000) and set (0x8000). Operations: keep, zero, replace (0xff), invert, increment, decrement.
+  stencil_16(1, 0x0000, 0x8000, always, 0, 0x001f, 0x801f, __LINE__);
+  stencil_16(1, 0x0000, 0x8000, always, 1, 0x001f, 0x001f, __LINE__);
+  stencil_16(1, 0x0000, 0x8000, always, 2, 0x801f, 0x801f, __LINE__);
+  stencil_16(1, 0x0000, 0x8000, always, 3, 0x801f, 0x001f, __LINE__);
+  stencil_16(1, 0x0000, 0x8000, always, 4, 0x801f, 0x801f, __LINE__);
+  stencil_16(1, 0x0000, 0x8000, always, 5, 0x001f, 0x001f, __LINE__);
+  // REPLACE with reference 0x01: bit 7 is clear, so the bit clears.
+  stencil_16(1, 0x8000, 0x8000, [](List& l) { l.cmd(0xdc, 1 | 0x01 << 8 | 0xff << 16); }, 2, 0x001f, 0x001f, __LINE__);
+  // 4444: red is 0x000f; the alpha nibbles 0 and 5 (0x55 in 8 bits). Increment +0x10 (0 -> 1, 5 -> 6), decrement -0x10 (0 stays, 5 -> 4).
+  stencil_16(2, 0x0000, 0x5000, always, 4, 0x100f, 0x600f, __LINE__);
+  stencil_16(2, 0x0000, 0x5000, always, 5, 0x000f, 0x400f, __LINE__);
+  stencil_16(2, 0xf000, 0x0000, always, 4, 0xf00f, 0x100f, __LINE__);  // saturates at 0xf0 (nibble 15)
+  // 565: no stencil bits, the buffer compares as 0: EQUAL 0 passes (the red pixel is drawn), NOTEQUAL 0 fails (the old pixel stays).
+  stencil_16(0, 0x07e0, 0x07e0, [](List& l) { l.cmd(0xdc, 2 | 0x00 << 8 | 0xff << 16); }, 0, 0x001f, 0x001f, __LINE__);
+  stencil_16(0, 0x07e0, 0x07e0, [](List& l) { l.cmd(0xdc, 3 | 0x00 << 8 | 0xff << 16); }, 0, 0x07e0, 0x07e0, __LINE__);
+}
+
+// Lights, against the hardware's equations. A point light 1000 units away along +z is a directional light for every vertex of the triangle (normal +z).
+void test_light_equations() {
+  auto lit = [&](const std::function<void(List&)>& light) {
+    return draw_lit(false, 0, [&](List& l) {
+      l.cmd(0x17, 1).cmd(0x18, 1);
+      l.cmd(0x8f, 0).cmd(0x90, 0x0000ff).cmd(0x91, 0).cmd(0x55, 0xffffff).cmd(0x56, 0xffffff).cmd(0x57, 0xffffff).cmd(0x53, 0).cmd(0x5c, 0).cmd(0x58, 0xff).cmd(0x5d, 0xff);
+      light(l);
+    });
+  };
+  auto point = [](List& l, float a0, float a1, float a2) { l.cmd(0x5f, 1 << 8).f(0x63, 0).f(0x64, 0).f(0x65, 1000).f(0x7b, a0).f(0x7c, a1).f(0x7d, a2); };
+  // Attenuation 1 / (a0 + a1 d + a2 d^2) at d = 1000.
+  CHECK(std::abs(static_cast<int>(lit([&](List& l) { point(l, 2, 0, 0); }) & 255) - 128) <= 1);                    // 1/2
+  CHECK(std::abs(static_cast<int>(lit([&](List& l) { point(l, 0, 0, 4e-6f); }) & 255) - 64) <= 1);               // d^2 = 1e6: 1 / 4 = 0.25
+  CHECK_EQ(lit([&](List& l) { point(l, 1, 0, 0); }) & 0xffffff, 0x0000ffu);                                      // 1
+  CHECK_EQ(lit([&](List& l) { point(l, 0, 0, 0); }) & 0xffffff, 0u);                                             // a zero denominator lights nothing
+  CHECK_EQ(lit([&](List& l) { point(l, -1, 0, 0); }) & 0xffffff, 0u);                                            // nor does a negative one
+  // Spot light (type 2): the cone axis register is compared by its dot product with the unit vector from the vertex to the light, against the cut-off,
+  // and the result raised to the exponent. Axis +z: cos = 1 (lit); axis -z: cos = -1 (below the cut-off 0.5, dark).
+  auto spot = [](List& l, float dz, float cut, float exp) {
+    l.cmd(0x5f, 2 << 8).f(0x63, 0).f(0x64, 0).f(0x65, 1000).f(0x7b, 1).f(0x7c, 0).f(0x7d, 0).f(0x6f, 0).f(0x70, 0).f(0x71, dz).f(0x8b, cut).f(0x87, exp);
+  };
+  CHECK_EQ(lit([&](List& l) { spot(l, 1, 0.5f, 3); }) & 0xffffff, 0x0000ffu);
+  CHECK_EQ(lit([&](List& l) { spot(l, -1, 0.5f, 3); }) & 0xffffff, 0u);
+  // Axis at 60 degrees to the direction to the light (cos 0.5, below cut-off 0.4? no: above): factor 0.5^2 = 0.25 of the light.
+  CHECK(std::abs(static_cast<int>(lit([&](List& l) { spot(l, 0.5f, 0.4f, 2); l.f(0x70, 0.8660254f); }) & 255) - 64) <= 1);
+  // Specular term for a surface edge-on to the light (N.L = 0): still present when N.L is not negative. L = +y, N = +z: H = normalize(0, 1, 1), N.H = 0.7071, power 1.
+  const u32 edge = lit([&](List& l) {
+    l.cmd(0x5f, 1).f(0x63, 0).f(0x64, 1).f(0x65, 0).cmd(0x90, 0).cmd(0x91, 0x0000ff).f(0x5b, 1);
+  });
+  CHECK(std::abs(static_cast<int>(edge & 255) - 180) <= 1);
+  // The same light on the back of the surface (N.L < 0): no specular.
+  CHECK_EQ(lit([&](List& l) { l.cmd(0x5f, 1).f(0x63, 0).f(0x64, 0).f(0x65, -1).cmd(0x90, 0).cmd(0x91, 0x0000ff).f(0x5b, 1); }) & 0xffffff, 0u);
+  // Component 2: the diffuse term raised to the material's specular power (N.L = 0.7071, power 2: 0.5).
+  const u32 powered = lit([&](List& l) { l.cmd(0x5f, 2).f(0x63, 0).f(0x64, 0.7071068f).f(0x65, 0.7071068f).f(0x5b, 2); });
+  CHECK(std::abs(static_cast<int>(powered & 255) - 128) <= 1);
+}
+
+// The alpha of a lit vertex without vertex colours is the material ambient alpha times the scene ambient alpha: seen through SRC_ALPHA blending over blue.
+void test_lit_alpha() {
+  GeEnv e;
+  const float n[3] = {0, 0, 1};
+  const float pos[3][3] = {{0, 0.9f, 0}, {0.9f, -0.9f, 0}, {-0.9f, -0.9f, 0}};
+  for (int i = 0; i < 3; i++) vert3d(e, kVerts + 0x400 + i * 28, false, 0xffffffff, n, pos[i]);
+  rect_col(e, kVerts, 0xffff0000, 0, 0, 480, 272);
+  List l(e);
+  l.target();
+  l.cmd(0x12, kVtCol).prim(6, 2, kVerts);
+  identity(l);
+  l.f(0x42, 240).f(0x43, -136).f(0x44, 32767).f(0x45, 2048).f(0x46, 2048).f(0x47, 32767);
+  l.cmd(0x4c, (2048 - 240) * 16).cmd(0x4d, (2048 - 136) * 16);
+  l.cmd(0x17, 1).cmd(0x55, 0xffffff).cmd(0x5c, 0xffffff).cmd(0x58, 0x80).cmd(0x5d, 0x80).cmd(0x54, 0).cmd(0x53, 0);
+  l.cmd(0x21, 1).cmd(0xdf, 2 | 3 << 4);
+  l.cmd(0x12, 7 << 2 | 3 << 5 | 3 << 7).prim(3, 3, kVerts + 0x400).end();
+  e.ge.enqueue(kList, 0, 0, 0, false);
+  // alpha = 0x80 * 0x80 / 255 = 64.25 -> 64; white over blue: r = g = 255 * 64 / 255 = 64.
+  const u32 p = e.px(240, 130);
+  CHECK(std::abs(static_cast<int>(p & 255) - 64) <= 1 && std::abs(static_cast<int>((p >> 8) & 255) - 64) <= 1 && ((p >> 16) & 255) == 255);
 }
 
 // Mipmaps: a 4x4 red base image, a 2x2 green level 1 and a 1x1 blue level 2; sprites that shrink the texture pick the level by texels per pixel.
@@ -795,6 +934,10 @@ int main() {
   test_fog();
   test_lighting();
   test_specular();
+  test_alpha_is_stencil();
+  test_stencil_formats();
+  test_light_equations();
+  test_lit_alpha();
   test_mipmaps();
   test_flow();
   test_events();

@@ -15,12 +15,15 @@
 //
 // Supported: every state command of the game's lists (matrices with data ports, viewport/offset/scissor, enables, texture state with all
 // formats incl. CLUT4/8/16/32 and DXT1/3/5, swizzling, CLUT load with shift/mask/start, tex funcs, blend, alpha/stencil/depth tests, logic op,
-// colour/alpha mask, clear mode, fog, basic lighting (ambient + diffuse, directional/point/spot), texture matrix generation, block transfer),
+// colour/alpha mask, clear mode, fog (linear in the view z), lighting (ambient, diffuse, specular, powered diffuse; directional/point/spot; separate
+// specular colour) written after the hardware's equations (PPSSPP's software renderer, itself checked against a PSP), texture matrix generation, block transfer),
 // vertex decoding of every component type (weights up to 8 with BONE matrices; morph vertices use the first target), index 8/16/32, through mode,
 // points, lines, line strips, triangles, strips, fans and rectangles (rect/sprite through mode is exact pixel for pixel; sampling is
 // nearest in 2D and perspective-correct, bilinear when the mag filter asks for it, in 3D).
-// Limits: BEZIER/SPLINE are skipped (logged), BBOX always reports "visible" (BJUMP never jumps), no mipmaps (level 0 only), no dithering,
-// no colour test, no specular lighting, environment-mapped texgen falls back to UV, a command budget of 100M per run aborts runaway lists,
+// The alpha channel of the frame buffer is its stencil: only the stencil operations write it (a draw with the stencil test off keeps the old alpha);
+// 5551 has one stencil bit, 4444 four, 565 none (it compares as 0).
+// Limits: BEZIER/SPLINE are skipped (logged), BBOX always reports "visible" (BJUMP never jumps), no dithering; blend, fog and texture-function
+// arithmetic rounds within one level of the hardware, environment-mapped texgen falls back to UV, a command budget of 100M per run aborts runaway lists,
 // the vertex z range is clipped only at the near plane, framebuffer/z writes need the range to be backed by memory.
 #include <map>
 #include <string>

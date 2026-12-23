@@ -13,6 +13,7 @@ struct Fake : ControlHost {
   std::vector<std::pair<u32, u64>> presses;
   std::vector<u8> mem = std::vector<u8>(16, 0xab);
   bool quit_called = false;
+  std::string ring_asked;
   u64 frame() const override { return f; }
   void press(u32 m, u64 h) override { presses.emplace_back(m, h); }
   bool shot(const std::string& p) override { return p != "bad"; }
@@ -27,6 +28,7 @@ struct Fake : ControlHost {
     return true;
   }
   bool dump(const std::string&) override { return true; }
+  bool ring(const std::string& p, u32 n) override { ring_asked = p + ":" + std::to_string(n); return p != "bad"; }
   u64 hash() override { return 0x1234; }
   std::vector<std::pair<std::string, u64>> stats() override { return {{"frames", f}, {"stencil test func 3", 7}}; }
   void quit() override { quit_called = true; }
@@ -52,6 +54,13 @@ int main() {
     // commands before the first `run` execute in frame 1; `run 5` ends in frame 6, `run 2` in frame 8
     CHECK(out == "ok frame 1\nok frame 6\nok frame 6\nok frame 8\nok\n");
     CHECK(h.f == 8 && h.quit_called);
+  }
+  {
+    Fake h;
+    const std::string out = play("ring a.txt\nring b.txt 100\nring bad\nring c 0\nring d 70000\nring e 5 6\n", h);
+    CHECK(out == "ok\nok\nerr ring PATH [N]: needs PSPRT_BLOCK_RING=1 and code from psp-gen --trace-blocks\nerr ring PATH [N]: needs PSPRT_BLOCK_RING=1 and code from psp-gen --trace-blocks\n"
+                 "err ring PATH [N]: needs PSPRT_BLOCK_RING=1 and code from psp-gen --trace-blocks\nerr ring PATH [N]: needs PSPRT_BLOCK_RING=1 and code from psp-gen --trace-blocks\n");
+    CHECK(h.ring_asked == "bad:4096");  // the last accepted request: a.txt (4096), b.txt (100), then bad (4096)
   }
   {
     Fake h;

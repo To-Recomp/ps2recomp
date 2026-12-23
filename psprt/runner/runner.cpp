@@ -179,6 +179,19 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       const bool ok = std::fwrite(m.ram.data(), 1, m.ram.size(), f) == m.ram.size();
       return std::fclose(f) == 0 && ok;
     }
+    bool ring(const std::string& path, u32 count) override {
+      if (!g_block_ring) return false;
+      std::FILE* f = std::fopen(path.c_str(), "w");
+      if (!f) return false;
+      count = std::min<u32>(count, kBlockRing);
+      for (u32 k = count; k > 0; --k) {
+        const PcSnapshot& s = g_block_ring[(g_block_ring_pos - k) & (kBlockRing - 1)];
+        std::fprintf(f, "%08x", s.pc);
+        for (u32 r : s.r) std::fprintf(f, " %x", r);
+        std::fputc('\n', f);
+      }
+      return std::fclose(f) == 0;
+    }
     u64 hash() override { return m.frame_hash(); }
     std::vector<std::pair<std::string, u64>> stats() override {
       std::vector<std::pair<std::string, u64>> v{{"frames", m.frames_shown}, {"prims", m.ge->prims}, {"triangles", m.ge->triangles}, {"sprites", m.ge->sprites}};

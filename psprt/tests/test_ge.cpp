@@ -32,6 +32,9 @@ void setup(ListBuilder& l) {
   l.cmd(0xd2, 3);
   l.cmd(0xd4, 0);
   l.cmd(0xd5, (271u << 10) | 479u);
+  l.cmd(0x24, 1);  // the alpha of the buffer is its stencil: only the stencil operations write it (ALWAYS, REPLACE 0xff on every outcome)
+  l.cmd(0xdc, 1 | 0xff << 8 | 0xff << 16);
+  l.cmd(0xdd, 2 | 2 << 8 | 2 << 16);
   l.cmd(0x10, 0x080000);  // BASE: address bits 24..27 = 8 (main RAM)
 }
 

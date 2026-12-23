@@ -47,13 +47,15 @@ inline bool cmp(u32 func, int a, int b) {
 
 inline int mul255(int a, int b) { return (a * b + 127) / 255; }
 
-inline int stencil_op(u32 op, int v, int ref) {
+// Stencil operations on the alpha channel in the buffer's own precision (as the hardware: PPSSPP's ApplyStencilOp): a 5551 buffer has a single stencil bit
+// (increment sets it, decrement clears it, replace keeps bit 7 of the reference), a 4444 buffer steps by 0x10, a 565 buffer has none.
+inline int stencil_op(u32 op, int v, int ref, int fmt) {
   switch (op) {
     case 1: return 0;
     case 2: return ref;
     case 3: return ~v & 255;
-    case 4: return std::min(v + 1, 255);
-    case 5: return std::max(v - 1, 0);
+    case 4: return fmt == 1 ? 255 : fmt == 2 ? (v < 0xf0 ? v + 0x10 : v) : fmt == 3 ? std::min(v + 1, 255) : v;
+    case 5: return fmt == 1 ? 0 : fmt == 2 ? (v >= 0x10 ? v - 0x10 : v) : std::max(v - 1, 0);
     default: return v;
   }
 }
@@ -363,9 +365,11 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
 
   if (T.fog) {
     const int fr = reg_[0xcf] & 255, fg = (reg_[0xcf] >> 8) & 255, fb = (reg_[0xcf] >> 16) & 255;
-    r = static_cast<int>(static_cast<float>(r) * fog + static_cast<float>(fr) * (1 - fog) + 0.5f);
-    g = static_cast<int>(static_cast<float>(g) * fog + static_cast<float>(fg) * (1 - fog) + 0.5f);
-    b = static_cast<int>(static_cast<float>(b) * fog + static_cast<float>(fb) * (1 - fog) + 0.5f);
+    // The hardware's 8 bit fog factor (floor of 256 times the 0..1 factor, at most 255) and its rounding, which always goes up.
+    const int f = clampi(static_cast<int>(fog * 256.0f), 0, 255);
+    r = (r * f + fr * (255 - f) + 255) / 256;
+    g = (g * f + fg * (255 - f) + 255) / 256;
+    b = (b * f + fb * (255 - f) + 255) / 256;
   }
 
   if (T.atest && !cmp(reg_[0xdb] & 7, a & static_cast<int>((reg_[0xdb] >> 16) & 255), static_cast<int>((reg_[0xdb] >> 8) & 255) & static_cast<int>((reg_[0xdb] >> 16) & 255))) return;
@@ -377,10 +381,12 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
     if (cfunc == 0 || (cfunc == 2 && !ceq) || (cfunc == 3 && ceq)) return;
   }
 
-  int stencil = static_cast<int>(old >> 24);
+  // The alpha channel of the buffer is its stencil and is written by the stencil operations only: with the test off, the pixel keeps its alpha.
+  // A 565 buffer has no stencil and compares as 0.
+  int stencil = T.fmt == 0 ? 0 : static_cast<int>(old >> 24);
   const int sref = static_cast<int>((reg_[0xdc] >> 8) & 255);
   auto write_stencil = [&](u32 op) {
-    const int ns = stencil_op(op, stencil, sref);
+    const int ns = stencil_op(op, stencil, sref, T.fmt);
     store((old & 0x00ffffffu) | static_cast<u32>(ns) << 24);
   };
   if (T.stest) {
@@ -399,7 +405,7 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
       return;
     }
   }
-  if (T.stest) stencil = stencil_op((reg_[0xdd] >> 16) & 7, stencil, sref);
+  if (T.stest) stencil = stencil_op((reg_[0xdd] >> 16) & 7, stencil, sref, T.fmt);
 
   int res[4] = {r, g, b, a};
   if (T.blend) {
@@ -439,7 +445,7 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
       res[ch] = clampi(o, 0, 255);
     }
   }
-  u32 out = rgba(res[0], res[1], res[2], T.stest ? stencil : res[3]);
+  u32 out = rgba(res[0], res[1], res[2], stencil);
   if (T.logic) {
     const u32 s = out, d = old;
     u32 o;
