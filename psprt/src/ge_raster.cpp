@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Software GE, part 2: render target and texture setup, texel decoding, the per-pixel pipeline and the primitive rasterizers.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
 #include "psprt/cpu.hpp"
 #include "psprt/ge.hpp"
 #include "psprt/profile.hpp"
+#include "ge_pool.hpp"
 
 namespace psprt {
 
@@ -65,6 +68,24 @@ inline int stencil_op(u32 op, int v, int ref, int fmt) {
 inline float edge(float ax, float ay, float bx, float by, float px, float py) { return (bx - ax) * (py - ay) - (px - ax) * (by - ay); }
 
 inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// Draws the rows [ya, yb) of a primitive of about `pixels` pixels: in bands on the pool's threads when it is worth waking them.
+u64 parallel_pixels() {  // PSPRT_GE_PAR_MIN=n: the least size (tests use 1)
+  static const u64 n = [] {
+    const char* e = std::getenv("PSPRT_GE_PAR_MIN");
+    return e ? static_cast<u64>(std::strtoull(e, nullptr, 10)) : 12000ull;
+  }();
+  return n;
+}
+template <class F> inline void draw_rows(u64 pixels, bool independent, int ya, int yb, F&& fn) {
+  if (!independent || pixels < parallel_pixels() || yb - ya < 8) {
+    fn(ya, yb);
+    return;
+  }
+  RowPool& pool = RowPool::instance();
+  const int parts = (pool.workers() + 1) * 3;
+  pool.run(ya, yb, std::max(4, (yb - ya + parts - 1) / parts), fn);
+}
 
 }  // namespace
 
@@ -189,7 +210,7 @@ bool Ge::setup_tex() {
     }
   }
   if (!X.mem) return false;
-  X.levels[0] = {X.bufw, X.w, X.h, X.vrows, X.mem};
+  X.levels[0] = {X.bufw, X.w, X.h, X.vrows, X.mem, static_cast<u32>(X.bufw) * rows * static_cast<u32>(bits) / 8};
   X.min_filter = static_cast<int>(reg_[0xc6] & 7);
   X.lod_mode = static_cast<int>(reg_[0xc8] & 3);
   X.lod_bias = static_cast<float>(static_cast<int8_t>((reg_[0xc8] >> 16) & 0xff)) / 16.0f;
@@ -202,6 +223,7 @@ bool Ge::setup_tex() {
     L.vrows = X.fmt >= 8 ? (L.h + 3) & ~3 : L.h;
     L.mem = mem((reg_[0xa0 + k] & 0x00ffffffu) | ((reg_[0xa8 + k] & 0x00ff0000u) << 8), static_cast<u32>(L.bufw) * static_cast<u32>(L.vrows) * bits / 8);
     if (!L.mem) break;
+    L.bytes = static_cast<u32>(L.bufw) * static_cast<u32>(L.vrows) * static_cast<u32>(bits) / 8;
     X.levels_n = k + 1;
   }
   if (X.fmt >= 4 && X.fmt <= 7) ensure_clut();
@@ -832,8 +854,10 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
   for (int i = 0; i < 4; i++) flat_colour = flat_colour && a.c[i] == b.c[i] && b.c[i] == c.c[i] && whole(a.c[i]);
   const int cr = c8(a.c[0]), cg = c8(a.c[1]), cb = c8(a.c[2]), ca = c8(a.c[3]);
   const bool need_z = T.ztest || T.clear_depth;
+  std::atomic<u64> inside_total{0};
+  const auto rows = [&](int ya, int yb) {
   u64 inside = 0;
-  for (int y = miny; y <= maxy; y++) {
+  for (int y = ya; y < yb; y++) {
     const float py = static_cast<float>(y) + 0.5f;
     const float r0 = d0x * (py - b.y), r1 = d1x * (py - c.y), r2 = d2x * (py - a.y);
     for (int x = minx; x <= maxx; x++) {
@@ -871,9 +895,30 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
       shade(T, x, y, z, r, g, bl, al, tx, has_sc ? sci : nullptr, fogf);
     }
   }
+  inside_total.fetch_add(inside, std::memory_order_relaxed);
+  };
+  draw_rows(static_cast<u64>(std::max(maxx - minx + 1, 0)) * static_cast<u64>(std::max(maxy - miny + 1, 0)), !T.tex || !texture_overlaps_target(T), miny, maxy + 1, rows);
+  const u64 inside = inside_total.load(std::memory_order_relaxed);
   triangle_pixels += inside;
   if (T.tex) textured_pixels += inside;
   if (T.blend) blended_pixels += inside;
+}
+
+// A primitive that reads the memory it draws into (a picture copied over itself, shifted) depends on the order of its pixels: it is drawn row by row.
+bool Ge::texture_overlaps_target(const Target& T) const {
+  const size_t pix = T.fmt == 3 ? 4 : 2;
+  const u8* fb0 = T.fb;
+  const u8* fb1 = T.fb + static_cast<size_t>(T.fb_stride) * static_cast<size_t>(T.sy2) * pix;
+  const u8* z0 = T.zb;
+  const u8* z1 = T.zb ? T.zb + static_cast<size_t>(T.z_stride) * static_cast<size_t>(T.sy2) * 2 : nullptr;
+  for (int k = 0; k < tex_.levels_n; ++k) {
+    const TexLevel& L = tex_.levels[k];
+    const u8* a = L.mem;
+    const u8* b = L.mem + L.bytes;
+    if (a < fb1 && fb0 < b) return true;
+    if (z0 && a < z1 && z0 < b) return true;
+  }
+  return false;
 }
 
 void Ge::rect(const Vtx& a, const Vtx& b) {
@@ -909,12 +954,13 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
   const auto half_step = [](float f) { return std::fabs(f) < 1e6f && f * 2.0f == std::floor(f * 2.0f); };
   const bool run_ok = T.tex && through && P.l1 < 0 && !P.lin0 && P.l0 == 0 && du == 1.0f && half_step(a.x) && half_step(au) && tex_.fmt < 8;
   constexpr int kRun = 512;
-  u32 trow[kRun];
   const bool simple = !T.ztest && !T.fog && !T.logic && !has_sc && (!T.stest || T.sfunc == 1);
   const TexLevel& L0 = tex_.levels[P.l0];
   int tx0 = 0;
   if (run_ok) tx0 = floor_i((au + (static_cast<float>(ix0) + 0.5f - a.x) * du) * P.ru0);
-  for (int y = iy0; y < iy1; y++) {
+  const auto rows = [&](int ya, int yb) {
+  u32 trow[kRun];
+  for (int y = ya; y < yb; y++) {
     const float v = av + (static_cast<float>(y) + 0.5f - a.y) * dv;
     const float vv = through ? v : (v * 1.0f) * th;
     int ty = 0;
@@ -944,6 +990,8 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
         for (int i = 0; i < n; i++) shade(T, xs + i, y, b.z, r, g, bl, al, T.tex ? trow[i] : 0u, has_sc ? sci : nullptr, fogf);
     }
   }
+  };
+  draw_rows(covered, !T.tex || !texture_overlaps_target(T), iy0, iy1, rows);
 }
 
 void Ge::line(const Vtx& a, const Vtx& b) {

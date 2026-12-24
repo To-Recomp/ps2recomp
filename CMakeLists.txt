@@ -98,7 +98,7 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 elseif(NOT MSVC)
   set(PSPRT_FP_OPTIONS -ffp-contract=off)
 endif()
-target_compile_options(psprt PRIVATE ${PSPRT_FP_OPTIONS})
+target_compile_options(psprt PUBLIC ${PSPRT_FP_OPTIONS})  # PUBLIC: the generated game code (inline ops of the FPU and VFPU) and the tests are compiled with it too
 include(CTest)  # BUILD_TESTING is defined by CTest: this block comes before the later include
 if(BUILD_TESTING)
   file(GLOB PSPRT_TESTS CONFIGURE_DEPENDS psprt/tests/test_*.cpp)
@@ -106,8 +106,13 @@ if(BUILD_TESTING)
     get_filename_component(tname ${t} NAME_WE)
     add_executable(psprt_${tname} ${t})
     target_link_libraries(psprt_${tname} PRIVATE psprt)
-    target_compile_options(psprt_${tname} PRIVATE ${PSPRT_FP_OPTIONS})  # tests that build vertices and expected pictures in floats too
     add_test(NAME psprt_${tname} COMMAND psprt_${tname})
+  endforeach()
+  # The rasteriser draws the bands of a large primitive on worker threads: the golden sweep must give the same pictures with every number of them
+  # (a size of 1 pixel sends every primitive of 8 rows or more through the pool).
+  foreach(n 2 4)
+    add_test(NAME psprt_test_ge_golden_threads${n} COMMAND psprt_test_ge_golden)
+    set_tests_properties(psprt_test_ge_golden_threads${n} PROPERTIES ENVIRONMENT "PSPRT_GE_THREADS=${n};PSPRT_GE_PAR_MIN=1")
   endforeach()
 endif()
 

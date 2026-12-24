@@ -80,7 +80,15 @@ struct FrameStats {
   double mean_ms = 0, p50_ms = 0, p95_ms = 0, p99_ms = 0, max_ms = 0;
   u64 over_16ms = 0, over_33ms = 0;  // frames that took longer than 1/60 s and than 1/30 s of wall time
 };
+// A frame that took long to compute (the wall time of the frame less the time the player waited for the sound device): which stage, and which imported
+// function, took the time.
+struct SlowFrame {
+  u64 frame = 0, compute_ns = 0, top_hle_ns = 0;
+  std::string top_hle;
+  u64 stage_ns[kStageCount] = {};
+};
 struct Report {
+  std::vector<SlowFrame> slowest;  // the worst frames of the run, worst first
   u64 wall_ns = 0, switches = 0;
   std::vector<Row> stages;  // fixed stages and external rows
   std::vector<Row> hle;     // imported functions, any order
