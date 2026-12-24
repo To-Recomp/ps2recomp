@@ -49,6 +49,21 @@ struct Init {
   Init() { g_on = std::getenv("PSPRT_PROFILE") != nullptr; }
 } g_init;
 
+// The file of PSPRT_PROFILE_FRAMES (header line written when it is opened), or null.
+std::FILE* frames_csv() {
+  static std::FILE* f = [] {
+    const char* path = std::getenv("PSPRT_PROFILE_FRAMES");
+    std::FILE* out = path ? std::fopen(path, "w") : nullptr;
+    if (out) {
+      std::fprintf(out, "frame,compute_ms");
+      for (int i = 0; i < kStageCount; ++i) std::fprintf(out, ",%s", kStageNames[i]);
+      std::fputc('\n', out);
+    }
+    return out;
+  }();
+  return f;
+}
+
 }  // namespace
 
 void FrameAcc::add(u64 ns) {
@@ -127,6 +142,11 @@ void frame_done() {
     s.slowest.push_back(f);
     std::sort(s.slowest.begin(), s.slowest.end(), [](const SlowFrame& a, const SlowFrame& b) { return a.compute_ns > b.compute_ns; });
     if (s.slowest.size() > kSlowest) s.slowest.pop_back();
+  }
+  if (std::FILE* f = frames_csv()) {  // PSPRT_PROFILE_FRAMES=path: one line per frame, the time of every stage in ms
+    std::fprintf(f, "%llu,%.3f", static_cast<unsigned long long>(s.frame_no), static_cast<double>(compute) / 1e6);
+    for (int i = 0; i < kStageCount; ++i) std::fprintf(f, ",%.3f", static_cast<double>(s.acc[i].ns - s.prev_stage[i]) / 1e6);
+    std::fputc('\n', f);
   }
   for (int i = 0; i < kStageCount; ++i) s.prev_stage[i] = s.acc[i].ns;
   for (std::size_t i = 0; i < s.hle_names.size(); ++i) s.prev_hle[i] = s.acc[kStageCount + i].ns;

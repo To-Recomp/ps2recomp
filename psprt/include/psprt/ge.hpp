@@ -138,7 +138,7 @@ class Ge {
   };
   u32 texel(const TexLevel& L, int x, int y) const;
   u32 texel_dxt(const TexLevel& L, int x, int y) const;
-  void decode_run(const TexLevel& L, int tx0, int ty, int n, u32* out) const;
+  struct RowDecoder;  // the texels of a row of one level as 8888 (ge_raster.cpp)
   u32 level_nearest(const TexLevel& L, float ru, float rv, float u, float v) const;
   u32 level_linear(const TexLevel& L, float ru, float rv, float u, float v) const;
   u32 sample(float u, float v) const;
@@ -149,7 +149,9 @@ class Ge {
   void tex_func(const Target& T, int& r, int& g, int& b, int& a, u32 tx) const;
   void shade(const Target& T, int x, int y, float z, int r, int g, int b, int a, u32 tx, const int* sc, int fogf) const;
   void clear_fragment(const Target& T, int x, int y, float z, int r, int g, int b, int a) const;
-  void composite_simple(const Target& T, int y, int x0, int n, const u32* texels, int r, int g, int b, int a) const;
+  struct SimplePlan;  // what composite_simple works out once per primitive (ge_raster.cpp)
+  void plan_simple(SimplePlan& P, const Target& T, int r, int g, int b, int a) const;
+  void composite_simple(const SimplePlan& P, const Target& T, int y, int x0, int n, const u32* texels, int r, int g, int b, int a, const u32* vcol = nullptr) const;
   bool texture_overlaps_target(const Target& T) const;
   void clear_row(const Target& T, int y, int x0, int x1, float z, int r, int g, int b, int a) const;
   void signal_event(bool finish, const List& l, u32 value);

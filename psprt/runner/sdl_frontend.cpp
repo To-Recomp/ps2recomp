@@ -13,6 +13,9 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "psprt/machine.hpp"
 #include "psprt/pcm_queue.hpp"
@@ -65,6 +68,7 @@ struct SdlFrontend::Impl {
   u64 max_upload_ns = 0, max_present_ns = 0, slow_presents = 0;  // window thread: how long the display server kept it
   // Which video frames (counted from the start) saw a sound underrun, and the first ones that took longer than a video frame to run.
   std::vector<u64> underrun_frames, slow_frame_list;
+  std::vector<u64> slow_per_1000;  // how many frames of each block of 1000 video frames ran longer than a video frame
 };
 
 constexpr int kDeviceSamples = 1024;  // frames per device callback (23 ms)
@@ -137,6 +141,12 @@ SdlFrontend::~SdlFrontend() {
     };
     list("sound underruns seen at video frames:", s.underrun_frames);
     list("slow game thread frames (first ones):", s.slow_frame_list);
+    if (s.slow_frames) {
+      std::fprintf(stderr, "slow game thread frames per 1000 video frames:");
+      for (size_t k = 0; k < s.slow_per_1000.size(); k++)
+        if (s.slow_per_1000[k]) std::fprintf(stderr, " %zuk:%llu", k, static_cast<unsigned long long>(s.slow_per_1000[k]));
+      std::fputc('\n', stderr);
+    }
     std::fprintf(stderr, "window: longest texture upload %.1f ms, longest present %.1f ms, %llu presents over 100 ms\n", s.max_upload_ns / 1e6, s.max_present_ns / 1e6,
                  static_cast<unsigned long long>(s.slow_presents));
   }
@@ -157,6 +167,33 @@ void SdlFrontend::publish_frame(const Frame& f) {
 
 void SdlFrontend::queue_audio(const s16* stereo, u32 frames) { impl_->queue.push(stereo, frames); }
 
+// Waits `us` microseconds. With PSPRT_SPIN_WAIT=1 (the default on Windows with 4 or more hardware threads; 0 turns it off) the core is kept busy instead of sleeping: a core that idles for
+// half of every video frame is clocked down by the power management, and the next frame's work then runs at a fraction of the speed (800 MHz to 3 GHz on
+// the i7-6700K the soak runs use: frames of 5 ms took 30 ms). Waits longer than 50 ms (the sound device stopped) sleep.
+static void wait_hot(u32 us) {
+  static const bool spin = [] {
+    const char* e = std::getenv("PSPRT_SPIN_WAIT");
+#ifdef _WIN32
+    if (!e) return std::thread::hardware_concurrency() >= 4;  // a machine with fewer cores needs the idle one for the sound and window threads
+    return std::atoi(e) != 0;
+#else
+    return e && std::atoi(e) != 0;
+#endif
+  }();
+  if (!spin || us > 50000) {
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+    return;
+  }
+  const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+  while (std::chrono::steady_clock::now() < end) {
+#if defined(__SSE2__) || defined(_M_X64)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+  }
+}
+
 void SdlFrontend::pace() {
   Impl& s = *impl_;
   using clk = std::chrono::steady_clock;
@@ -167,7 +204,10 @@ void SdlFrontend::pace() {
     s.max_compute_ns = std::max(s.max_compute_ns, compute);
     if (compute > 16683000ull) {
       ++s.slow_frames;
-      if (s.slow_frame_list.size() < 32) s.slow_frame_list.push_back(s.paced_frames + s.wall_frames);
+      const u64 frame = s.paced_frames + s.wall_frames;
+      if (s.slow_frame_list.size() < 32) s.slow_frame_list.push_back(frame);
+      if (s.slow_per_1000.size() <= frame / 1000) s.slow_per_1000.resize(frame / 1000 + 1);
+      ++s.slow_per_1000[frame / 1000];
     }
     if (compute > 33366000ull) ++s.very_slow_frames;
   }
@@ -189,7 +229,7 @@ void SdlFrontend::pace() {
     const u32 wait = s.pacer.wait_us(fill);
     if (wait) {
       prof::Scope stage(prof::kIdle);
-      std::this_thread::sleep_for(std::chrono::microseconds(wait));
+      wait_hot(wait);
     }
     s.next_frame = clk::now();  // the clock resumes from here if the device stops
     return;
@@ -199,7 +239,8 @@ void SdlFrontend::pace() {
   if (s.next_frame.time_since_epoch().count() == 0 || t - s.next_frame > std::chrono::milliseconds(100)) s.next_frame = t;  // do not run fast to catch up
   s.next_frame += kFrame;
   prof::Scope stage(prof::kIdle);
-  std::this_thread::sleep_until(s.next_frame);
+  const auto left = std::chrono::duration_cast<std::chrono::microseconds>(s.next_frame - clk::now()).count();
+  if (left > 0) wait_hot(static_cast<u32>(left));
 }
 
 void SdlFrontend::run(const std::function<bool()>& stop, const std::function<void(u32 buttons, u8 lx, u8 ly)>& input) {

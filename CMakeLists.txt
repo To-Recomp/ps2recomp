@@ -106,6 +106,7 @@ if(BUILD_TESTING)
     get_filename_component(tname ${t} NAME_WE)
     add_executable(psprt_${tname} ${t})
     target_link_libraries(psprt_${tname} PRIVATE psprt)
+    target_include_directories(psprt_${tname} PRIVATE psprt/src)
     add_test(NAME psprt_${tname} COMMAND psprt_${tname})
   endforeach()
   # The rasteriser draws the bands of a large primitive on worker threads: the golden sweep must give the same pictures with every number of them
@@ -114,6 +115,9 @@ if(BUILD_TESTING)
     add_test(NAME psprt_test_ge_golden_threads${n} COMMAND psprt_test_ge_golden)
     set_tests_properties(psprt_test_ge_golden_threads${n} PROPERTIES ENVIRONMENT "PSPRT_GE_THREADS=${n};PSPRT_GE_PAR_MIN=1")
   endforeach()
+  # The SIMD row kernels must give the pictures of the scalar code: the same sweep with them off.
+  add_test(NAME psprt_test_ge_golden_scalar COMMAND psprt_test_ge_golden)
+  set_tests_properties(psprt_test_ge_golden_scalar PROPERTIES ENVIRONMENT "PSPRT_GE_SCALAR=1")
 endif()
 
 # The runner of a generated PSP game (see psprt/runner/runner.hpp): link it with the generated library and call psprt::run_game().
