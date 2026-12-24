@@ -145,7 +145,7 @@ struct Reach {
 
 class Generator {
 public:
-  Generator(const Elf& elf, const Analysis& a, GenStats& stats) : elf_(elf), an_(a), stats_(stats) {}
+  Generator(const Elf& elf, const Analysis& a, GenStats& stats, bool store_pc) : elf_(elf), an_(a), stats_(stats), store_pc_(store_pc) {}
 
   // C++ for the function starting at `entry`.
   std::string function(std::uint32_t entry) {
@@ -174,7 +174,7 @@ public:
         continue;
       }
       if (!i.has_delay_slot()) {
-        const std::string s = statement(i);
+        const std::string s = stmt(i);
         if (!s.empty()) out << "  " << s << "\n";
         if (i.falls_through()) fall_off(out, r, pc + 4);
         continue;
@@ -187,7 +187,7 @@ public:
       if (sit == r.insns.end() || !sit->second.valid() || sit->second.has_delay_slot()) {
         slot_ok = false;
       } else {
-        slot = statement(sit->second);
+        slot = stmt(sit->second);
         ++stats_.instructions;
         ++stats_.mnemonics[sit->second.name];
       }
@@ -211,6 +211,15 @@ public:
   }
 
 private:
+  // statement(), with the store instructions preceded by the record of their address (GenOptions::store_pc).
+  std::string stmt(const Insn& i) const {
+    std::string s = statement(i);
+    static const char* const kStores[] = {"sb", "sh", "sw", "sd", "sq", "swl", "swr", "sdl", "sdr", "swc1", "sqc2", "sc", "scd"};
+    if (store_pc_ && !s.empty())
+      for (const char* n : kStores)
+        if (is(i, n)) return "c.pc_hint = " + addr(i.pc) + "; " + s;
+    return s;
+  }
   static bool flow_falls_through(const Insn& i) {
     return i.flow == Flow::Branch || i.flow == Flow::BranchLikely || i.flow == Flow::Call || i.flow == Flow::CallReg;
   }
@@ -402,6 +411,7 @@ private:
   const Elf& elf_;
   const Analysis& an_;
   GenStats& stats_;
+  bool store_pc_;
 };
 
 std::string header_text(const GenOptions& o, const std::vector<std::uint32_t>& entries) {
@@ -1176,7 +1186,7 @@ std::string cmake_text(const GenOptions& o, const std::vector<std::string>& sour
 
 std::vector<GenFile> generate(const Elf& elf, const Analysis& analysis, const GenOptions& options, GenStats* stats_out) {
   GenStats stats;
-  Generator g(elf, analysis, stats);
+  Generator g(elf, analysis, stats, options.store_pc);
   std::vector<std::uint32_t> entries;
   for (const auto& f : analysis.functions) entries.push_back(f.first);
   std::sort(entries.begin(), entries.end());
