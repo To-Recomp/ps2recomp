@@ -15,11 +15,28 @@ jobs:
             os: ubuntu-latest
           - name: Windows (MSVC)
             os: windows-latest
+          # The pictures and sound of the players must not depend on the CPU the compiler targets: the same tests (fixed hashes of the MDEC, ATRAC3plus,
+          # VFPU, GE lighting and rasteriser, SPU, H.264) with FMA instructions available. gcc and clang contract a*b+c differently by default.
+          - name: Linux gcc x86-64-v3 FMA
+            os: ubuntu-latest
+            fma: "-march=x86-64-v3 -mfma"
+          - name: Linux clang x86-64-v3 FMA
+            os: ubuntu-latest
+            fma: "-march=x86-64-v3 -mfma"
+            clang: true
     steps:
       - uses: actions/checkout@v4
+      - name: The CPU has FMA
+        if: matrix.fma
+        id: cpu
+        run: |
+          if grep -qw fma /proc/cpuinfo && grep -qw avx2 /proc/cpuinfo; then echo "fma=yes" >> "$GITHUB_OUTPUT"; else echo "::warning::this runner has no AVX2/FMA: the FMA build is skipped"; fi
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS2RT_FETCH_SDL=ON
+        if: ${{ !matrix.fma || steps.cpu.outputs.fma == 'yes' }}
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS2RT_FETCH_SDL=ON ${{ matrix.clang && '-DCMAKE_CXX_COMPILER=clang++' || '' }} ${{ matrix.fma && format('"-DCMAKE_CXX_FLAGS={0}"', matrix.fma) || '' }}
       - name: Build
+        if: ${{ !matrix.fma || steps.cpu.outputs.fma == 'yes' }}
         run: cmake --build build --config Release -j4
       - name: Test
+        if: ${{ !matrix.fma || steps.cpu.outputs.fma == 'yes' }}
         run: ctest --test-dir build -C Release --output-on-failure

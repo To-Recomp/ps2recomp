@@ -64,6 +64,21 @@ if(PS2RT_WITH_SDL)
   endif()
 endif()
 
+# What a player sees and hears must not depend on the CPU or the compiler the player was built with. a*b+c fused into one rounding (FMA: x86-64-v3 and
+# later, arm64, -march=native; clang fuses within a statement by default, gcc across statements) gives other texel and edge positions, MDEC colours
+# and decoded sound than two roundings; so does any -ffast-math. ps1rt, psprt and with them the generated game code (the inline FPU/VFPU operations of
+# ops.hpp) never contract: PUBLIC. The C library's sin, cos, pow, exp2 and log2 differ between platforms: psprt/src/detmath.hpp.
+foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS CMAKE_C_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELEASE CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+  if("${${flags}}" MATCHES "(-ffast-math|-Ofast|-funsafe-math-optimizations|-fassociative-math|-ffp-contract=fast|/fp:fast)")
+    message(FATAL_ERROR "${flags} contains '${CMAKE_MATCH_1}': the pictures and sound would depend on the build (see CMakeLists.txt, FP options)")
+  endif()
+endforeach()
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set(PLAYER_FP_OPTIONS /clang:-ffp-contract=off)
+elseif(NOT MSVC)
+  set(PLAYER_FP_OPTIONS -ffp-contract=off)
+endif()
+
 # ps1rt: run-time library of recompiled PlayStation 1 programs (machine, devices, BIOS HLE, dispatcher). One test program per
 # ps1rt/tests/test_*.cpp.
 file(GLOB PS1RT_SOURCES CONFIGURE_DEPENDS ps1rt/src/*.cpp)
@@ -76,6 +91,7 @@ if(MSVC)
 else()
   target_compile_options(ps1rt PRIVATE -Wall -Wextra)
 endif()
+target_compile_options(ps1rt PUBLIC ${PLAYER_FP_OPTIONS})  # PUBLIC: the generated game code and the tests are compiled with it too
 
 # psprt: run-time library of recompiled PSP programs (memory, kernel HLE, GE, VFPU, dispatcher). One test program per psprt/tests/test_*.cpp.
 file(GLOB PSPRT_SOURCES CONFIGURE_DEPENDS psprt/src/*.cpp)
@@ -91,14 +107,7 @@ if(MSVC)
 else()
   target_compile_options(psprt PRIVATE -Wall -Wextra)
 endif()
-# The picture must not depend on the CPU the compiler targets: a*b+c fused into one rounding (FMA: x86-64-v3 and later, arm64, -march=native; clang
-# fuses within a statement by default, gcc across statements) gives other texel and edge positions than two roundings. Never contract.
-if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-  set(PSPRT_FP_OPTIONS /clang:-ffp-contract=off)
-elseif(NOT MSVC)
-  set(PSPRT_FP_OPTIONS -ffp-contract=off)
-endif()
-target_compile_options(psprt PUBLIC ${PSPRT_FP_OPTIONS})  # PUBLIC: the generated game code (inline ops of the FPU and VFPU) and the tests are compiled with it too
+target_compile_options(psprt PUBLIC ${PLAYER_FP_OPTIONS})  # PUBLIC: the generated game code (inline ops of the FPU and VFPU) and the tests are compiled with it too
 include(CTest)  # BUILD_TESTING is defined by CTest: this block comes before the later include
 if(BUILD_TESTING)
   file(GLOB PSPRT_TESTS CONFIGURE_DEPENDS psprt/tests/test_*.cpp)

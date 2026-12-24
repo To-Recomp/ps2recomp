@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <vector>
@@ -602,6 +603,32 @@ void test_specular() {
   CHECK(std::abs(static_cast<int>(off & 255) - 186) <= 2);
 }
 
+// Light, specular and spot equations on random but reproducible parameters (point, spot and directional lights, the three light kinds, powers and cone
+// exponents), the pixel of every draw folded into one hash. It holds the arithmetic of the lighting code to the same bits on every build: a build that
+// contracts a*b+c into an FMA, or whose C library's pow rounds differently, lights a vertex one level apart and fails here. `FP_GOLDEN_PRINT=1` prints the value.
+void test_lighting_golden() {
+  u64 h = 0xcbf29ce484222325ull, s = 0x2545f4914f6cdd1dull;
+  auto rnd = [&]() {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return static_cast<float>((s >> 40) & 0xffff) / 65536.0f;
+  };
+  for (int i = 0; i < 160; ++i) {
+    const u32 kind = i % 3, type = (i / 3) % 3;
+    const float lx = rnd() * 2 - 1, ly = rnd() * 2 - 1, lz = rnd() * 2 - 0.5f, power = 0.3f + rnd() * 40, exponent = rnd() * 12, cut = rnd() * 0.9f;
+    const float ax = rnd() * 2 - 1, ay = rnd() * 2 - 1, az = rnd() * 2 - 0.3f, a0 = 0.2f + rnd(), a1 = rnd() * 0.5f, a2 = rnd() * 0.3f;
+    const u32 px = draw_lit(false, 0, [&](List& l) {
+      l.cmd(0x17, 1).cmd(0x18, 1).cmd(0x5f, type << 8 | kind).f(0x63, lx).f(0x64, ly).f(0x65, lz);
+      l.cmd(0x8f, 0x202020).cmd(0x90, 0x40a0ff).cmd(0x91, 0xff8040).cmd(0x55, 0x808080).cmd(0x56, 0xc0e0ff).cmd(0x57, 0xffffff).f(0x5b, power).cmd(0x53, 0).cmd(0x5c, 0x101010).cmd(0x58, 0xff);
+      l.f(0x7b, a0).f(0x7c, a1).f(0x7d, a2).f(0x6f, ax).f(0x70, ay).f(0x71, az).f(0x8b, cut).f(0x87, exponent);
+    });
+    h = (h ^ px) * 0x100000001b3ull;
+  }
+  if (std::getenv("FP_GOLDEN_PRINT")) std::printf("lighting golden: 0x%016llx\n", static_cast<unsigned long long>(h));
+  else CHECK_EQ(h, 0x68debd2c1d82a65cull);
+}
+
 // The alpha channel of the buffer is its stencil: with the stencil test off a draw keeps the pixel's alpha; with it on, the operations decide.
 void test_alpha_is_stencil() {
   GeEnv e;
@@ -937,6 +964,7 @@ int main() {
   test_alpha_is_stencil();
   test_stencil_formats();
   test_light_equations();
+  test_lighting_golden();
   test_lit_alpha();
   test_mipmaps();
   test_flow();

@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "atrac3plus_internal.hpp"
+#include "detmath.hpp"
 
 namespace psprt::at3p {
 
@@ -18,6 +19,9 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+// e^{i a} rounded to float from the machine-independent sin and cos (see detmath.hpp).
+std::complex<float> unit(float a) { return {detmath::cosf(a), detmath::sinf(a)}; }
+
 // ---- fast DCT-IV / IMDCT ---------------------------------------------------------------------------------
 // DCT-IV of size n via a complex FFT of size n/2:
 //   c[k] = x[2k] + i x[n-1-2k]; t = e^{-i pi (m + 1/4)/n} FFT(c[k] e^{-i pi k/n})[m];
@@ -28,11 +32,11 @@ public:
         pre_.resize(h_);
         post_.resize(h_);
         for (int k = 0; k < h_; ++k) {
-            pre_[k] = std::polar(1.0f, static_cast<float>(-kPi * k / n));
-            post_[k] = std::polar(1.0f, static_cast<float>(-kPi * (k + 0.25) / n));
+            pre_[k] = unit(static_cast<float>(-kPi * k / n));
+            post_[k] = unit(static_cast<float>(-kPi * (k + 0.25) / n));
         }
         tw_.resize(h_ / 2 > 0 ? h_ / 2 : 1);
-        for (int k = 0; k < h_ / 2; ++k) tw_[k] = std::polar(1.0f, static_cast<float>(-2.0 * kPi * k / h_));
+        for (int k = 0; k < h_ / 2; ++k) tw_[k] = unit(static_cast<float>(-2.0 * kPi * k / h_));
         rev_.resize(h_);
         int bits = 0;
         while ((1 << bits) < h_) ++bits;
@@ -92,13 +96,13 @@ struct DspTables {
     float gain_tab2[31];
 
     DspTables() {
-        for (int i = 0; i < 2048; ++i) sine_table[i] = static_cast<float>(std::sin(2 * kPi * i / 2048));
-        for (int i = 0; i < 256; ++i) hann[i] = static_cast<float>((1.0f - std::cos(2 * kPi * i / 256.0f)) * 0.5f);
-        for (int i = 0; i < 64; ++i) amp_sf[i] = std::exp2((i - 3) / 4.0f);
-        for (int i = 0; i < 128; ++i) sine128[i] = static_cast<float>(std::sin((i + 0.5) * kPi / 256.0));
-        for (int i = 0; i < 64; ++i) sine64[i] = static_cast<float>(std::sin((i + 0.5) * kPi / 128.0));
-        for (int i = 0; i < 16; ++i) gain_tab1[i] = std::pow(2.0f, static_cast<float>(6 - i));
-        for (int i = -15; i < 16; ++i) gain_tab2[i + 15] = std::pow(2.0f, -1.0f / 4 * static_cast<float>(i));
+        for (int i = 0; i < 2048; ++i) sine_table[i] = static_cast<float>(detmath::sin(2 * kPi * i / 2048));
+        for (int i = 0; i < 256; ++i) hann[i] = static_cast<float>((1.0f - detmath::cos(2 * kPi * i / 256.0f)) * 0.5f);
+        for (int i = 0; i < 64; ++i) amp_sf[i] = detmath::exp2f((i - 3) / 4.0f);
+        for (int i = 0; i < 128; ++i) sine128[i] = static_cast<float>(detmath::sin((i + 0.5) * kPi / 256.0));
+        for (int i = 0; i < 64; ++i) sine64[i] = static_cast<float>(detmath::sin((i + 0.5) * kPi / 128.0));
+        for (int i = 0; i < 16; ++i) gain_tab1[i] = detmath::powf(2.0f, static_cast<float>(6 - i));
+        for (int i = -15; i < 16; ++i) gain_tab2[i + 15] = detmath::powf(2.0f, -1.0f / 4 * static_cast<float>(i));
     }
 };
 
@@ -277,7 +281,7 @@ void generate_tones(ChanUnitCtx& unit, int ch_num, int sb, float* out) {
 void imdct_full_naive(const float* in, float* out, int n, float scale) {
     for (int i = 0; i < 2 * n; ++i) {
         double s = 0;
-        for (int k = 0; k < n; ++k) s += in[k] * std::cos(kPi / n * (i + 0.5 + n / 2.0) * (k + 0.5));
+        for (int k = 0; k < n; ++k) s += in[k] * detmath::cos(kPi / n * (i + 0.5 + n / 2.0) * (k + 0.5));
         out[i] = static_cast<float>(s * scale);
     }
 }

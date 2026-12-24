@@ -13,6 +13,7 @@
 #include "ps2recomp/allegrex.hpp"
 #include "psprt/machine.hpp"
 #include "psprt/ops.hpp"
+#include "detmath.hpp"
 
 namespace psprt::ops {
 
@@ -404,7 +405,7 @@ void vfpu(Cpu& c, u32 pc, u32 raw) {
     const unsigned imm = (raw >> 16) & 31, cs = imm & 3, sn = (imm >> 2) & 3;
     float ang;
     x.src(x.vs(), 0, 1, &ang);
-    const float s = std::sin(ang * kPi / 2), co = std::cos(ang * kPi / 2);
+    const float s = detmath::sinf(ang * kPi / 2), co = detmath::cosf(ang * kPi / 2);
     const bool neg = imm & 16;
     for (unsigned i = 0; i < n; ++i) r[i] = i == sn ? (neg ? -s : s) : i == cs ? co : 0.0f;
     if (cs == sn)
@@ -470,14 +471,14 @@ void vfpu(Cpu& c, u32 pc, u32 raw) {
     else if (base == "vrcp") v = 1.0f / p;
     else if (base == "vrsq") v = 1.0f / std::sqrt(p);
     else if (base == "vsqrt") v = std::sqrt(p);
-    else if (base == "vsin") v = std::sin(p * kPi / 2);
-    else if (base == "vcos") v = std::cos(p * kPi / 2);
-    else if (base == "vexp2") v = std::exp2(p);
-    else if (base == "vlog2") v = std::log2(p);
-    else if (base == "vasin") v = std::asin(p) * 2 / kPi;
+    else if (base == "vsin") v = detmath::sinf(p * kPi / 2);
+    else if (base == "vcos") v = detmath::cosf(p * kPi / 2);
+    else if (base == "vexp2") v = detmath::exp2f(p);
+    else if (base == "vlog2") v = detmath::log2f(p);
+    else if (base == "vasin") v = detmath::asinf(p) * 2 / kPi;
     else if (base == "vnrcp") v = -1.0f / p;
-    else if (base == "vnsin") v = -std::sin(p * kPi / 2);
-    else if (base == "vrexp2") v = 1.0f / std::exp2(p);
+    else if (base == "vnsin") v = -detmath::sinf(p * kPi / 2);
+    else if (base == "vrexp2") v = 1.0f / detmath::exp2f(p);
     else if (base == "vocp") v = 1.0f - p;
     else v = 1.0f - p;  // vocp
     r[i] = v;
