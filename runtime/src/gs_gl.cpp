@@ -537,6 +537,13 @@ private:
   void acquire(Surf& s, int px0, int py0, int px1, int py1);
   void acquire_all(Surf& s) { acquire(s, 0, 0, s.ppr - 1, s.prows - 1); }
   GLuint texture(const GsDraw& d, bool* feedback);
+  bool tex_after_write() {
+    if (tex_hi_ <= tex_lo_ || epoch_ == batch_epoch_) return false;
+    const std::size_t p1 = std::min<std::size_t>((tex_hi_ + 8191) / 8192, kPages);
+    for (std::size_t p = tex_lo_ / 8192; p < p1; ++p)
+      if (cwrite_ver_[p] > batch_epoch_) { ++n_hazard_; return true; }
+    return false;
+  }
   void decode_texture(const GsDraw& d, std::vector<u32>& out);
   void flush_batch();
   void bump(u64 lo, u64 hi);
@@ -563,6 +570,7 @@ private:
   std::vector<std::unique_ptr<Surf>> surfs_;
   std::map<TexKey, Tex> texs_;
   u64 page_ver_[kPages] = {};
+  u64 cwrite_ver_[kPages] = {};  // the epoch of the last draw into the page as a colour buffer
   u64 epoch_ = 1;
   u64 tick_ = 0;
 
@@ -573,7 +581,9 @@ private:
   Surf* cur_c_ = nullptr;
   Surf* cur_z_ = nullptr;
   GLuint cur_tex_ = 0;
-  bool cur_hazard_ = false;   // the texture was decoded from memory that the frame or depth buffer being drawn covers: one primitive per batch, decoded again
+  // Bytes of local memory the texture of the batch was decoded from, and the pages the batch's primitives have written so far: a primitive that
+  // samples memory an earlier one of the batch wrote is queued in a batch of its own (the texture is decoded again).
+  u64 tex_lo_ = 0, tex_hi_ = 0, batch_epoch_ = 0;
   u64 n_hazard_ = 0;
   bool cur_fb_ = false;       // the texture is the frame being drawn: the primitive samples a copy of it (one primitive per batch)
   int fb_cols_ = 0, fb_rows_ = 0;  // the part of the frame the texture can reach
@@ -1405,6 +1415,7 @@ void GlBackend::decode_texture(const GsDraw& d, std::vector<u32>& out) {
 GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
   ProfScope prof_scope(&prof_, Prof::Texture);
   *feedback = false;
+  tex_lo_ = tex_hi_ = 0;
   const int th = (d.wmt == 3 || d.wms == 3) ? 1024 : d.th;
   // A host surface of the same geometry is the texture itself (the texels the wrap modes can reach must lie inside it). When it is the
   // frame being drawn the caller samples a copy of it.
@@ -1429,8 +1440,8 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
   }
   u64 lo, hi;
   gs_page_range(*d.tfmt, d.tbp, d.tbw, 0, th - 1, lo, hi);
-  for (Surf* t : {cur_c_, cur_z_})
-    if (t && t->lo < hi && lo < t->hi) cur_hazard_ = true;
+  tex_lo_ = lo;
+  tex_hi_ = hi;
   const bool indexed = d.tpsm == gsmem::kT8 || d.tpsm == gsmem::kT4 || d.tpsm == gsmem::kT8H || d.tpsm == gsmem::kT4HL || d.tpsm == gsmem::kT4HH;
   TexKey key;
   std::memset(&key, 0, sizeof key);
@@ -1640,7 +1651,7 @@ bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
   const int need = std::min(std::min(std::max(d.sy1, 0), 2047) + 1, std::max(ymax_i + 1, 1));
   const int rows_c = std::min(2048, (need + 31) & ~31);
 
-  if (have_cur_ && !cur_hazard_ && (d.key == cur_key_ || same_state(d, cur_)) && cur_c_->h >= rows_c && (!cur_z_ || cur_z_->h >= rows_c)) {
+  if (have_cur_ && !tex_after_write() && (d.key == cur_key_ || same_state(d, cur_)) && cur_c_->h >= rows_c && (!cur_z_ || cur_z_->h >= rows_c)) {
     // same state: surfaces and texture are as they were
     cur_key_ = d.key;
   } else {
@@ -1660,9 +1671,7 @@ bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
     if (!cur_c_) return refuse("frame and depth buffer overlap");
     cur_tex_ = 0;
     cur_fb_ = false;
-    cur_hazard_ = false;
     if (d.tme) cur_tex_ = texture(d, &cur_fb_);
-    if (cur_hazard_) ++n_hazard_;
     have_cur_ = true;
   }
   GsVtx tmp[4];
@@ -1709,14 +1718,22 @@ bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
     const int wrap[2] = {d.wms, d.wmt}, size[2] = {d.tw, d.th}, reg_hi[2] = {d.maxu, d.maxv}, have[2] = {cur_c_->w, cur_c_->h};
     for (int k = 0; k < 2 && ok; ++k) {
       if (!(lo[k] > -1e8f && hi[k] < 1e8f)) { ok = false; break; }
-      const int a = static_cast<int>(std::floor(lo[k])) - 1, b = static_cast<int>(std::floor(hi[k])) + 1;
+      const float filt = (d.mag_lin || d.min_lin) ? 0.5f : 0.0f;  // a bilinear read also takes the texel before and after
+      const int a = static_cast<int>(std::floor(lo[k] - filt)), b = static_cast<int>(std::floor(hi[k] + filt));
       int reach;  // the highest texel index a read can land on
       if (wrap[k] >= 2) reach = wrap[k] == 2 ? reg_hi[k] : 1023;
+      else if (wrap[k] == 1) reach = std::min(b, size[k] - 1);  // clamped: the texels past the edge read the edge
       else if (a >= 0 && b < size[k]) reach = b;
-      else reach = size[k] - 1;  // repeat and clamp: anything up to the texture's last texel
+      else reach = size[k] - 1;  // repeat, leaving the texture: the read wraps, the last texel is among those read
       ok = reach < have[k];
     }
-    if (!ok) return refuse("feedback texels outside the frame surface");
+    if (!ok) {
+      if (debug_on()) {
+        static int shown = 0;
+        if (shown++ < 12) std::fprintf(stderr, "[gs-gl] feedback refused: type %d n %d u %.1f..%.1f v %.1f..%.1f texture %dx%d wrap %d,%d region %d,%d,%d,%d frame %dx%d fst %d tbp %u tbw %u fbp %u fbw %u\n", d.type, n, lo[0], hi[0], lo[1], hi[1], d.tw, d.th, d.wms, d.wmt, d.minu, d.maxu, d.minv, d.maxv, cur_c_->w, cur_c_->h, d.fst, d.tbp, d.tbw, d.fbp, d.fbw);
+      }
+      return refuse("feedback texels outside the frame surface");
+    }
   }
   // The pixels the primitive can change: its box inside the scissor. The surfaces are brought up to date for them before it is queued.
   float xmin, xmax, ymin, ymax;
@@ -1751,6 +1768,7 @@ bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
           u8& b = s->st[static_cast<std::size_t>(py * s->ppr + px)];
           if (!(b & 1)) { b |= 1; ++s->ndirty; }
           page_ver_[(s->page0 + static_cast<u32>(py * s->ppr + px)) % kPages] = epoch_;
+          if (!s->depth) cwrite_ver_[(s->page0 + static_cast<u32>(py * s->ppr + px)) % kPages] = epoch_;
         }
     }
   } else {
@@ -1772,12 +1790,13 @@ bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
     verts_.push_back(c00); verts_.push_back(c10); verts_.push_back(c01);
     verts_.push_back(c10); verts_.push_back(c11); verts_.push_back(c01);
   }
-  if (verts_.size() > 3 * 4096 || shader_blend(d) || cur_fb_ || cur_hazard_) flush_batch();
+  if (verts_.size() > 3 * 4096 || shader_blend(d) || cur_fb_) flush_batch();
   return true;
 }
 
 void GlBackend::flush_batch() {
   ProfScope prof_scope(&prof_, Prof::Flush);
+  batch_epoch_ = epoch_;
   if (verts_.empty() || !have_cur_) {
     verts_.clear();
     have_cur_ = false;
@@ -2061,7 +2080,7 @@ std::string GlBackend::stats() const {
   out += "GS gl: " + std::to_string(wb_pixels_) + " pixels written back\n";
   out += "GS gl: memory texture: " + std::to_string(n_packs_) + " pack passes (" + std::to_string(n_pack_pages_) + " pages), " + std::to_string(n_unpacks_) + " unpack passes, " + std::to_string(n_wsyncs_) + " read-backs (" + std::to_string(n_wsync_pages_) + " pages), " + std::to_string(n_cpu_wb_) + " rows of pages read back through the CPU\n";
   out += "GS gl: surface uploads from local memory: colour " + std::to_string(up_colour_n_) + " runs / " + std::to_string(up_colour_px_) + " pixels, depth " + std::to_string(up_depth_n_) + " runs / " + std::to_string(up_depth_px_) + " pixels\n";
-  if (n_hazard_) out += "GS gl: " + std::to_string(n_hazard_) + " primitives sampled memory the frame or depth buffer they draw into covers (one per batch, texture decoded again)\n";
+  if (n_hazard_) out += "GS gl: " + std::to_string(n_hazard_) + " primitives sampled memory an earlier primitive of their batch wrote (batch flushed, texture decoded again)\n";
   if (n_feedback_) out += "GS gl: " + std::to_string(n_feedback_) + " primitives sampled a copy of the frame they draw into\n";
   if (Prof::on())
     for (int i = 0; i < Prof::kSlots; ++i) {
