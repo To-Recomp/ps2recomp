@@ -124,8 +124,10 @@ int main() {
       SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERLEFT, 32767);
       CHECK(wait_for([&] { return pressed(pad, kL2) && !pressed(pad, kR2); }));
       SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERLEFT, -32768);  // a trigger at rest is the bottom of the raw axis
+      CHECK(wait_for([&] { return pad.buttons.load() == 0xFFFF; }));  // L2 let go first
       SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 32767);
-      CHECK(wait_for([&] { return pressed(pad, kR2) && !pressed(pad, kL2); }));
+      CHECK(wait_for([&] { return pressed(pad, kR2); }));
+      CHECK(!pressed(pad, kL2));
       SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, -32768);
       CHECK(wait_for([&] { return pad.buttons.load() == 0xFFFF; }));
       // The sound device asks for 48 kHz: after a while the source has been pulled about that many frames (the dummy driver runs in
