@@ -12,6 +12,7 @@
 #include "psprt/cpu.hpp"
 #include "psprt/machine.hpp"
 #include "psprt/profile.hpp"
+#include "detmath.hpp"
 
 namespace psprt {
 
@@ -506,11 +507,11 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
         const float dl = std::sqrt(d3[0] * d3[0] + d3[1] * d3[1] + d3[2] * d3[2]);
         const float cosang = dl > 0 ? (L3[0] * d3[0] + L3[1] * d3[1] + L3[2] * d3[2]) / dl : 0;
         if (cosang < fl(0x8b + i)) att = 0;
-        else att *= std::pow(std::max(cosang, 0.0f), fl(0x87 + i));
+        else att *= detmath::powf(std::max(cosang, 0.0f), fl(0x87 + i));
       }
       float ndl_raw = nn[0] * L3[0] + nn[1] * L3[1] + nn[2] * L3[2];
       float ndl = std::max(ndl_raw, 0.0f);
-      if (kind == 2) ndl = std::pow(ndl, spec_exp);
+      if (kind == 2) ndl = detmath::powf(ndl, spec_exp);
       float la[3], ld[3];
       rgb(0x8f + 3 * i, la);
       rgb(0x90 + 3 * i, ld);
@@ -521,7 +522,7 @@ void Ge::decode_vertex(const u8* p, Vtx& o) const {
         if (hl > 0) for (float& f : h) f /= hl;
         else h[2] = 1;
         const float ndh = std::max(nn[0] * h[0] + nn[1] * h[1] + nn[2] * h[2], 0.0f);
-        const float sp = std::pow(ndh, spec_exp);
+        const float sp = detmath::powf(ndh, spec_exp);
         float ls[3];
         rgb(0x91 + 3 * i, ls);
         for (int k = 0; k < 3; k++) spec[k] += att * ls[k] * spec_m[k] * sp;

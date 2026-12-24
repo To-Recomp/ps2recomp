@@ -5,7 +5,6 @@
 // queued for dma_read()/the data register. Output is always a raster-ordered 16x16 macroblock (colour) or 8x8 block (4/8-bit), i.e.
 // what DMA1 produces after its own 8x8 -> 16x16 reordering.
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <vector>
@@ -22,13 +21,37 @@ constexpr u8 kZagZig[64] = {0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 
                             30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
 
 // The standard IDCT scale matrix a game normally uploads with MDEC(3) (psx-spx: 0x5A82, 0x7D8A, ...), used until it does. Entry
-// [k][x] is 2*cos((2x+1)k*pi/16) in 2.14 fixed point, floored (row 0 is sqrt(2)); this reproduces the published table exactly.
-void standard_scale(s16 out[64]) {
-  for (int k = 0; k < 8; ++k)
-    for (int x = 0; x < 8; ++x) {
-      const double v = k == 0 ? std::sqrt(2.0) : 2.0 * std::cos((2 * x + 1) * k * 3.14159265358979323846 / 16.0);
-      out[k * 8 + x] = static_cast<s16>(std::floor(v * 16384.0));
+// [k][x] is 2*cos((2x+1)k*pi/16) in 2.14 fixed point, floored (row 0 is sqrt(2)). A literal table: computing it with the C library's cos
+// could round an entry differently on another platform.
+constexpr s16 kStandardScale[64] = {
+    23170, 23170,  23170,  23170,  23170,  23170,  23170,  23170,  //
+    32138, 27245,  18204,  6392,   -6393,  -18205, -27246, -32139, //
+    30273, 12539,  -12540, -30274, -30274, -12540, 12539,  30273,  //
+    27245, -6393,  -32139, -18205, 18204,  32138,  6392,   -27246, //
+    23170, -23171, -23171, 23170,  23170,  -23171, -23171, 23170,  //
+    18204, -32139, 6392,   27245,  -27246, -6393,  32138,  -18205, //
+    12539, -30274, 30273,  -12540, -12540, 30273,  -30274, 12539,  //
+    6392,  -18205, 27245,  -32139, 32138,  -27246, 18204,  -6393,  //
+};
+
+// YCbCr -> RGB: the chroma terms of the hardware's matrix as single precision products (1.402 R, -0.3437 B, -0.7143 R, 1.772 B) of the 9-bit
+// chroma values, looked up so that every product is rounded on its own and only then added: an FMA-contracting compiler cannot fuse a sum
+// with a product it reads from memory, and the truncated result does not depend on the CPU the player is built for.
+struct ChromaTables {
+  float r_cr[512], g_cb[512], g_cr[512], b_cb[512];
+  ChromaTables() {
+    for (int i = 0; i < 512; ++i) {
+      const float c = static_cast<float>(i - 256);  // sx9 range -256..255
+      r_cr[i] = 1.402f * c;
+      g_cb[i] = -0.3437f * c;
+      g_cr[i] = -0.7143f * c;
+      b_cb[i] = 1.772f * c;
     }
+  }
+};
+const ChromaTables& chroma_tables() {
+  static const ChromaTables t;
+  return t;
 }
 
 constexpr u16 kEob = 0xFE00;
@@ -64,7 +87,7 @@ struct Mdec::Impl {
   u32 out_pos_ = 0;       // words consumed of the current macroblock (for the status block field)
   u32 out_mb_words_ = 0;  // words per macroblock of the active output format
 
-  explicit Impl(Machine& machine) : m(machine) { standard_scale(scale_); }
+  explicit Impl(Machine& machine) : m(machine) { std::memcpy(scale_, kStandardScale, sizeof(scale_)); }
 
   size_t out_avail() const { return out_.size() - out_head_; }
 
@@ -145,13 +168,14 @@ struct Mdec::Impl {
 
   void emit_colour(const s32* cr, const s32* cb, const s32 y[4][64], u32 depth, bool sgn, bool bit15) {
     u8 px[16 * 16][3];
+    const ChromaTables& T = chroma_tables();
     for (int by = 0; by < 16; ++by)
       for (int bx = 0; bx < 16; ++bx) {
         const int c = (bx / 2) + (by / 2) * 8;
         const s32 R = cr[c], B = cb[c];
-        const s32 g = static_cast<s32>(-0.3437f * static_cast<float>(B) + -0.7143f * static_cast<float>(R));
-        const s32 r = static_cast<s32>(1.402f * static_cast<float>(R));
-        const s32 b = static_cast<s32>(1.772f * static_cast<float>(B));
+        const s32 g = static_cast<s32>(T.g_cb[B + 256] + T.g_cr[R + 256]);
+        const s32 r = static_cast<s32>(T.r_cr[R + 256]);
+        const s32 b = static_cast<s32>(T.b_cb[B + 256]);
         const s32 Y = y[(bx / 8) + (by / 8) * 2][(bx & 7) + (by & 7) * 8];
         u8* p = px[bx + by * 16];
         const u8 x = sgn ? 0 : 0x80;

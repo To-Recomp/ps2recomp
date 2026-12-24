@@ -11,6 +11,7 @@
 #include "psprt/cpu.hpp"
 #include "psprt/ge.hpp"
 #include "psprt/profile.hpp"
+#include "detmath.hpp"
 #include "ge_pixels.hpp"
 #include "ge_pool.hpp"
 
@@ -448,7 +449,7 @@ PSPRT_FORCE_INLINE u32 Ge::sample(float u, float v) const {
 // the lod (modes 6, 7). The filter of a level is bilinear when the texture asks for it (magnification) or the minification filter does (lod > 0).
 void Ge::set_lod(float rho) {
   const Tex& T = tex_;
-  lod_ = T.lod_mode == 1 ? T.lod_bias : std::log2(std::max(rho, 1e-6f)) + T.lod_bias;
+  lod_ = T.lod_mode == 1 ? T.lod_bias : detmath::log2f(std::max(rho, 1e-6f)) + T.lod_bias;
   Plan P;
   const bool linear = !t_.through && (lod_ > 0 ? (T.min_filter & 1) != 0 : T.linear);
   auto scale = [&](int level, float& ru, float& rv) {
