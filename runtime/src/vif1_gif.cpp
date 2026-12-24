@@ -9,6 +9,8 @@ class GifAdapter : public GifSink {
 public:
   explicit GifAdapter(Gif& g) : gif_(g) {}
   void submit(int path, const std::uint8_t* data, std::size_t qwords) override { gif_.submit(path, data, qwords); }
+  bool take_path3(std::vector<std::uint8_t>& out, bool all) override { return gif_.take_path3(out, all); }
+  bool path3_held() override { return gif_.path3_held(); }
 
 private:
   Gif& gif_;

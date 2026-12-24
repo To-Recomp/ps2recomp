@@ -168,12 +168,89 @@ void test_spr_dma_does_not_wait_for_gs() {
   });
 }
 
+// PATH3 behind a mask: what channel 2 sends while MSKPATH3 or GIF_MODE.M3R holds PATH3 back reaches the GS only when the program lifts
+// the mask, one GIF packet per lifting for MSKPATH3 (the program lifts and raises it again around a FLUSHE), all of it for M3R. Tales of
+// the Abyss uploads each atlas of its title room that way, between the draws that use the atlas before it (the later atlases overwrite
+// the earlier ones' pages): all at once, the draws sample the wrong texels.
+void test_path3_mask(bool async) {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs, async);
+  Vif1 vif1(mem, gif);
+  if (async) CHECK_EQ(vif1.enable_async(gif), true);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  auto vif_code = [&](u32 code) {
+    Reg128 q;
+    std::memset(q.b, 0, 16);
+    std::memcpy(q.b, &code, 4);
+    hw.write128(kVif1Fifo, q);
+  };
+  // Two packets of one A+D write each: GS register 0x62 (LABEL) with the identifier 0x11 and 0x22.
+  auto packet = [&](u32 at, u32 id) {
+    const std::uint64_t tag[2] = {1ull | (1ull << 15) | (1ull << 60), 0xE};
+    const std::uint64_t data[2] = {0xFFFFull << 32 | id, 0x62};
+    std::memcpy(mem.wptr(at, 16, "test"), tag, 16);
+    std::memcpy(mem.wptr(at + 16, 16, "test"), data, 16);
+  };
+  packet(0x180000, 0x11);
+  packet(0x180020, 0x22);
+  auto label = [&] {
+    gif.flush();
+    if (async) vif1.sync();  // the GS events the VU1 thread found are applied from here
+    return static_cast<u32>((gs.priv_read(0x1080) >> 32) & 0xFFFF);  // SIGLBLID: LBLID is the high half
+  };
+  static s32 main_id;
+  FuncEntry fns[] = {{0x100200, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}};
+  register_functions(fns, 1);
+  kernel.run([&](Cpu& c) {
+    main_id = sys(c, 47);
+    auto send = [&] {
+      hw.write(0x1000A010, 4, 0x180000);
+      hw.write(0x1000A020, 4, 4);
+      hw.write(0x1000A000, 4, 0x101);
+    };
+    vif_code(0x06008000);  // MSKPATH3, masked
+    send();
+    CHECK_EQ(label(), 0);
+    CHECK_EQ(gif.path3_held(), true);
+    vif_code(0x06000000);  // lifted: the first packet goes, the second waits for the next time
+    CHECK_EQ(label(), 0x11);
+    CHECK_EQ(gif.path3_held(), true);
+    vif_code(0x06008000);
+    vif_code(0x06000000);
+    CHECK_EQ(label(), 0x22);
+    CHECK_EQ(gif.path3_held(), false);
+    hw.write(kGifMode, 4, 1);  // M3R
+    send();
+    CHECK_EQ(label(), 0x22);
+    CHECK_EQ(gif.path3_held(), true);
+    hw.write(kGifMode, 4, 0);  // lifted for good: both go, the second last
+    CHECK_EQ(label(), 0x22);
+    CHECK_EQ(gif.path3_held(), false);
+    // Not masked: nothing is held, the data goes at once.
+    packet(0x180000, 0x33);
+    send();
+    CHECK_EQ(label(), 0x22);  // the second packet of the transfer is 0x22 again
+    CHECK_EQ(gif.path3_held(), false);
+    sys(c, 24, 200, 0x100200, 0);
+    sys(c, 50);
+  });
+}
+
 }  // namespace
 
 int main() {
   test_device_poll_spends_budget();
   test_gif_stat();
   test_gif_stat_fqc();
+  test_path3_mask(false);
+  test_path3_mask(true);
   test_spr_dma_does_not_wait_for_gs();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

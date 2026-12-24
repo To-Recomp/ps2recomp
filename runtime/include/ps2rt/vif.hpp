@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "ps2rt/cpu.hpp"
 #include "ps2rt/gif.hpp"
@@ -24,6 +25,9 @@ class GifSink {
 public:
   virtual ~GifSink() = default;
   virtual void submit(int path, const std::uint8_t* data, std::size_t qwords) = 0;
+  // PATH3 data held back by a mask (see Gif::hold_path3); a sink without a hold has none.
+  virtual bool take_path3(std::vector<std::uint8_t>&, bool) { return false; }
+  virtual bool path3_held() { return false; }
 };
 
 class Vif1 {
@@ -46,6 +50,12 @@ public:
 
   // MSKPATH3 state last set by the VIF code (true: PATH3 masked). The integrator gates DMA channel 2 with it.
   bool path3_masked() const;
+  // Puts what the GIF holds of PATH3 into the stream: one packet (the program lifted MSKPATH3: the packet that was waiting goes, then
+  // the mask is up again) or everything (the mask is lifted for good: the end of a chain, GIF_MODE.M3R cleared, a new transfer behind
+  // data that is still held). With the VU1 thread it joins the stream in order with the commands around it.
+  void release_path3(bool all);
+  // The chain on DMA channel 1 is over: what PATH3 still holds goes if the mask is not up.
+  void end_of_chain();
   // True once after a VIF code with the I bit raised the VIF1 interrupt (INTC cause 5); the decoder then waits for FBRST.STC.
   bool take_interrupt();
 

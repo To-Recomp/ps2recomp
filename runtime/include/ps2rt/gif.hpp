@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,17 @@ public:
   // (NLOOP, EOP, PRE/PRIM, FLG PACKED/REGLIST/IMAGE/disabled, NREG, REGS). PACKED data goes through the register-specific packed
   // formats (PRIM, RGBAQ, ST, UV, XYZF2, XYZ2, TEX0, CLAMP, FOG, XYZF3, XYZ3, A+D, NOP).
   void submit(int path, const std::uint8_t* data, std::size_t qwords);
+
+  // PATH3 behind a mask. While MSKPATH3 (VIF1) or GIF_MODE.M3R holds PATH3 back, what DMA channel 2 sends is kept here, unparsed; the
+  // VIF decoder takes whole GIF packets out (up to the tag with EOP) when the program lifts the mask, and puts them into the stream
+  // that feeds paths 1 and 2 at that point. A program that opens the mask for a moment between draws (Tales of the Abyss does, with
+  // a FLUSHE before, once per packet of a texture upload that overwrites what the draws before it used) so gets the packets and the
+  // draws in the order it gave them.
+  void hold_path3(const std::uint8_t* data, std::size_t qwords);
+  // Moves the next packet (all: everything held) to `out`, as many whole GIF tags as the held data allows; a packet that is only partly
+  // here is moved as far as it goes and the rest follows with the next call. False when nothing was held.
+  bool take_path3(std::vector<std::uint8_t>& out, bool all);
+  bool path3_held() const;
 
   // Waits until everything submitted so far has been drawn (and, with set_upstream_wait, until the stage that feeds paths 1 and 2 has
   // handed over everything the program gave it).
@@ -62,6 +74,14 @@ private:
   Gs* gs_;
   Worker* worker_ = nullptr;
   std::function<void()> upstream_wait_;
+  struct Hold {
+    mutable std::mutex mu;
+    std::vector<std::uint8_t> bytes;
+    std::size_t head = 0;       // first unread byte of `bytes`
+    std::uint64_t remain = 0;   // data quadwords still to come of the tag being taken
+    bool eop = true;            // that tag ends its packet
+  };
+  Hold hold_;
 };
 
 }  // namespace ps2rt
