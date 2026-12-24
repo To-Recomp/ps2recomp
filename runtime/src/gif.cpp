@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2rt/gif.hpp"
 
+#include "ps2rt/thread_name.hpp"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -162,6 +164,7 @@ Gif::Gif(Gs& gs, bool pipelined) : impl_(new Impl(gs)), gs_(&gs) {
   Worker* w = worker_;
   gs.set_drain([this] { flush(); });
   w->thread = std::thread([this, w] {
+    name_this_thread("ps2-gs");
     std::unique_lock<std::mutex> lk(w->mu);
     for (;;) {
       w->cv_work.wait(lk, [&] { return w->stop || !w->queue.empty(); });

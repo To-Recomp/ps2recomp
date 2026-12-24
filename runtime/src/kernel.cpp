@@ -2,6 +2,8 @@
 // EE kernel core: the thread table, the scheduler with its baton, interrupt delivery and the clock.
 #include "kernel_impl.hpp"
 
+#include "ps2rt/thread_name.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -245,6 +247,7 @@ void Kernel::yield_if_urgent(std::unique_lock<std::mutex>& lk, Thread& me) {
 }
 
 void Kernel::thread_main(Thread* t) {
+  name_this_thread("ps2-ee");
   tl_self = t;
   std::unique_lock<std::mutex> lk(mu_);
   cv_.wait(lk, [&] { return current_ == t->id || t->terminated || shutdown_; });
@@ -322,6 +325,7 @@ void Kernel::pump() {
     while (now >= next_vblank_ns_) {
       if (!vblank_end_next_) {
         raised_.push_back({0, 2});
+        vblank_count_.fetch_add(1, std::memory_order_relaxed);
         if (vsync_flag1_) mem_.wr<u32>(vsync_flag1_, 1);
         if (vsync_flag2_) mem_.wr<u32>(vsync_flag2_, 1);
         vblank_end_next_ = true;

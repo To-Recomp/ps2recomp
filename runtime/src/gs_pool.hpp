@@ -12,6 +12,8 @@
 #include <thread>
 #include <vector>
 
+#include "ps2rt/thread_name.hpp"
+
 namespace ps2rt {
 
 class RowPool {
@@ -67,7 +69,7 @@ private:
   RowPool() {
     const unsigned hw = std::thread::hardware_concurrency();
     const unsigned n = hw > 2 ? std::min(hw - 1, 7u) : 0;
-    for (unsigned i = 0; i < n; ++i) workers_.emplace_back([this] { loop(); });
+    for (unsigned i = 0; i < n; ++i) workers_.emplace_back([this] { name_this_thread("ps2-gs-row"); loop(); });
   }
   ~RowPool() {
     {

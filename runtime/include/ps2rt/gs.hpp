@@ -3,6 +3,7 @@
 // that define what the video output shows. Fed by the GIF (see gif.hpp).
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -94,6 +95,14 @@ public:
     std::vector<u32> rgba;  // 0xAABBGGRR per pixel (R in the low byte), alpha 0xFF
   };
   bool read_frame(Frame& out);
+  // True when the backend shows pictures on a window of its own (see GsBackend::present): the front end then calls present() and does
+  // not need read_frame().
+  bool can_present() const;
+  // Shows the video output on that window. False when there is nothing to show.
+  bool present();
+  // Changes whenever the GS was given anything that can change the picture (drawing registers, image data, the display registers): a
+  // window that sees the same number again has nothing new to compose.
+  std::uint64_t generation() const { return gen_.load(std::memory_order_relaxed); }
   // A rectangle of local memory as the drawing pipeline reads it: pixel format `psm` (0 CT32, 1 CT24, 2 CT16, 10 CT16S), buffer base
   // `bp` in blocks of 64 words (TBP0, or FBP * 32), buffer width `bw` in units of 64 pixels. Same 0xAABBGGRR layout as Frame, alpha
   // 0xFF. For diagnostics (runner --dump-vram).
@@ -118,6 +127,7 @@ public:
 
 private:
   mutable std::recursive_mutex mu_;  // the GS is driven by the GIF worker, read by the EE threads and by the screenshot
+  std::atomic<std::uint64_t> gen_{0};
   std::uint64_t stat_regs_[128] = {};
   std::uint64_t stat_last_[128] = {};  // the last value written to each register
   std::uint64_t stat_image_bytes_ = 0;

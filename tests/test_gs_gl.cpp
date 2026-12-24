@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "gs_gl_ctx.hpp"
 #include "ps2rt/gs.hpp"
 #include "ps2rt/gs_backend.hpp"
 #include "ps2rt/gs_mem.hpp"
@@ -29,8 +30,25 @@ struct Rig {
   Gs sw, gl;
   bool ok = false;
   std::string why;
-  Rig() {
-    auto be = make_gl_backend(gl.vram(), &why);
+  // `readback_reference`: the reference `sw` is not the software rasterizer but a second host backend that reads pages back to decode
+  // textures (PS2RT_GL_NO_GPU_TEXTURES), so that the two differ only in how the texels of surface pages are made.
+  explicit Rig(std::unique_ptr<GlHost> host = nullptr, bool readback_reference = false) {
+    if (readback_reference) {
+#if defined(_WIN32)
+      _putenv_s("PS2RT_GL_NO_GPU_TEXTURES", "1");
+#else
+      setenv("PS2RT_GL_NO_GPU_TEXTURES", "1", 1);
+#endif
+      auto ref = make_gl_backend(sw.vram(), &why);
+#if defined(_WIN32)
+      _putenv_s("PS2RT_GL_NO_GPU_TEXTURES", "");
+#else
+      unsetenv("PS2RT_GL_NO_GPU_TEXTURES");
+#endif
+      if (!ref) return;
+      sw.set_backend(std::move(ref));
+    }
+    auto be = make_gl_backend(gl.vram(), &why, std::move(host));
     if (!be) return;
     gl.set_backend(std::move(be));
     ok = true;
@@ -176,7 +194,7 @@ void textured(int filter, bool clut) {
   const u32 psm = clut ? 0x13 : 0;
   // TEX0: TBP0 10000, TBW 1, PSM, TW 6, TH 6, TCC 1, TFX 0 (modulate); CLUT at 12000, CPSM 0, CSM1, CLD 1
   u64 tex0 = 10000ull | (1ull << 14) | (static_cast<u64>(psm) << 20) | (6ull << 26) | (6ull << 30) | (1ull << 34);
-  if (clut) tex0 |= (12000ull << 37) | (1ull << 61);
+  if (clut) tex0 |= (14000ull << 37) | (1ull << 61);
   r.reg(0x06, tex0);
   r.reg(0x14, (static_cast<u64>(filter) << 5) | (static_cast<u64>(filter) << 6));
   r.prim(6, TME | FST);
@@ -407,6 +425,264 @@ void random_scenes(bool use_z, bool use_tex, bool use_blend, bool sprites_only, 
   CHECK(far < max_far, "random scenes z=%d tex=%d blend=%d sprites=%d: far %.5f", use_z, use_tex, use_blend, sprites_only, far);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Texels made on the GPU from the pages of a surface that is newer than local memory (the game reads its depth buffer as a T8 texture):
+// the picture drawn with them must be byte for byte the one drawn with texels decoded from pages that were read back first. Every
+// source surface format against every texture format, with flat depth values and random colours.
+
+// How many textures the backend made on the GPU (from its statistics: "N textures decoded (M passes ...").
+unsigned long gpu_passes(const std::string& stats) {
+  const std::size_t at = stats.find("textures decoded (");
+  return at == std::string::npos ? 0 : std::strtoul(stats.c_str() + at + 18, nullptr, 10);
+}
+
+void texels_from_surface(int src_psm, bool src_depth, int tex_psm) {
+  Rig r(nullptr, true);
+  if (!r.ok) return;
+  std::mt19937 rng(static_cast<unsigned>(src_psm * 131 + tex_psm));
+  r.frame(0, 10, 0);
+  r.reg(0x18, 0);
+  r.scissor(0, 639, 0, 447);
+  r.reg(0x4A, 0);
+  r.reg(0x45, 0);
+  r.reg(0x46, 1);
+  // 1. the source surface, drawn by the host in sprites of random flat colours or depths (its pages are newer than local memory)
+  const u32 src_fbp = 250;  // x 32 blocks: 8000
+  if (src_depth) {
+    r.frame(0, 10, 0);
+    r.zbuf(src_fbp, src_psm & 0xF, false);
+    r.reg(0x47, 1ull << 16 | 1ull << 17);  // ZTE, always: depth is written
+    for (int i = 0; i < 40; ++i) {
+      r.prim(6, 0);
+      r.rgba(1, 2, 3, 128);
+      const int x = static_cast<int>(rng() % 500), y = static_cast<int>(rng() % 380);
+      r.xyz(x, y, rng() % 65536);
+      r.xyz(x + 16 + static_cast<int>(rng() % 100), y + 16 + static_cast<int>(rng() % 60), rng() % 65536);
+    }
+    r.prim(6, 0);  // last, so that the surface does not grow (and is written back) after it: it covers the first page the texture reads
+    r.rgba(1, 2, 3, 128);
+    r.xyz(0, 0, 4000 + rng() % 50000); r.xyz(130, 70, 4000 + rng() % 50000);
+    r.reg(0x47, 0);
+  } else {
+    r.frame(src_fbp, 10, src_psm);
+    r.zbuf(140, 0, true);
+    for (int i = 0; i < 40; ++i) {
+      r.prim(6, 0);
+      r.rgba(rng() & 255, rng() & 255, rng() & 255, rng() & 255);
+      const int x = static_cast<int>(rng() % 500), y = static_cast<int>(rng() % 380);
+      r.xyz(x, y);
+      r.xyz(x + 16 + static_cast<int>(rng() % 100), y + 16 + static_cast<int>(rng() % 60));
+    }
+    r.prim(6, 0);  // last: see above
+    r.rgba(rng() & 255, rng() & 255, rng() & 255, rng() & 255);
+    r.xyz(0, 0); r.xyz(130, 70);
+  }
+  // 2. a CLUT (CT32 palette in memory), then a sprite that reads the source pages as a texture of tex_psm into a frame elsewhere
+  std::vector<u32> pal(256);
+  for (auto& p : pal) p = (rng() & 0x00FFFFFF) | (static_cast<u32>(rng() % 200 + 20) << 24);
+  r.upload(pal, 0, 14000, 1, 16, 16);
+  r.frame(0, 10, 0);   // the picture goes to the frame at 0, clear of the source surface at block 8000 and of the CLUT at 14000
+  r.zbuf(140, 0, true);
+  r.reg(0x47, 0);
+  r.scissor(0, 639, 0, 447);
+  const bool indexed = tex_psm == gsmem::kT8 || tex_psm == gsmem::kT4 || tex_psm == gsmem::kT8H || tex_psm == gsmem::kT4HL || tex_psm == gsmem::kT4HH;
+  const u32 tw = tex_psm == gsmem::kT4 ? 128 : 64, th = 64;  // 2^6 wide, or 2^7 for T4
+  const u32 lw = tex_psm == gsmem::kT4 ? 7 : 6;
+  u64 tex0 = (src_fbp * 32ull) | (static_cast<u64>(tex_psm == gsmem::kT8 || tex_psm == gsmem::kT4 ? 2 : 10) << 14) | (static_cast<u64>(tex_psm) << 20) | (static_cast<u64>(lw) << 26) | (6ull << 30) | (1ull << 34) |
+             (static_cast<u64>(rng() % 4) << 56);
+  if (indexed) tex0 |= (12000ull << 37) | (1ull << 61);
+  r.reg(0x06, tex0);
+  r.reg(0x14, 0);  // nearest
+  r.reg(0x3B, 0x80ull | (0x60ull << 32));  // TEXA: TA0 0x80, TA1 0x60
+  r.prim(6, TME | FST);
+  r.rgba(128, 128, 128, 128);
+  r.uv(0, 0); r.xyz(32, 32);
+  r.uv(tw, th); r.xyz(32 + tw, 32 + th);
+  r.prim(6, TME | FST);
+  r.uv(0, 0); r.xyz(300, 100);
+  r.uv(tw / 2, th / 2); r.xyz(300 + tw * 2, 100 + th * 2);
+  // 3. compare the frame (local memory, which the final read-back fills in the same way for both)
+  const std::uint8_t* a = r.sw.vram_view();
+  const std::uint8_t* b = r.gl.vram_view();
+  std::size_t bad = 0;
+  for (u32 y = 0; y < 200; ++y)
+    for (u32 x = 0; x < 400; ++x)
+      bad += gsmem::read_pixel(a, 0, 0, 10, x, y) != gsmem::read_pixel(b, 0, 0, 10, x, y);
+  CHECK(bad == 0, "texels from a surface (source psm %02x depth %d, texture psm %02x): %zu pixels differ from the read-back decode", src_psm, src_depth, tex_psm, bad);
+  if (std::getenv("GL_TEST_VERBOSE") && gpu_passes(r.gl.backend()->stats()) == 0) std::printf("%s\n", r.gl.backend()->stats().c_str());
+  // (a CT32 texture over a CT32 surface of the same geometry is the surface itself: sampled in place, no texels to make)
+  const bool in_place = src_psm == gsmem::kCT32 && !src_depth && tex_psm == gsmem::kCT32;
+  CHECK(in_place || gpu_passes(r.gl.backend()->stats()) > 0, "texels from a surface (source psm %02x, texture psm %02x): no texels were made on the GPU", src_psm, tex_psm);
+  CHECK(gpu_passes(r.sw.backend()->stats()) == 0, "the reference reads pages back");
+}
+
+void texels_from_surfaces() {
+  const int textures[] = {gsmem::kCT32, gsmem::kCT24, gsmem::kCT16, gsmem::kCT16S, gsmem::kT8, gsmem::kT4, gsmem::kT8H, gsmem::kT4HL, gsmem::kT4HH};
+  for (const int t : textures) {
+    texels_from_surface(gsmem::kCT32, false, t);
+    texels_from_surface(gsmem::kCT16, false, t);
+    texels_from_surface(gsmem::kCT16S, false, t);
+    texels_from_surface(gsmem::kZ16, true, t);
+    texels_from_surface(gsmem::kZ16S, true, t);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Presenting: the backend shows the video output on a window (here an off-screen surface standing in for one, which keeps the pixels it
+// was given) straight from its pictures of the frame buffers. The result must be the picture the software path composes from local memory.
+
+struct Window {
+  std::vector<u32> shown;  // RGBA, first row at the bottom
+  int w, h;
+  std::unique_ptr<Rig> rig;
+  std::string why;
+  explicit Window(int ww, int hh) : w(ww), h(hh) {
+    auto host = gl::create_pbuffer_context(&why, ww, hh, &shown);
+    if (!host) return;
+    rig.reset(new Rig(std::move(host)));
+    if (!rig->ok) rig.reset();
+  }
+  // The pixel at canvas position (x, y) (first row at the top) of what the window shows.
+  u32 at(int x, int y) const { return shown[static_cast<std::size_t>(h - 1 - y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)]; }
+};
+
+void priv(Rig& r, u32 offset, u64 v) {
+  r.sw.priv_write(offset, v);
+  r.gl.priv_write(offset, v);
+}
+// PMODE, DISPFBn and DISPLAYn for a circuit showing buffer (fbp in 2048-word units, fbw in 64 pixels, psm) at the origin, w x h.
+void circuit(Rig& r, int n, u32 fbp, u32 fbw, int psm, u32 w, u32 h, u32 dbx = 0, u32 dby = 0, u32 dx = 0, u32 dy = 0) {
+  priv(r, n == 1 ? 0x70 : 0x90, fbp | (static_cast<u64>(fbw) << 9) | (static_cast<u64>(psm) << 15) | (static_cast<u64>(dbx) << 32) | (static_cast<u64>(dby) << 43));
+  priv(r, n == 1 ? 0x80 : 0xA0, dx | (static_cast<u64>(dy) << 12) | (static_cast<u64>(w - 1) << 32) | (static_cast<u64>(h - 1) << 44));
+}
+
+// Number of pixels of the window's picture (window = canvas size) that differ from the reference composed from local memory.
+std::size_t picture_diff(Window& win, Gs::Frame& ref) {
+  std::size_t bad = 0;
+  for (int y = 0; y < ref.height; ++y)
+    for (int x = 0; x < ref.width; ++x)
+      if (win.at(x, y) != ref.rgba[static_cast<std::size_t>(y) * static_cast<std::size_t>(ref.width) + static_cast<std::size_t>(x)]) ++bad;
+  return bad;
+}
+
+void present_single_circuit() {
+  Window win(640, 480);
+  if (!win.rig) { std::printf("skipped the presenting tests: %s\n", win.why.c_str()); return; }
+  Rig& r = *win.rig;
+  CHECK(r.gl.can_present() && !r.sw.can_present(), "only the backend with a window presents");
+  setup(r);
+  r.frame(0, 10, 0);
+  r.scissor(0, 639, 0, 479);
+  clear(r, 0x80102030, 640, 480);
+  r.prim(3, 0);
+  r.rgba(255, 0, 0, 128);
+  r.xyz(20, 20); r.xyz(300, 40); r.xyz(60, 400);
+  r.prim(6, 0);
+  r.rgba(0, 255, 0, 128);
+  r.xyz(300, 100); r.xyz(420, 220);
+  priv(r, 0x00, 2);  // PMODE: circuit 2 on
+  circuit(r, 2, 0, 10, 0, 640, 480);
+  CHECK(r.gl.present(), "a picture was shown");
+  Gs::Frame ref;
+  CHECK(r.sw.read_frame(ref) && ref.width == 640 && ref.height == 480, "the reference picture");
+  CHECK(picture_diff(win, ref) == 0, "the window shows what is in local memory (%zu pixels differ)", picture_diff(win, ref));
+  CHECK(r.gl.backend()->stats().find("1 pictures shown on the window (0 of them composed") != std::string::npos, "presented from the host surface, not from memory:\n%s", r.gl.backend()->stats().c_str());
+}
+
+void present_blended_circuits() {
+  Window win(640, 480);
+  if (!win.rig) return;
+  Rig& r = *win.rig;
+  setup(r);
+  r.frame(0, 10, 0);
+  r.scissor(0, 639, 0, 479);
+  clear(r, 0xFF305070, 640, 480);
+  r.prim(6, 0);
+  r.rgba(200, 40, 40, 100);
+  r.xyz(40, 40); r.xyz(400, 300);
+  // a second buffer in CT16, drawn into by the host as well
+  r.frame(300, 10, 2);
+  r.scissor(0, 639, 0, 479);
+  clear(r, 0xFF181818, 640, 480);
+  r.prim(6, 0);
+  r.rgba(8, 248, 8, 128);
+  r.xyz(100, 100); r.xyz(500, 400);
+  r.frame(0, 10, 0);
+  for (int variant = 0; variant < 3; ++variant) {
+    // PMODE: both circuits; 0 ALP from the register, 1 the alpha of circuit 2 (AMOD), 2 background under circuit 1 (SLBG)
+    u64 pmode = 3;
+    if (variant == 0) pmode |= (1u << 5) | (0x50u << 8);  // MMOD: the fixed alpha
+    if (variant == 1) pmode |= (1u << 6);                  // AMOD: circuit 2's own
+    if (variant == 2) pmode |= (1u << 7) | (1u << 5) | (0x30u << 8);
+    priv(r, 0x00, pmode);
+    priv(r, 0xE0, 0x00405060);  // BGCOLOR
+    circuit(r, 1, 0, 10, 0, 640, 480);
+    circuit(r, 2, 300, 10, 2, 640, 480);
+    CHECK(r.gl.present(), "variant %d: a picture was shown", variant);
+    Gs::Frame ref;
+    CHECK(r.sw.read_frame(ref), "variant %d reference", variant);
+    CHECK(picture_diff(win, ref) == 0, "variant %d: circuits blended: %zu pixels differ", variant, picture_diff(win, ref));
+  }
+}
+
+// A buffer the host never drew into (an image transfer, as a movie frame): composed on the CPU from local memory and shown as a picture;
+// and pages written by a transfer after the host drew there: brought up to date before they are shown.
+void present_from_memory_and_stale_pages() {
+  Window win(640, 480);
+  if (!win.rig) return;
+  Rig& r = *win.rig;
+  setup(r);
+  priv(r, 0x00, 2);
+  circuit(r, 2, 0, 10, 0, 640, 480);
+  std::mt19937 rng(11);
+  std::vector<u32> img(640 * 480);
+  for (auto& p : img) p = (rng() & 0x00FFFFFF) | 0x80000000;
+  r.upload(img, 0, 0, 10, 640, 480);
+  CHECK(r.gl.present(), "an uploaded picture was shown");
+  Gs::Frame ref;
+  CHECK(r.sw.read_frame(ref), "reference");
+  CHECK(picture_diff(win, ref) == 0, "an uploaded buffer: %zu pixels differ", picture_diff(win, ref));
+  CHECK(r.gl.backend()->stats().find("(1 of them composed on the CPU") != std::string::npos, "composed from memory:\n%s", r.gl.backend()->stats().c_str());
+  // now the host draws into it, and a transfer replaces the lower half behind its back
+  r.frame(0, 10, 0);
+  r.scissor(0, 639, 0, 479);
+  r.prim(6, 0);
+  r.rgba(255, 255, 0, 128);
+  r.xyz(0, 0); r.xyz(200, 100);
+  std::vector<u32> lower(640 * 100);
+  for (auto& p : lower) p = (rng() & 0x00FFFFFF) | 0x80000000;
+  r.upload(lower, 0, 0, 10, 640, 100);  // rows 0..99: over the sprite just drawn
+  r.prim(6, 0);
+  r.rgba(0, 255, 255, 128);
+  r.xyz(300, 300); r.xyz(500, 420);
+  CHECK(r.gl.present(), "the picture after drawing and a transfer");
+  CHECK(r.sw.read_frame(ref), "reference");
+  CHECK(picture_diff(win, ref) == 0, "drawing then a transfer then drawing: %zu pixels differ", picture_diff(win, ref));
+}
+
+// The picture is fitted to the window at 4:3 with bars around it, as the SDL renderer does with a logical size.
+void present_letterbox() {
+  Window win(800, 480);
+  if (!win.rig) return;
+  Rig& r = *win.rig;
+  setup(r);
+  r.frame(0, 10, 0);
+  r.scissor(0, 639, 0, 479);
+  clear(r, 0xFF4080C0, 640, 480);
+  priv(r, 0x00, 2);
+  circuit(r, 2, 0, 10, 0, 640, 480);
+  CHECK(r.gl.present(), "shown");
+  Gs::Frame ref;
+  CHECK(r.sw.read_frame(ref), "reference");
+  // 640x480 in 800x480: no scaling, 80 pixels of bar on each side
+  std::size_t bad = 0;
+  for (int y = 0; y < 480; ++y) {
+    for (int x = 0; x < 80; ++x) bad += win.at(x, y) != 0xFF000000u || win.at(719 + 1 + x, y) != 0xFF000000u;
+    for (int x = 0; x < 640; ++x) bad += win.at(80 + x, y) != ref.rgba[static_cast<std::size_t>(y) * 640 + static_cast<std::size_t>(x)];
+  }
+  CHECK(bad == 0, "letterboxed picture: %zu pixels differ", bad);
+}
+
 }  // namespace
 
 int main() {
@@ -436,6 +712,11 @@ int main() {
   random_scenes(false, true, false, false, 0.01);
   random_scenes(false, false, true, false, 0.01);
   random_scenes(true, true, true, false, 0.03);
+  texels_from_surfaces();
+  present_single_circuit();
+  present_blended_circuits();
+  present_from_memory_and_stale_pages();
+  present_letterbox();
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);
     return 1;

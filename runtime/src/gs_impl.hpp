@@ -99,6 +99,7 @@ struct Gs::Impl {
   void host_write(const u8* data, std::size_t bytes);
   void host_read(u8* out, std::size_t bytes);
   void local_copy();
+  bool display_layout(GsDisplay& out);
   bool frame_compose(Frame& out);
 
   using Draw = GsDraw;

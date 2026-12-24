@@ -73,6 +73,40 @@ struct GsDraw {
   std::uint64_t key = 0;                // equal keys: the same drawing state (a batch can share it)
 };
 
+// One read circuit of the video output (PMODE.EN1 / EN2) as the privileged registers describe it, and the whole output: what Gs::read_frame
+// composes into a picture. `x`, `y`, `w`, `h` place the circuit on the output canvas (after the magnification division); the canvas is
+// `width` x `height`.
+struct GsCircuit {
+  bool on = false;
+  int psm = 0;
+  std::uint32_t fbp = 0, fbw = 0, dbx = 0, dby = 0;  // fbp in blocks (FBP * 32)
+  int x = 0, y = 0, w = 0, h = 0;
+};
+struct GsDisplay {
+  GsCircuit c[2];
+  int width = 0, height = 0;
+  bool double_lines = false;  // SMODE2 INT and FFMD: each frame buffer line is shown on two output lines
+  bool mmod = false, amod = false, slbg = false;
+  std::uint32_t alp = 0, bg = 0;  // PMODE.ALP and BGCOLOR (0x00BBGGRR)
+};
+
+// An OpenGL context that belongs to someone else (the window of the SDL front end) and that the host backend draws with instead of
+// making a context of its own: it can also show the picture on the window (swap). The backend makes it current on whichever thread it
+// draws on, one at a time.
+class GlHost {
+public:
+  virtual ~GlHost() = default;
+  virtual bool make_current() = 0;
+  virtual void release() = 0;
+  virtual void* proc(const char* name) = 0;
+  virtual std::string description() = 0;  // the driver's renderer string
+  // True for a context that draws to a window: drawable_size() is the size in pixels of its back buffer and swap() puts what was drawn
+  // there on the screen. The backend presents pictures only on such a context.
+  virtual bool can_swap() const { return false; }
+  virtual void drawable_size(int* width, int* height) { *width = *height = 0; }
+  virtual void swap() {}
+};
+
 class GsBackend {
 public:
   virtual ~GsBackend() = default;
@@ -96,6 +130,15 @@ public:
   // Bytes [lo, hi) of local memory were written by something other than the backend: its pictures of them are out of date.
   virtual void write_memory(std::uint32_t lo, std::uint32_t hi) = 0;
 
+  // True when the backend draws on a window (a GlHost with a drawable): present() and present_rgba() show pictures there.
+  virtual bool can_present() const { return false; }
+  // Shows the video output straight from the backend's own pictures of the frame buffers (no write-back to local memory, no CPU
+  // composition). False, having shown nothing, when it cannot: a circuit has no host picture of its buffer. The caller then composes the
+  // picture from local memory and gives it to present_rgba().
+  virtual bool present(const GsDisplay& /*d*/) { return false; }
+  // Shows a picture the CPU composed (0xAABBGGRR, alpha ignored): width x height pixels, fitted to the window at 4:3.
+  virtual bool present_rgba(int /*width*/, int /*height*/, const std::uint32_t* /*rgba*/) { return false; }
+
   // Counters and reasons for the exit summary.
   virtual std::string stats() const { return std::string(); }
 };
@@ -103,7 +146,8 @@ public:
 // The OpenGL 3.3 core backend, drawing into the given local memory (the one the Gs owns). Returns null with `why` set when no
 // context can be made (no EGL, no device, no GL 3.3). Defined in gs_gl.cpp, which is part of the library only when ps2rt is built
 // with PS2RT_GL.
-std::unique_ptr<GsBackend> make_gl_backend(std::uint8_t* vram, std::string* why);
+// With `host` the backend draws with that context instead of making its own (which needs no window and has no way to show a picture).
+std::unique_ptr<GsBackend> make_gl_backend(std::uint8_t* vram, std::string* why, std::unique_ptr<GlHost> host = nullptr);
 // True when this build has the OpenGL backend.
 bool gl_backend_built();
 

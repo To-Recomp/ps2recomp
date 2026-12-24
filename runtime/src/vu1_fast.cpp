@@ -11,7 +11,26 @@
 
 #include <emmintrin.h>
 
+#include <atomic>
+#include <cmath>
+
 #include "ps2rt/fpu.hpp"
+
+// The same arithmetic four lanes at a time on AVX2 where the CPU has it (x86-64 only): the double-precision operations are lane-wise
+// IEEE operations either way, so the results and flags are the ones the SSE2 routines give, bit for bit (no FMA is enabled, so no
+// multiply-add is ever fused). Selected at run time; vu1::force_sse2() turns it off for the tests that run both.
+#if defined(__x86_64__) || defined(_M_X64)
+#define PS2RT_VU1_AVX2 1
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define PS2RT_AVX2_FN __attribute__((target("avx2")))
+#else
+#define PS2RT_AVX2_FN
+#endif
+#endif
 
 namespace ps2rt::vu1 {
 namespace {
@@ -130,7 +149,147 @@ void fast_arith(Core& c, const Core::Dec& d) {
   c.uflags = kFlags;  // queued by commit_fast: the event's time is the cycle after the lower half's stalls
 }
 
+#ifdef PS2RT_VU1_AVX2
+bool cpu_has_avx2() {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("avx2") != 0;
+#elif defined(_MSC_VER)
+  int info[4];
+  __cpuid(info, 0);
+  if (info[0] < 7) return false;
+  __cpuid(info, 1);
+  if (!(info[2] & (1 << 27)) || !(info[2] & (1 << 28))) return false;  // OSXSAVE and AVX
+  if ((_xgetbv(0) & 6) != 6) return false;                              // the OS saves the YMM registers
+  __cpuidex(info, 7, 0);
+  return (info[1] & (1 << 5)) != 0;
+#else
+  return false;
+#endif
+}
+
+struct Out4 {
+  __m128i bits;       // the four float results
+  unsigned ovf, ufl;  // bit i: lane i (x = bit 0)
+};
+// fpu::out on four lanes.
+PS2RT_AVX2_FN inline Out4 out4(__m256d r) {
+  const __m256i rb = _mm256_castpd_si256(r);
+  const __m256i sign = _mm256_and_si256(_mm256_srli_epi64(rb, 32), _mm256_set1_epi64x(0x80000000ll));
+  const __m256i mag = _mm256_and_si256(rb, _mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
+  const __m256d a = _mm256_castsi256_pd(mag);
+  const __m256d ovf = _mm256_cmp_pd(a, _mm256_set1_pd(3.4028234663852886e38), _CMP_GT_OQ);
+  const __m256d small = _mm256_cmp_pd(a, _mm256_set1_pd(1.1754943508222875e-38), _CMP_LT_OQ);  // below 2^-126: zero or denormal
+  const __m256d ufl = _mm256_and_pd(small, _mm256_cmp_pd(a, _mm256_setzero_pd(), _CMP_NEQ_UQ));
+  __m256i res = _mm256_sub_epi64(_mm256_srli_epi64(mag, 29), _mm256_set1_epi64x(896ll << 23));
+  res = _mm256_andnot_si256(_mm256_castpd_si256(small), res);
+  res = _mm256_andnot_si256(_mm256_castpd_si256(ovf), res);
+  res = _mm256_or_si256(res, _mm256_and_si256(_mm256_castpd_si256(ovf), _mm256_set1_epi64x(0x7F7FFFFFll)));
+  res = _mm256_or_si256(res, sign);
+  Out4 o;
+  o.bits = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(res, _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6)));
+  o.ovf = static_cast<unsigned>(_mm256_movemask_pd(ovf));
+  o.ufl = static_cast<unsigned>(_mm256_movemask_pd(ufl));
+  return o;
+}
+
+template <Kind K, Src S>
+PS2RT_AVX2_FN void fast_arith_avx2(Core& c, const Core::Dec& d) {
+  constexpr bool kBroadcast = S >= Src::X && S <= Src::W;
+  constexpr bool kFlags = K != Kind::Max && K != Kind::Mini;
+  const u32 dest = d.udest;
+  c.need_vf(d.ufs, dest);
+  if constexpr (S == Src::Vec) c.need_vf(d.uft, dest);
+  else if constexpr (kBroadcast) c.need_vf(d.uft, 8u >> (static_cast<int>(S) - 1));
+  const __m128i araw = _mm_load_si128(reinterpret_cast<const __m128i*>(c.vf[d.ufs].w));
+  const __m128i braw = operand_b<S>(c, d);
+  const __m128i ai = in_bits(araw), bi = in_bits(braw);
+  __m128i resbits;
+  u32 mac = 0;
+  if constexpr (K == Kind::Max || K == Kind::Mini) {
+    const __m128 fa = _mm_castsi128_ps(ai), fb = _mm_castsi128_ps(bi);
+    const __m128 m = K == Kind::Max ? _mm_cmpgt_ps(fa, fb) : _mm_cmplt_ps(fa, fb);
+    const __m128i mi = _mm_castps_si128(m);
+    resbits = _mm_or_si128(_mm_and_si128(mi, araw), _mm_andnot_si128(mi, braw));
+  } else {
+    const __m256d a = _mm256_cvtps_pd(_mm_castsi128_ps(ai)), b = _mm256_cvtps_pd(_mm_castsi128_ps(bi));
+    __m256d r;
+    if constexpr (K == Kind::Add) r = _mm256_add_pd(a, b);
+    else if constexpr (K == Kind::Sub) r = _mm256_sub_pd(a, b);
+    else if constexpr (K == Kind::Mul) r = _mm256_mul_pd(a, b);
+    else {
+      const __m256d acc = _mm256_cvtps_pd(_mm_castsi128_ps(in_bits(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c.acc)))));
+      const __m256d p = _mm256_mul_pd(a, b);
+      r = K == Kind::Madd ? _mm256_add_pd(acc, p) : _mm256_sub_pd(acc, p);
+    }
+    const Out4 o = out4(r);
+    resbits = o.bits;
+    const unsigned dl = kRev[dest & 15];
+    const unsigned sign = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(resbits)));
+    const unsigned zero = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(resbits, set1_32(0x7FFFFFFFu)), _mm_setzero_si128()))));
+    mac = kRev[zero & dl] | (kRev[sign & dl] << 4) | (kRev[o.ufl & dl] << 8) | (kRev[o.ovf & dl] << 12);
+  }
+  _mm_store_ps(c.ures, _mm_castsi128_ps(resbits));
+  c.umac = mac;
+  c.uflags = kFlags;
+}
+#endif  // PS2RT_VU1_AVX2
+
+// ITOF: the integer lanes as floats divided by 2^shift (a power of two: the multiplication by its inverse is the same result).
+template <int Shift>
+void fast_itof(Core& c, const Core::Dec& d) {
+  c.need_vf(d.ufs, d.udest);
+  const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(c.vf[d.ufs].w));
+  _mm_store_ps(c.ures, _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(1.0f / static_cast<float>(1 << Shift))));
+  c.umac = 0;
+  c.uflags = false;
+}
+
+// FTOI: the lanes (as fpu::in reads them) times 2^shift, truncated toward zero and saturated to the 32 bit range.
+inline __m128i ftoi_pair(__m128d x) {
+  const __m128i r = _mm_cvttpd_epi32(x);  // out of range gives 0x80000000: right for the low end, the high end is set below
+  const __m128i big = _mm_shuffle_epi32(_mm_castpd_si128(_mm_cmpge_pd(x, _mm_set1_pd(2147483647.0))), _MM_SHUFFLE(3, 3, 2, 0));
+  return _mm_or_si128(_mm_andnot_si128(big, r), _mm_and_si128(big, _mm_set1_epi32(0x7FFFFFFF)));
+}
+template <int Shift>
+void fast_ftoi(Core& c, const Core::Dec& d) {
+  c.need_vf(d.ufs, d.udest);
+  const Dbl4 x = widen(in_bits(_mm_load_si128(reinterpret_cast<const __m128i*>(c.vf[d.ufs].w))));
+  const __m128d scale = _mm_set1_pd(static_cast<double>(1 << Shift));
+  const __m128i res = _mm_unpacklo_epi64(ftoi_pair(_mm_mul_pd(x.lo, scale)), ftoi_pair(_mm_mul_pd(x.hi, scale)));
+  _mm_store_si128(reinterpret_cast<__m128i*>(c.ures), res);
+  c.umac = 0;
+  c.uflags = false;
+}
+
+void fast_abs(Core& c, const Core::Dec& d) {
+  c.need_vf(d.ufs, d.udest);
+  const __m128i v = _mm_load_si128(reinterpret_cast<const __m128i*>(c.vf[d.ufs].w));
+  _mm_store_si128(reinterpret_cast<__m128i*>(c.ures), _mm_and_si128(v, set1_32(0x7FFFFFFFu)));
+  c.umac = 0;
+  c.uflags = false;
+}
+
+// CLIP: x, y and z of fs against |w| of ft; two bits per axis, for the clip flag.
+void fast_clip(Core& c, const Core::Dec& d) {
+  c.need_vf(d.ufs, 0xE);
+  c.need_vf(d.uft, 0x1);
+  const double w = std::fabs(fpu::in(fpu::as_bits(c.vf[d.uft].f[3])));
+  u32 bits = 0;
+  for (int i = 0; i < 3; ++i) {
+    const double x = fpu::in(fpu::as_bits(c.vf[d.ufs].f[i]));
+    if (x > w) bits |= 1u << (2 * i);
+    if (x < -w) bits |= 2u << (2 * i);
+  }
+  c.uclip = true;
+  c.uclipbits = bits;
+  c.umac = 0;
+  c.uflags = false;
+}
+
 using FastFn = Core::FastFn;
+
+std::atomic<bool> g_force_sse2{false};
 
 struct FastTable {
   FastFn fn[7][7];
@@ -144,6 +303,21 @@ struct FastTable {
   }
 };
 
+#ifdef PS2RT_VU1_AVX2
+struct FastTableAvx2 {
+  FastFn fn[7][7];
+  FastTableAvx2() {
+    fill<Kind::Add>(0); fill<Kind::Sub>(1); fill<Kind::Mul>(2); fill<Kind::Madd>(3); fill<Kind::Msub>(4); fill<Kind::Max>(5); fill<Kind::Mini>(6);
+  }
+  template <Kind K>
+  void fill(int k) {
+    fn[k][0] = &fast_arith_avx2<K, Src::Vec>; fn[k][1] = &fast_arith_avx2<K, Src::X>; fn[k][2] = &fast_arith_avx2<K, Src::Y>;
+    fn[k][3] = &fast_arith_avx2<K, Src::Z>; fn[k][4] = &fast_arith_avx2<K, Src::W>; fn[k][5] = &fast_arith_avx2<K, Src::Q>;
+    fn[k][6] = &fast_arith_avx2<K, Src::I>;
+  }
+};
+#endif
+
 }  // namespace
 
 // The vector routine for an FMAC instruction of kind k (0 add, 1 sub, 2 mul, 3 madd, 4 msub, 5 max, 6 mini) and operand form s (0
@@ -151,12 +325,48 @@ struct FastTable {
 Core::FastFn Core::fast_for(int k, int s, u32 dest) {
   static const FastTable table;
   if ((dest & 15) == 0) return nullptr;
+#ifdef PS2RT_VU1_AVX2
+  static const bool avx2 = cpu_has_avx2();
+  if (avx2 && !g_force_sse2.load(std::memory_order_relaxed)) {
+    static const FastTableAvx2 wide;
+    return wide.fn[k][s];
+  }
+#endif
   return table.fn[k][s];
+}
+
+Core::FastFn Core::fast_special(int idx, u32 dest) {
+  if ((dest & 15) == 0) return nullptr;  // no lane: the scalar code handles it
+  switch (idx) {
+    case 16: return &fast_itof<0>;
+    case 17: return &fast_itof<4>;
+    case 18: return &fast_itof<12>;
+    case 19: return &fast_itof<15>;
+    case 20: return &fast_ftoi<0>;
+    case 21: return &fast_ftoi<4>;
+    case 22: return &fast_ftoi<12>;
+    case 23: return &fast_ftoi<15>;
+    case 29: return &fast_abs;
+    case 31: return &fast_clip;
+    default: return nullptr;
+  }
+}
+
+void force_sse2(bool on) { g_force_sse2.store(on, std::memory_order_relaxed); }
+bool avx2_active() {
+#ifdef PS2RT_VU1_AVX2
+  static const bool avx2 = cpu_has_avx2();
+  return avx2 && !g_force_sse2.load(std::memory_order_relaxed);
+#else
+  return false;
+#endif
 }
 
 void Core::commit_fast(const Dec& d) {
   const bool flags = uflags;
   uflags = false;
+  const bool clip = uclip;
+  uclip = false;
   const __m128i m = mask_of(d.udest);
   const __m128i r = _mm_load_si128(reinterpret_cast<const __m128i*>(ures));
   if (d.uacc) {
@@ -168,6 +378,7 @@ void Core::commit_fast(const Dec& d) {
     vf_written(d.ufd, d.udest);
   }
   if (flags) push_flag(0, umac, 0);
+  if (clip) push_flag(1, uclipbits, 0);
 }
 
 }  // namespace ps2rt::vu1
@@ -176,6 +387,7 @@ void Core::commit_fast(const Dec& d) {
 
 namespace ps2rt::vu1 {
 Core::FastFn Core::fast_for(int, int, u32) { return nullptr; }
+Core::FastFn Core::fast_special(int, u32) { return nullptr; }
 void Core::commit_fast(const Dec&) {}
 }  // namespace ps2rt::vu1
 

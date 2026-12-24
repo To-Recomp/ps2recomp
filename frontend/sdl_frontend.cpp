@@ -6,6 +6,7 @@
 #include <SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -74,6 +75,41 @@ int pad_bit_for_name(const std::string& name) {
   return -1;
 }
 
+// The window's OpenGL context as the host GS backend sees it.
+struct GlShared {
+  SDL_Window* window = nullptr;
+  SDL_GLContext ctx = nullptr;
+};
+
+class SdlGlHost final : public GlHost {
+public:
+  explicit SdlGlHost(std::shared_ptr<GlShared> sh) : sh_(std::move(sh)) {}
+  ~SdlGlHost() override {
+    if (sh_->ctx) {
+      SDL_GL_MakeCurrent(sh_->window, nullptr);
+      SDL_GL_DeleteContext(sh_->ctx);
+      sh_->ctx = nullptr;
+    }
+  }
+  bool make_current() override { return sh_->ctx && SDL_GL_MakeCurrent(sh_->window, sh_->ctx) == 0; }
+  void release() override { SDL_GL_MakeCurrent(sh_->window, nullptr); }
+  void* proc(const char* name) override { return SDL_GL_GetProcAddress(name); }
+  std::string description() override {
+    using GetStringFn = const unsigned char* (*)(unsigned int);
+    const auto get = reinterpret_cast<GetStringFn>(SDL_GL_GetProcAddress("glGetString"));
+    if (!get) return "?";
+    const unsigned char* r = get(0x1F01);
+    const unsigned char* v = get(0x1F02);
+    return std::string(r ? reinterpret_cast<const char*>(r) : "?") + " (OpenGL " + (v ? reinterpret_cast<const char*>(v) : "?") + ", window)";
+  }
+  bool can_swap() const override { return true; }
+  void drawable_size(int* w, int* h) override { SDL_GL_GetDrawableSize(sh_->window, w, h); }
+  void swap() override { SDL_GL_SwapWindow(sh_->window); }
+
+private:
+  std::shared_ptr<GlShared> sh_;
+};
+
 struct SdlFrontend::Impl {
   Gs& gs;
   PadInput& pad;
@@ -90,6 +126,9 @@ struct SdlFrontend::Impl {
   std::uint16_t pad_down = 0;      // bits set while a controller button holds it
   std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
   bool l2_axis = false, r2_axis = false;
+  std::atomic<std::uint64_t> presented{0};
+  std::shared_ptr<GlShared> gl;  // set in OpenGL mode
+  bool gl_host_taken = false;
 
   Impl(Gs& g, PadInput& p, FrontendOptions o) : gs(g), pad(p), options(std::move(o)) {}
 
@@ -162,34 +201,72 @@ SdlFrontend::SdlFrontend(Gs& gs, PadInput& pad, FrontendOptions options) : impl_
     throw std::runtime_error(msg);
   }
   const int scale = std::max(1, s.options.scale);
-  s.window = SDL_CreateWindow(s.options.title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640 * scale, 480 * scale,
-                              SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (s.options.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
+  Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (s.options.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+  if (s.options.opengl) {
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    flags |= SDL_WINDOW_OPENGL;
+  }
+  s.window = SDL_CreateWindow(s.options.title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640 * scale, 480 * scale, flags);
   if (!s.window) {
     const std::string msg = std::string("SDL_CreateWindow: ") + SDL_GetError();
     SDL_Quit();
     delete impl_;
     throw std::runtime_error(msg);
   }
-  s.renderer = SDL_CreateRenderer(s.window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-  if (!s.renderer) s.renderer = SDL_CreateRenderer(s.window, -1, SDL_RENDERER_SOFTWARE);
-  if (!s.renderer) {
-    const std::string msg = std::string("SDL_CreateRenderer: ") + SDL_GetError();
-    SDL_DestroyWindow(s.window);
-    SDL_Quit();
-    delete impl_;
-    throw std::runtime_error(msg);
+  if (s.options.opengl) {
+    SDL_GLContext ctx = SDL_GL_CreateContext(s.window);
+    if (!ctx) {
+      const std::string msg = std::string("SDL_GL_CreateContext: ") + SDL_GetError();
+      SDL_DestroyWindow(s.window);
+      SDL_Quit();
+      delete impl_;
+      throw std::runtime_error(msg);
+    }
+    SDL_GL_SetSwapInterval(0);  // the front end paces the pictures itself, and a swap that waits would hold the GS's lock
+    SDL_GL_MakeCurrent(s.window, nullptr);  // the backend makes it current on the thread that draws
+    s.gl = std::make_shared<GlShared>();
+    s.gl->window = s.window;
+    s.gl->ctx = ctx;
+  } else {
+    s.renderer = SDL_CreateRenderer(s.window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!s.renderer) s.renderer = SDL_CreateRenderer(s.window, -1, SDL_RENDERER_SOFTWARE);
+    if (!s.renderer) {
+      const std::string msg = std::string("SDL_CreateRenderer: ") + SDL_GetError();
+      SDL_DestroyWindow(s.window);
+      SDL_Quit();
+      delete impl_;
+      throw std::runtime_error(msg);
+    }
+    SDL_SetRenderDrawColor(s.renderer, 0, 0, 0, 255);
   }
-  SDL_SetRenderDrawColor(s.renderer, 0, 0, 0, 255);
   s.open_audio();
   s.open_first_controller();
+}
+
+std::unique_ptr<GlHost> SdlFrontend::take_gl_host() {
+  if (!impl_->gl || impl_->gl_host_taken) return nullptr;
+  impl_->gl_host_taken = true;
+  return std::make_unique<SdlGlHost>(impl_->gl);
 }
 
 SdlFrontend::~SdlFrontend() {
   Impl& s = *impl_;
   if (s.audio) SDL_CloseAudioDevice(s.audio);
   if (s.controller) SDL_GameControllerClose(s.controller);
+  if (s.gl) {
+    // The backend draws on the window's context: it goes (with the context) before the window does.
+    if (s.gl_host_taken) {
+      s.gs.vram_view();
+      s.gs.set_backend(nullptr);
+    } else if (s.gl->ctx) {
+      SDL_GL_DeleteContext(s.gl->ctx);
+    }
+  }
   if (s.texture) SDL_DestroyTexture(s.texture);
-  SDL_DestroyRenderer(s.renderer);
+  if (s.renderer) SDL_DestroyRenderer(s.renderer);
   SDL_DestroyWindow(s.window);
   SDL_Quit();
   delete impl_;
@@ -200,15 +277,25 @@ void SdlFrontend::set_audio_source(AudioSource source) {
   impl_->source = std::move(source);
 }
 
+const std::atomic<std::uint64_t>& SdlFrontend::presented() const { return impl_->presented; }
+
 bool SdlFrontend::run(const std::atomic<bool>& stop) {
   Impl& s = *impl_;
   Gs::Frame frame;
   bool have_picture = false;
+  std::uint64_t seen = ~0ull;  // the GS's generation of the picture on the texture
+  bool redraw = false;         // the window was uncovered or resized: the picture is shown again
   while (!stop) {
+    // Frame pacing: a presentation every 1/60 s at most whatever the renderer does (without vsync it would run flat out and take the
+    // GS lock away from the machine).
+    const auto frame_start = std::chrono::steady_clock::now();
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
       switch (e.type) {
         case SDL_QUIT: return true;
+        case SDL_WINDOWEVENT:
+          if (e.window.event == SDL_WINDOWEVENT_EXPOSED || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_RESTORED) redraw = true;
+          break;
         case SDL_KEYDOWN:
         case SDL_KEYUP: {
           if (e.key.repeat) break;
@@ -259,15 +346,34 @@ bool SdlFrontend::run(const std::atomic<bool>& stop) {
       }
     }
     s.publish();
-    if (s.gs.read_frame(frame) && frame.width > 0 && frame.height > 0) {
-      s.ensure_texture(frame.width, frame.height);
-      SDL_UpdateTexture(s.texture, nullptr, frame.rgba.data(), frame.width * 4);
-      have_picture = true;
+    // The picture is composed again only when the GS did something since the last one.
+    const std::uint64_t gen = s.gs.generation();
+    if (s.gl) {
+      // OpenGL mode: the backend draws the picture on the window itself (from its host surfaces when it has them)
+      if ((gen != seen || redraw) && s.gs.present()) {
+        seen = gen;
+        redraw = false;
+        s.presented.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else {
+      if (gen != seen && s.gs.read_frame(frame) && frame.width > 0 && frame.height > 0) {
+        s.ensure_texture(frame.width, frame.height);
+        SDL_UpdateTexture(s.texture, nullptr, frame.rgba.data(), frame.width * 4);
+        have_picture = true;
+        seen = gen;
+        s.presented.fetch_add(1, std::memory_order_relaxed);
+      }
+      SDL_RenderClear(s.renderer);
+      if (have_picture) SDL_RenderCopy(s.renderer, s.texture, nullptr, nullptr);
+      SDL_RenderPresent(s.renderer);
     }
-    SDL_RenderClear(s.renderer);
-    if (have_picture) SDL_RenderCopy(s.renderer, s.texture, nullptr, nullptr);
-    SDL_RenderPresent(s.renderer);
-    if (!(SDL_GetWindowFlags(s.window) & SDL_WINDOW_SHOWN)) SDL_Delay(16);
+    if (s.options.status) {
+      const std::string title = s.options.status();
+      if (!title.empty()) SDL_SetWindowTitle(s.window, title.c_str());
+    }
+    const auto spent = std::chrono::steady_clock::now() - frame_start;
+    const auto period = std::chrono::microseconds(16667);
+    if (spent < period) SDL_Delay(static_cast<Uint32>(std::chrono::duration_cast<std::chrono::milliseconds>(period - spent).count()));
   }
   return false;
 }

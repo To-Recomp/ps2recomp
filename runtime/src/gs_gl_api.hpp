@@ -23,7 +23,7 @@ using GLintptr = std::ptrdiff_t;
 enum : GLenum {
   FALSE_ = 0, TRUE_ = 1,
   DEPTH_BUFFER_BIT = 0x100, COLOR_BUFFER_BIT = 0x4000,
-  POINTS = 0, LINES = 1, TRIANGLES = 4,
+  POINTS = 0, LINES = 1, TRIANGLES = 4, TRIANGLE_STRIP = 5,
   NEVER = 0x200, LESS = 0x201, EQUAL = 0x202, LEQUAL = 0x203, GREATER = 0x204, NOTEQUAL = 0x205, GEQUAL = 0x206, ALWAYS = 0x207,
   ZERO = 0, ONE = 1, SRC_ALPHA = 0x302, ONE_MINUS_SRC_ALPHA = 0x303, DST_ALPHA = 0x304, ONE_MINUS_DST_ALPHA = 0x305,
   CONSTANT_ALPHA = 0x8003, ONE_MINUS_CONSTANT_ALPHA = 0x8004, SRC1_ALPHA = 0x8589, ONE_MINUS_SRC1_ALPHA = 0x88FB,
@@ -35,7 +35,7 @@ enum : GLenum {
   DEPTH_COMPONENT = 0x1902, RGBA = 0x1908,
   TEXTURE_2D = 0xDE1, TEXTURE_MIN_FILTER = 0x2801, TEXTURE_MAG_FILTER = 0x2800, TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803,
   NEAREST = 0x2600, CLAMP_TO_EDGE = 0x812F,
-  RGBA8 = 0x8058, DEPTH_COMPONENT32F = 0x8CAC,
+  RGBA8 = 0x8058, DEPTH_COMPONENT32F = 0x8CAC, R16UI = 0x8234, RED_INTEGER = 0x8D94, UNSIGNED_SHORT = 0x1403,
   TEXTURE0 = 0x84C0,
   FRAMEBUFFER = 0x8D40, READ_FRAMEBUFFER = 0x8CA8, DRAW_FRAMEBUFFER = 0x8CA9,
   COLOR_ATTACHMENT0 = 0x8CE0, DEPTH_ATTACHMENT = 0x8D00, FRAMEBUFFER_COMPLETE = 0x8CD5,
@@ -111,6 +111,9 @@ enum : GLenum {
   X(GLuint, GetUniformBlockIndex, (GLuint, const GLchar*))                                                                        \
   X(void, UniformBlockBinding, (GLuint, GLuint, GLuint))                                                                          \
   X(void, Uniform1i, (GLint, GLint))                                                                                              \
+  X(void, Uniform2i, (GLint, GLint, GLint))                                                                                       \
+  X(void, Uniform4i, (GLint, GLint, GLint, GLint, GLint))                                                                         \
+  X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))                                                                 \
   X(void, Flush, ())                                                                                                              \
   X(void, Finish, ())
 

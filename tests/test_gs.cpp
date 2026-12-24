@@ -1672,6 +1672,40 @@ static void test_triangle_batches() {
   }
 }
 
+// for_each_index (a page at a time, table driven) must give the index index_of() gives for every pixel of every format, for rectangles
+// that start and end inside pages, buffer widths that are odd for the 128-pixel pages and bases that wrap around the end of local
+// memory; every pixel of the rectangle once, none outside.
+void test_page_walk() {
+  const int psms[] = {gsmem::kCT32, gsmem::kCT24, gsmem::kCT16, gsmem::kCT16S, gsmem::kT8, gsmem::kT4, gsmem::kZ32, gsmem::kZ16, gsmem::kZ16S, gsmem::kZ24};
+  u64 seed = 12345;
+  const auto rnd = [&](u32 n) { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return static_cast<u32>((seed >> 33) % n); };
+  for (const int psm : psms) {
+    const gsmem::Fmt& f = gsmem::fmt_of(psm);
+    for (int round = 0; round < 40; ++round) {
+      const u32 bw = 1 + rnd(10);
+      const u32 bp = round % 5 == 0 ? 0x3FFF - rnd(300) * 32 : rnd(0x3FFF);  // some bases make the pages wrap past 4 MiB
+      const u32 x0 = rnd(300), y0 = rnd(300), x1 = x0 + rnd(200) + 1, y1 = y0 + rnd(150) + 1;
+      std::vector<u32> got, want;
+      std::set<u64> visited;
+      bool inside = true;
+      gsmem::for_each_index(f, bp, bw, x0, y0, x1, y1, [&](u32 x, u32 y, u32 idx) {
+        got.push_back(idx);
+        want.push_back(gsmem::index_of(f, bp, bw, x, y));
+        visited.insert((static_cast<u64>(y) << 32) | x);
+        if (x < x0 || x >= x1 || y < y0 || y >= y1) inside = false;
+      });
+      CHECK_EQ(got.size(), static_cast<u64>(x1 - x0) * (y1 - y0));
+      CHECK_EQ(visited.size(), got.size());
+      CHECK(got == want);
+      CHECK(inside);
+    }
+  }
+  // each pixel exactly once: a 256x128 CT32 area is visited 32768 times, every index distinct
+  std::set<u32> seen;
+  gsmem::for_each_index(gsmem::fmt_of(gsmem::kCT32), 0, 4, 0, 0, 256, 128, [&](u32, u32, u32 idx) { seen.insert(idx); });
+  CHECK_EQ(seen.size(), 256u * 128u);
+}
+
 // The row pool runs every chunk of every run exactly once, however late its workers wake. Many tiny runs one after another is what
 // exposed a worker taking a chunk of the next run with the counters of the last (a chunk ran twice, the count overshot and the caller
 // waited for ever: a hang once in a few runs of the old pool).
@@ -1694,6 +1728,7 @@ void test_row_pool_stress() {
 
 int main() {
   test_row_pool_stress();
+  test_page_walk();
   test_triangle_batches();
   test_pipelined_gif();
   test_flush_under_load();
