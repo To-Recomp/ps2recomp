@@ -91,6 +91,14 @@ if(MSVC)
 else()
   target_compile_options(psprt PRIVATE -Wall -Wextra)
 endif()
+# The picture must not depend on the CPU the compiler targets: a*b+c fused into one rounding (FMA: x86-64-v3 and later, arm64, -march=native; clang
+# fuses within a statement by default, gcc across statements) gives other texel and edge positions than two roundings. Never contract.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  set(PSPRT_FP_OPTIONS /clang:-ffp-contract=off)
+elseif(NOT MSVC)
+  set(PSPRT_FP_OPTIONS -ffp-contract=off)
+endif()
+target_compile_options(psprt PRIVATE ${PSPRT_FP_OPTIONS})
 include(CTest)  # BUILD_TESTING is defined by CTest: this block comes before the later include
 if(BUILD_TESTING)
   file(GLOB PSPRT_TESTS CONFIGURE_DEPENDS psprt/tests/test_*.cpp)
@@ -98,6 +106,7 @@ if(BUILD_TESTING)
     get_filename_component(tname ${t} NAME_WE)
     add_executable(psprt_${tname} ${t})
     target_link_libraries(psprt_${tname} PRIVATE psprt)
+    target_compile_options(psprt_${tname} PRIVATE ${PSPRT_FP_OPTIONS})  # tests that build vertices and expected pictures in floats too
     add_test(NAME psprt_${tname} COMMAND psprt_${tname})
   endforeach()
 endif()

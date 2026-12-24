@@ -63,6 +63,8 @@ struct SdlFrontend::Impl {
   u64 fill_sum = 0, fill_samples = 0;
   u64 last_pace_exit_ns = 0, max_compute_ns = 0, slow_frames = 0, very_slow_frames = 0;  // game thread: time from one pace() to the next, minus the wait
   u64 max_upload_ns = 0, max_present_ns = 0, slow_presents = 0;  // window thread: how long the display server kept it
+  // Which video frames (counted from the start) saw a sound underrun, and the first ones that took longer than a video frame to run.
+  std::vector<u64> underrun_frames, slow_frame_list;
 };
 
 constexpr int kDeviceSamples = 1024;  // frames per device callback (23 ms)
@@ -127,6 +129,14 @@ SdlFrontend::~SdlFrontend() {
                  s.pacer.target() * 1000.0 / 44100, static_cast<unsigned long long>(s.paced_frames), static_cast<unsigned long long>(s.wall_frames));
     std::fprintf(stderr, "game thread: %llu frames took longer than a video frame to run (%llu longer than two), longest %.1f ms\n", static_cast<unsigned long long>(s.slow_frames),
                  static_cast<unsigned long long>(s.very_slow_frames), s.max_compute_ns / 1e6);
+    auto list = [](const char* what, const std::vector<u64>& v) {
+      if (v.empty()) return;
+      std::fprintf(stderr, "%s", what);
+      for (u64 f : v) std::fprintf(stderr, " %llu", static_cast<unsigned long long>(f));
+      std::fputc('\n', stderr);
+    };
+    list("sound underruns seen at video frames:", s.underrun_frames);
+    list("slow game thread frames (first ones):", s.slow_frame_list);
     std::fprintf(stderr, "window: longest texture upload %.1f ms, longest present %.1f ms, %llu presents over 100 ms\n", s.max_upload_ns / 1e6, s.max_present_ns / 1e6,
                  static_cast<unsigned long long>(s.slow_presents));
   }
@@ -155,13 +165,17 @@ void SdlFrontend::pace() {
   if (s.last_pace_exit_ns) {
     const u64 compute = now - s.last_pace_exit_ns;
     s.max_compute_ns = std::max(s.max_compute_ns, compute);
-    if (compute > 16683000ull) ++s.slow_frames;
+    if (compute > 16683000ull) {
+      ++s.slow_frames;
+      if (s.slow_frame_list.size() < 32) s.slow_frame_list.push_back(s.paced_frames + s.wall_frames);
+    }
     if (compute > 33366000ull) ++s.very_slow_frames;
   }
   struct Stamp { Impl& s; ~Stamp() { s.last_pace_exit_ns = now_ns(); } } stamp{s};
   // The device sets the speed once it plays and keeps calling back; otherwise the wall clock does.
   const bool device = s.audio && s.queue.started() && last && now - last < 250000000ull;
   if (s.audio && s.queue.underruns() != s.seen_underruns) {  // the host was too busy for this much queued sound: queue more
+    if (s.underrun_frames.size() < 32) s.underrun_frames.push_back(s.paced_frames + s.wall_frames);
     s.seen_underruns = s.queue.underruns();
     s.pacer.underrun();
     s.queue.set_prebuffer(s.pacer.target());

@@ -13,6 +13,12 @@
 #define PSPRT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define PSPRT_FORCE_INLINE __forceinline
+#else
+#define PSPRT_FORCE_INLINE inline __attribute__((always_inline))
+#endif
+
 namespace psprt {
 
 using u8 = std::uint8_t;

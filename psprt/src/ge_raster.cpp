@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 #include "psprt/cpu.hpp"
 #include "psprt/ge.hpp"
@@ -121,6 +122,34 @@ bool Ge::setup_target() {
   T.tfunc = reg_[0xc9] & 7;
   T.talpha = (reg_[0xc9] >> 8) & 1;
   T.tdouble = (reg_[0xc9] >> 16) & 1;
+  T.wmask = (reg_[0xe8] & 0x00ffffffu) | (reg_[0xe9] & 0xff) << 24;
+  T.pm16 = T.fmt == 3 ? 0 : pack16(T.wmask, T.fmt);
+  for (int i = 0; i < 3; i++) {
+    T.env[i] = static_cast<int>((reg_[0xca] >> (8 * i)) & 255);
+    T.fogc[i] = static_cast<int>((reg_[0xcf] >> (8 * i)) & 255);
+  }
+  T.ctest = reg_[0x27] & 1;
+  T.cmask = reg_[0xda] & 0xffffffu;
+  T.cfunc = reg_[0xd8] & 3;
+  T.cref = reg_[0xd9];
+  T.afunc = reg_[0xdb] & 7;
+  T.amask = static_cast<int>((reg_[0xdb] >> 16) & 255);
+  T.aref = static_cast<int>((reg_[0xdb] >> 8) & 255) & T.amask;
+  T.sref = static_cast<int>((reg_[0xdc] >> 8) & 255);
+  T.smask = static_cast<int>((reg_[0xdc] >> 16) & 255);
+  T.sfunc = reg_[0xdc] & 7;
+  T.sop_fail = reg_[0xdd] & 7;
+  T.sop_zfail = (reg_[0xdd] >> 8) & 7;
+  T.sop_pass = (reg_[0xdd] >> 16) & 7;
+  T.zfunc = reg_[0xde] & 7;
+  T.bsrc = reg_[0xdf] & 15;
+  T.bdst = (reg_[0xdf] >> 4) & 15;
+  T.beq = (reg_[0xdf] >> 8) & 7;
+  for (int i = 0; i < 3; i++) {
+    T.fixa[i] = static_cast<int>((reg_[0xe0] >> (8 * i)) & 255);
+    T.fixb[i] = static_cast<int>((reg_[0xe1] >> (8 * i)) & 255);
+  }
+  T.lop = reg_[0xe6] & 15;
   return true;
 }
 
@@ -175,23 +204,45 @@ bool Ge::setup_tex() {
     if (!L.mem) break;
     X.levels_n = k + 1;
   }
+  if (X.fmt >= 4 && X.fmt <= 7) ensure_clut();
   return true;
 }
 
-u32 Ge::tex_texel(const TexLevel& L, int x, int y) const {
+// ---- Texture sampling -----------------------------------------------------------------------------------------------------------------
+// The CLUT in 8888, made when a texture that needs it is set up (and again after the CLUT was loaded or its format changed).
+void Ge::ensure_clut() {
+  const int fmt = tex_.clut_fmt;
+  if (clut_ok_ && clut_dec_fmt_ == fmt) return;
+  if (fmt == 3) {
+    for (int i = 0; i < 256; ++i) clut_dec_[i] = detail::load<u32>(clut_raw_ + i * 4);
+  } else {
+    for (int i = 0; i < 512; ++i) clut_dec_[i] = unpack16(detail::load<u16>(clut_raw_ + i * 2), fmt);
+  }
+  clut_dec_fmt_ = fmt;
+  clut_ok_ = true;
+}
+
+// floor() as an int, with the result a plain cast of std::floor(f) gives (out of range and NaN included), without a call to the C library.
+inline int floor_i(float f) {
+  const int i = static_cast<int>(f);
+  return (f < static_cast<float>(i) && i > INT32_MIN) ? i - 1 : i;
+}
+
+PSPRT_FORCE_INLINE u32 Ge::texel(const TexLevel& L, int x, int y) const {
   const Tex& T = tex_;
+  if (T.fmt >= 8) return texel_dxt(L, x, y);
   if (y >= L.vrows && L.vrows > 0) y = L.vrows - 1;
   const u8* m = L.mem;
+  const u32 bw = static_cast<u32>(L.bufw);
+  const u32 uy = static_cast<u32>(y);
   auto off = [&](u32 bx, u32 rowbytes) -> u32 {
-    if (!T.swizzle) return static_cast<u32>(y) * rowbytes + bx;
-    return ((static_cast<u32>(y) >> 3) * (rowbytes >> 4) + (bx >> 4)) * 128 + ((static_cast<u32>(y) & 7) << 4) + (bx & 15);
+    if (!T.swizzle) return uy * rowbytes + bx;
+    return ((uy >> 3) * (rowbytes >> 4) + (bx >> 4)) * 128 + ((uy & 7) << 4) + (bx & 15);
   };
   auto clut = [&](u32 idx) -> u32 {
     const u32 e = ((idx >> T.clut_shift) & static_cast<u32>(T.clut_mask)) + static_cast<u32>(T.clut_start) * 16;
-    if (T.clut_fmt == 3) return detail::load<u32>(clut_raw_ + (e & 0xff) * 4);
-    return unpack16(detail::load<u16>(clut_raw_ + (e & 0x1ff) * 2), T.clut_fmt);
+    return clut_dec_[T.clut_fmt == 3 ? (e & 0xff) : (e & 0x1ff)];
   };
-  const u32 bw = static_cast<u32>(L.bufw);
   switch (T.fmt) {
     case 0: case 1: case 2: return unpack16(detail::load<u16>(m + off(static_cast<u32>(x) * 2, bw * 2)), T.fmt);
     case 3: return detail::load<u32>(m + off(static_cast<u32>(x) * 4, bw * 4));
@@ -201,9 +252,16 @@ u32 Ge::tex_texel(const TexLevel& L, int x, int y) const {
     }
     case 5: return clut(m[off(static_cast<u32>(x), bw)]);
     case 6: return clut(detail::load<u16>(m + off(static_cast<u32>(x) * 2, bw * 2)));
-    case 7: return clut(detail::load<u32>(m + off(static_cast<u32>(x) * 4, bw * 4)));
-    default: break;
+    default: return clut(detail::load<u32>(m + off(static_cast<u32>(x) * 4, bw * 4)));  // 7
   }
+}
+
+// DXT1, DXT3 and DXT5: 4x4 blocks, row-major.
+u32 Ge::texel_dxt(const TexLevel& L, int x, int y) const {
+  const Tex& T = tex_;
+  if (y >= L.vrows && L.vrows > 0) y = L.vrows - 1;
+  const u8* m = L.mem;
+  const u32 bw = static_cast<u32>(L.bufw);
   // DXT: 4x4 blocks, row-major.
   const bool dxt1 = T.fmt == 8;
   const u32 bsz = dxt1 ? 8 : 16;
@@ -252,22 +310,60 @@ u32 Ge::tex_texel(const TexLevel& L, int x, int y) const {
   return r;
 }
 
-// Bilinear or nearest sample of one mipmap level; u and v are in texels of the base image.
-u32 Ge::tex_level_sample(int level, float u, float v) const {
+// The texels (tx0 .. tx0 + n - 1, ty) of a level as 8888, for a run that stays inside the image (no wrap or clamp needed); same values as texel().
+void Ge::decode_run(const TexLevel& L, int tx0, int ty, int n, u32* out) const {
   const Tex& T = tex_;
-  const TexLevel& L = T.levels[level];
-  u *= static_cast<float>(L.w) / static_cast<float>(T.w);
-  v *= static_cast<float>(L.h) / static_cast<float>(T.h);
-  auto wrap = [](int i, int n, bool clamp) { return clamp ? clampi(i, 0, n - 1) : (i & (n - 1)); };
-  const bool linear = !t_.through && (lod_ > 0 ? (T.min_filter & 1) != 0 : T.linear);
-  if (!linear) {
-    return tex_texel(L, wrap(static_cast<int>(std::floor(u)), L.w, T.clamp_u), wrap(static_cast<int>(std::floor(v)), L.h, T.clamp_v));
+  if (T.fmt >= 8) {
+    for (int i = 0; i < n; i++) out[i] = texel(L, tx0 + i, ty);
+    return;
   }
+  if (ty >= L.vrows && L.vrows > 0) ty = L.vrows - 1;
+  const u8* m = L.mem;
+  const u32 bw = static_cast<u32>(L.bufw), uy = static_cast<u32>(ty), x0 = static_cast<u32>(tx0), cnt = static_cast<u32>(n);
+  const bool swz = T.swizzle;
+  const u32 cshift = static_cast<u32>(T.clut_shift), cmask = static_cast<u32>(T.clut_mask), cstart = static_cast<u32>(T.clut_start) * 16, cm = T.clut_fmt == 3 ? 0xffu : 0x1ffu;
+  auto off = [&](u32 bx, u32 rowbytes) -> u32 {
+    if (!swz) return uy * rowbytes + bx;
+    return ((uy >> 3) * (rowbytes >> 4) + (bx >> 4)) * 128 + ((uy & 7) << 4) + (bx & 15);
+  };
+  auto clut = [&](u32 idx) -> u32 { return clut_dec_[(((idx >> cshift) & cmask) + cstart) & cm]; };
+  switch (T.fmt) {
+    case 0: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off((x0 + i) * 2, bw * 2)), 0); break;
+    case 1: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off((x0 + i) * 2, bw * 2)), 1); break;
+    case 2: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off((x0 + i) * 2, bw * 2)), 2); break;
+    case 3: for (u32 i = 0; i < cnt; i++) out[i] = detail::load<u32>(m + off((x0 + i) * 4, bw * 4)); break;
+    case 4:
+      for (u32 i = 0; i < cnt; i++) {
+        const u32 x = x0 + i, b = m[off(x >> 1, bw / 2)];
+        out[i] = clut((x & 1) ? b >> 4 : b & 15);
+      }
+      break;
+    case 5: for (u32 i = 0; i < cnt; i++) out[i] = clut(m[off(x0 + i, bw)]); break;
+    case 6: for (u32 i = 0; i < cnt; i++) out[i] = clut(detail::load<u16>(m + off((x0 + i) * 2, bw * 2))); break;
+    default: for (u32 i = 0; i < cnt; i++) out[i] = clut(detail::load<u32>(m + off((x0 + i) * 4, bw * 4))); break;
+  }
+}
+
+// One mipmap level, nearest texel; u and v are in texels of the base image, ru and rv the scale of this level against it.
+PSPRT_FORCE_INLINE u32 Ge::level_nearest(const TexLevel& L, float ru, float rv, float u, float v) const {
+  const Tex& T = tex_;
+  u *= ru;
+  v *= rv;
+  const int x = floor_i(u), y = floor_i(v);
+  return texel(L, T.clamp_u ? clampi(x, 0, L.w - 1) : (x & (L.w - 1)), T.clamp_v ? clampi(y, 0, L.h - 1) : (y & (L.h - 1)));
+}
+
+// Bilinear sample of one mipmap level.
+u32 Ge::level_linear(const TexLevel& L, float ru, float rv, float u, float v) const {
+  const Tex& T = tex_;
+  u *= ru;
+  v *= rv;
+  auto wrap = [](int i, int n, bool clamp) { return clamp ? clampi(i, 0, n - 1) : (i & (n - 1)); };
   const float fu = u - 0.5f, fv = v - 0.5f;
-  const int x0 = static_cast<int>(std::floor(fu)), y0 = static_cast<int>(std::floor(fv));
+  const int x0 = floor_i(fu), y0 = floor_i(fv);
   const float ax = fu - static_cast<float>(x0), ay = fv - static_cast<float>(y0);
-  const u32 t[4] = {tex_texel(L, wrap(x0, L.w, T.clamp_u), wrap(y0, L.h, T.clamp_v)), tex_texel(L, wrap(x0 + 1, L.w, T.clamp_u), wrap(y0, L.h, T.clamp_v)),
-                    tex_texel(L, wrap(x0, L.w, T.clamp_u), wrap(y0 + 1, L.h, T.clamp_v)), tex_texel(L, wrap(x0 + 1, L.w, T.clamp_u), wrap(y0 + 1, L.h, T.clamp_v))};
+  const int xa = wrap(x0, L.w, T.clamp_u), xb = wrap(x0 + 1, L.w, T.clamp_u), ya = wrap(y0, L.h, T.clamp_v), yb = wrap(y0 + 1, L.h, T.clamp_v);
+  const u32 t[4] = {texel(L, xa, ya), texel(L, xb, ya), texel(L, xa, yb), texel(L, xb, yb)};
   u32 o = 0;
   for (int s = 0; s < 32; s += 8) {
     const float top = static_cast<float>((t[0] >> s) & 255) * (1 - ax) + static_cast<float>((t[1] >> s) & 255) * ax;
@@ -277,123 +373,348 @@ u32 Ge::tex_level_sample(int level, float u, float v) const {
   return o;
 }
 
-// Level selection: magnified textures (lod <= 0) and textures without mipmaps use level 0; a minified one with a mipmap filter (min filter >= 4) uses
-// the nearest level (modes 4, 5) or blends the two levels around the lod (modes 6, 7).
-u32 Ge::tex_sample(float u, float v) const {
+// Two levels blended by the fraction of the level of detail.
+u32 Ge::sample_blend(float u, float v) const {
   const Tex& T = tex_;
-  if (T.levels_n <= 1 || T.min_filter < 4 || lod_ <= 0) return tex_level_sample(0, u, v);
-  const float lod = std::min(lod_, static_cast<float>(T.levels_n - 1));
-  if (T.min_filter < 6) return tex_level_sample(static_cast<int>(lod + 0.5f), u, v);
-  const int l0 = static_cast<int>(lod);
-  const float f = lod - static_cast<float>(l0);
-  if (f == 0 || l0 + 1 >= T.levels_n) return tex_level_sample(l0, u, v);
-  const u32 a = tex_level_sample(l0, u, v), b = tex_level_sample(l0 + 1, u, v);
+  const Plan& P = plan_;
+  const u32 a = P.lin0 ? level_linear(T.levels[P.l0], P.ru0, P.rv0, u, v) : level_nearest(T.levels[P.l0], P.ru0, P.rv0, u, v);
+  const u32 b = P.lin1 ? level_linear(T.levels[P.l1], P.ru1, P.rv1, u, v) : level_nearest(T.levels[P.l1], P.ru1, P.rv1, u, v);
   u32 o = 0;
-  for (int s = 0; s < 32; s += 8) o |= static_cast<u32>(static_cast<float>((a >> s) & 255) * (1 - f) + static_cast<float>((b >> s) & 255) * f + 0.5f) << s;
+  for (int s = 0; s < 32; s += 8) o |= static_cast<u32>(static_cast<float>((a >> s) & 255) * (1 - P.f) + static_cast<float>((b >> s) & 255) * P.f + 0.5f) << s;
   return o;
 }
 
-// `rho` is the number of base-image texels one pixel spans; the constant mode ignores it.
+PSPRT_FORCE_INLINE u32 Ge::sample(float u, float v) const {
+  const Plan& P = plan_;
+  if (P.l1 >= 0) return sample_blend(u, v);
+  const TexLevel& L = tex_.levels[P.l0];
+  return P.lin0 ? level_linear(L, P.ru0, P.rv0, u, v) : level_nearest(L, P.ru0, P.rv0, u, v);
+}
+
+// `rho` is the number of base-image texels one pixel spans; the constant mode ignores it. Level selection: magnified textures (lod <= 0) and textures
+// without mipmaps use level 0; a minified one with a mipmap filter (min filter >= 4) uses the nearest level (modes 4, 5) or blends the two levels around
+// the lod (modes 6, 7). The filter of a level is bilinear when the texture asks for it (magnification) or the minification filter does (lod > 0).
 void Ge::set_lod(float rho) {
   const Tex& T = tex_;
   lod_ = T.lod_mode == 1 ? T.lod_bias : std::log2(std::max(rho, 1e-6f)) + T.lod_bias;
+  Plan P;
+  const bool linear = !t_.through && (lod_ > 0 ? (T.min_filter & 1) != 0 : T.linear);
+  auto scale = [&](int level, float& ru, float& rv) {
+    ru = static_cast<float>(T.levels[level].w) / static_cast<float>(T.w);
+    rv = static_cast<float>(T.levels[level].h) / static_cast<float>(T.h);
+  };
+  if (T.levels_n <= 1 || T.min_filter < 4 || lod_ <= 0) {
+    P.l0 = 0;
+  } else {
+    const float lod = std::min(lod_, static_cast<float>(T.levels_n - 1));
+    if (T.min_filter < 6) {
+      P.l0 = static_cast<int>(lod + 0.5f);
+    } else {
+      P.l0 = static_cast<int>(lod);
+      const float f = lod - static_cast<float>(P.l0);
+      if (f != 0 && P.l0 + 1 < T.levels_n) {
+        P.l1 = P.l0 + 1;
+        P.f = f;
+      }
+    }
+  }
+  P.lin0 = P.lin1 = linear;
+  scale(P.l0, P.ru0, P.rv0);
+  if (P.l1 >= 0) scale(P.l1, P.ru1, P.rv1);
+  plan_ = P;
 }
 
 // ---- Pixel pipeline -------------------------------------------------------------------------------------------------------------------
-void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float* col, const float* sc, float fog) {
-  const Target& T = t_;
-  if (x < T.sx1 || x >= T.sx2 || y < T.sy1 || y >= T.sy2) return;
-  int r = clampi(static_cast<int>(col[0] + 0.5f), 0, 255), g = clampi(static_cast<int>(col[1] + 0.5f), 0, 255),
-      b = clampi(static_cast<int>(col[2] + 0.5f), 0, 255), a = clampi(static_cast<int>(col[3] + 0.5f), 0, 255);
+namespace {
+inline int c8(float f) { return clampi(static_cast<int>(f + 0.5f), 0, 255); }
+}  // namespace
 
+// Clear mode: the colour and alpha written are those of the vertex, depth is the vertex z.
+void Ge::clear_fragment(const Target& T, int x, int y, float z, int r, int g, int b, int a) const {
   u8* fp = T.fb + (static_cast<size_t>(y) * static_cast<size_t>(T.fb_stride) + static_cast<size_t>(x)) * (T.fmt == 3 ? 4 : 2);
+  const u32 old = T.fmt == 3 ? detail::load<u32>(fp) : unpack16(detail::load<u16>(fp), T.fmt);
+  u32 n = old;
+  if (T.clear_color) n = (n & 0xff000000u) | rgba(r, g, b, 0);
+  if (T.clear_alpha) n = (n & 0x00ffffffu) | static_cast<u32>(a) << 24;
+  if (T.clear_color || T.clear_alpha) {
+    if (T.fmt == 3) detail::store<u32>(fp, (old & T.wmask) | (n & ~T.wmask));
+    else detail::store<u16>(fp, static_cast<u16>((pack16(old, T.fmt) & T.pm16) | (pack16(n, T.fmt) & ~T.pm16)));
+  }
+  if (T.clear_depth) detail::store<u16>(T.zb + (static_cast<size_t>(y) * static_cast<size_t>(T.z_stride) + static_cast<size_t>(x)) * 2, static_cast<u16>(z));
+}
+
+// clear_fragment for the pixels x0 .. x1 - 1 of a row.
+void Ge::clear_row(const Target& T, int y, int x0, int x1, float z, int r, int g, int b, int a) const {
+  const size_t row = static_cast<size_t>(y) * static_cast<size_t>(T.fb_stride);
+  if (T.clear_color || T.clear_alpha) {
+    // new colour = (old & keep) | add, then the write mask
+    const u32 keep = (T.clear_color ? 0u : 0x00ffffffu) | (T.clear_alpha ? 0u : 0xff000000u);
+    const u32 add = (T.clear_color ? rgba(r, g, b, 0) : 0u) | (T.clear_alpha ? static_cast<u32>(a) << 24 : 0u);
+    if (T.fmt == 3) {
+      u8* fp = T.fb + (row + static_cast<size_t>(x0)) * 4;
+      if (keep == 0 && T.wmask == 0) {
+        u32 tmp[512];
+        for (int x = x0; x < x1; x += 512) {
+          const int n = std::min(512, x1 - x);
+          for (int i = 0; i < n; i++) tmp[i] = add;
+          std::memcpy(fp, tmp, static_cast<size_t>(n) * 4);
+          fp += static_cast<size_t>(n) * 4;
+        }
+      } else {
+        for (int x = x0; x < x1; x++, fp += 4) {
+          const u32 old = detail::load<u32>(fp);
+          detail::store<u32>(fp, (old & T.wmask) | (((old & keep) | add) & ~T.wmask));
+        }
+      }
+    } else {
+      // 16 bit: colour and alpha bits are separate fields of the pixel, and pack16(unpack16(v)) is v, so the old pixel needs no round trip
+      u8* fp = T.fb + (row + static_cast<size_t>(x0)) * 2;
+      u32 amask16 = 0, cbits = 0, abits = 0;
+      if (T.fmt == 1) amask16 = 0x8000u;
+      else if (T.fmt == 2) amask16 = 0xf000u;
+      if (T.clear_color) cbits = pack16(rgba(r, g, b, 0), T.fmt) & ~amask16;
+      if (T.clear_alpha) abits = pack16(static_cast<u32>(a) << 24, T.fmt) & amask16;
+      const u32 retain = (T.clear_color ? 0u : ~amask16) | (T.clear_alpha ? 0u : amask16);  // bits of the old pixel the clear keeps
+      const u32 pm = T.pm16;
+      const u32 put = cbits | abits;
+      for (int x = x0; x < x1; x++, fp += 2) {
+        const u32 o16 = detail::load<u16>(fp);
+        detail::store<u16>(fp, static_cast<u16>((o16 & pm) | (((o16 & retain) | put) & ~pm)));
+      }
+    }
+  }
+  if (T.clear_depth) {
+    u8* zp = T.zb + (static_cast<size_t>(y) * static_cast<size_t>(T.z_stride) + static_cast<size_t>(x0)) * 2;
+    const u16 zv = static_cast<u16>(z);
+    u16 tmp[512];
+    for (int x = x0; x < x1; x += 512) {
+      const int n = std::min(512, x1 - x);
+      for (int i = 0; i < n; i++) tmp[i] = zv;
+      std::memcpy(zp, tmp, static_cast<size_t>(n) * 2);
+      zp += static_cast<size_t>(n) * 2;
+    }
+  }
+}
+
+// The texture function: the vertex colour (r, g, b, a) combined with the texel into the colour of the fragment.
+PSPRT_FORCE_INLINE void Ge::tex_func(const Target& T, int& r, int& g, int& b, int& a, u32 tx) const {
+  const int tr = tx & 255, tg = (tx >> 8) & 255, tb = (tx >> 16) & 255, ta = tx >> 24;
+  int nr, ng, nb, na = T.talpha ? mul255(ta, a) : a;
+  switch (T.tfunc) {
+    case 0: nr = mul255(tr, r); ng = mul255(tg, g); nb = mul255(tb, b); break;
+    case 1:
+      if (T.talpha) {
+        nr = mul255(tr, ta) + mul255(r, 255 - ta);
+        ng = mul255(tg, ta) + mul255(g, 255 - ta);
+        nb = mul255(tb, ta) + mul255(b, 255 - ta);
+      } else {
+        nr = tr; ng = tg; nb = tb;
+      }
+      na = a;
+      break;
+    case 2: nr = mul255(r, 255 - tr) + mul255(T.env[0], tr); ng = mul255(g, 255 - tg) + mul255(T.env[1], tg); nb = mul255(b, 255 - tb) + mul255(T.env[2], tb); break;
+    case 3: nr = tr; ng = tg; nb = tb; na = T.talpha ? ta : a; break;
+    default: nr = std::min(r + tr, 255); ng = std::min(g + tg, 255); nb = std::min(b + tb, 255); break;
+  }
+  if (T.tdouble) {
+    nr = std::min(nr * 2, 255);
+    ng = std::min(ng * 2, 255);
+    nb = std::min(nb * 2, 255);
+  }
+  r = nr; g = ng; b = nb; a = na;
+}
+
+// A colour 0x00bbggrr packed into a 16-bit pixel without its alpha bits, and the alpha bits of a stencil value.
+template <int F> inline u32 pack_rgb(u32 c) {
+  const u32 r = c & 255, g = (c >> 8) & 255, b = (c >> 16) & 255;
+  if (F == 0) return (r >> 3) | (g >> 2) << 5 | (b >> 3) << 11;
+  if (F == 1) return (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10;
+  return (r >> 4) | (g >> 4) << 4 | (b >> 4) << 8;
+}
+template <int F> inline u32 alpha_bits(u32 st) { return F == 1 ? (st >> 7) << 15 : F == 2 ? (st >> 4) << 12 : 0u; }
+
+// The blend equation: the fragment (src: r, g, b, a) against the pixel in the buffer (old, as 8888); res receives the result.
+PSPRT_FORCE_INLINE void Ge::blend_px(const Target& T, const int* src, u32 old, int* res) const {
+  const int dst[4] = {static_cast<int>(old & 255), static_cast<int>((old >> 8) & 255), static_cast<int>((old >> 16) & 255), static_cast<int>(old >> 24)};
+  // kind: 0/1 colour of the other side (and inverse), 2..9 alphas, 10 fixed.
+  auto factors = [&](u32 kind, const int* fixed, const int* other, int* out) {
+    const int sa = src[3], da = dst[3];
+    switch (kind) {
+      case 0: for (int ch = 0; ch < 4; ch++) out[ch] = other[ch]; break;
+      case 1: for (int ch = 0; ch < 4; ch++) out[ch] = 255 - other[ch]; break;
+      case 2: for (int ch = 0; ch < 4; ch++) out[ch] = sa; break;
+      case 3: for (int ch = 0; ch < 4; ch++) out[ch] = 255 - sa; break;
+      case 4: for (int ch = 0; ch < 4; ch++) out[ch] = da; break;
+      case 5: for (int ch = 0; ch < 4; ch++) out[ch] = 255 - da; break;
+      case 6: for (int ch = 0; ch < 4; ch++) out[ch] = std::min(2 * sa, 255); break;
+      case 7: for (int ch = 0; ch < 4; ch++) out[ch] = std::max(255 - 2 * sa, 0); break;
+      case 8: for (int ch = 0; ch < 4; ch++) out[ch] = std::min(2 * da, 255); break;
+      case 9: for (int ch = 0; ch < 4; ch++) out[ch] = std::max(255 - 2 * da, 0); break;
+      default: for (int ch = 0; ch < 4; ch++) out[ch] = fixed[ch]; break;
+    }
+  };
+  int sf[4], df[4];
+  factors(T.bsrc, T.fixa, dst, sf);  // the source factor's colour kinds use the destination, and the reverse
+  factors(T.bdst, T.fixb, src, df);
+  switch (T.beq) {
+    case 0: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(mul255(src[ch], sf[ch]) + mul255(dst[ch], df[ch]), 0, 255); break;
+    case 1: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(mul255(src[ch], sf[ch]) - mul255(dst[ch], df[ch]), 0, 255); break;
+    case 2: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(mul255(dst[ch], df[ch]) - mul255(src[ch], sf[ch]), 0, 255); break;
+    case 3: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(std::min(src[ch], dst[ch]), 0, 255); break;
+    case 4: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(std::max(src[ch], dst[ch]), 0, 255); break;
+    default: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(std::abs(mul255(src[ch], sf[ch]) - mul255(dst[ch], df[ch])), 0, 255); break;
+  }
+}
+
+// n pixels of row y from x0 for a fragment that reads nothing of the pixel it replaces but its colour (for blending) and the alpha of the buffer (its
+// stencil): no depth test, no fog or logic op, no secondary colour, and a stencil test that always passes. The colour is the vertex colour (r, g, b, a), or
+// its texture function with the texels; the alpha and colour tests skip the pixel; then blending, the stencil operation of a passed test and the write mask.
+void Ge::composite_simple(const Target& T, int y, int x0, int n, const u32* texels, int r, int g, int b, int a) const {
+  const size_t pos = static_cast<size_t>(y) * static_cast<size_t>(T.fb_stride) + static_cast<size_t>(x0);
+  // What happens to the alpha of the buffer: it keeps its value, takes a constant, or is the result of the stencil operation on it.
+  enum { kKeep, kConst, kOp } amode = kKeep;
+  u32 aconst = 0;
+  if (T.stest) {
+    if (T.sop_pass == 1 || T.sop_pass == 2) {
+      amode = kConst;
+      aconst = static_cast<u32>(T.sop_pass == 1 ? 0 : T.sref);
+    } else if (T.sop_pass >= 3 && T.sop_pass <= 5) {
+      amode = kOp;
+    }
+  }
+  const bool plain = !T.tex || (T.tfunc == 3 && !T.tdouble);  // the colour is the vertex colour or the texel as it is
+  const bool tests = T.atest || T.ctest;
+  u32 col[512];  // 0x00bbggrr of every pixel
+  u8 alp[512];   // its alpha (for blending)
+  u32 keep[512];  // bit 0 set: the pixel is written
+  const u32* c = col;
+  const u32 flat = static_cast<u32>(r) | static_cast<u32>(g) << 8 | static_cast<u32>(b) << 16;
+  if (!tests && plain && !T.blend) {
+    if (T.tex) c = texels;
+    else for (int i = 0; i < n; i++) col[i] = flat;
+  } else {
+    for (int i = 0; i < n; i++) {
+      int cr = r, cg = g, cb = b, ca = a;
+      if (T.tex) tex_func(T, cr, cg, cb, ca, texels[i]);
+      u32 write = 1;
+      if (T.atest && !cmp(T.afunc, ca & T.amask, T.aref)) write = 0;
+      if (T.ctest) {
+        const u32 src_rgb = static_cast<u32>(cr) | static_cast<u32>(cg) << 8 | static_cast<u32>(cb) << 16;
+        const bool ceq = ((src_rgb ^ T.cref) & T.cmask) == 0;
+        if (T.cfunc == 0 || (T.cfunc == 2 && !ceq) || (T.cfunc == 3 && ceq)) write = 0;
+      }
+      col[i] = static_cast<u32>(cr) | static_cast<u32>(cg) << 8 | static_cast<u32>(cb) << 16;
+      alp[i] = static_cast<u8>(ca);
+      keep[i] = write;
+    }
+  }
+  const bool all = !tests;
+  if (T.fmt == 3) {
+    u8* fp = T.fb + pos * 4;
+    if (T.wmask == 0 && amode != kOp && !T.blend) {
+      const u32 amask = amode == kConst ? 0u : 0xff000000u;  // alpha bits taken from the old pixel
+      const u32 aset = aconst << 24;
+      if (all) {
+        for (int i = 0; i < n; i++, fp += 4) detail::store<u32>(fp, (c[i] & 0x00ffffffu) | aset | (detail::load<u32>(fp) & amask));
+      } else {
+        for (int i = 0; i < n; i++, fp += 4)
+          if (keep[i]) detail::store<u32>(fp, (c[i] & 0x00ffffffu) | aset | (detail::load<u32>(fp) & amask));
+      }
+      return;
+    }
+    for (int i = 0; i < n; i++, fp += 4) {
+      if (!all && !keep[i]) continue;
+      const u32 old = detail::load<u32>(fp);
+      u32 rgb = c[i] & 0x00ffffffu;
+      if (T.blend) {
+        const int src[4] = {static_cast<int>(c[i] & 255), static_cast<int>((c[i] >> 8) & 255), static_cast<int>((c[i] >> 16) & 255), alp[i]};
+        int res[4];
+        blend_px(T, src, old, res);
+        rgb = static_cast<u32>(res[0]) | static_cast<u32>(res[1]) << 8 | static_cast<u32>(res[2]) << 16;
+      }
+      const u32 st = amode == kOp ? static_cast<u32>(stencil_op(T.sop_pass, static_cast<int>(old >> 24), T.sref, T.fmt)) : amode == kConst ? aconst : old >> 24;
+      detail::store<u32>(fp, (old & T.wmask) | ((rgb | st << 24) & ~T.wmask));
+    }
+    return;
+  }
+  // 16-bit buffers. pack16(unpack16(v)) is v, so the old pixel needs no round trip: the new one is the packed colour, the alpha bits as the stencil
+  // operation leaves them, and the write mask puts back the bits it protects.
+  u8* fp = T.fb + pos * 2;
+  auto run16 = [&](auto fmt_tag) {
+    constexpr int F = decltype(fmt_tag)::value;
+    const u32 amask16 = F == 1 ? 0x8000u : F == 2 ? 0xf000u : 0u;
+    for (int i = 0; i < n; i++, fp += 2) {
+      if (!all && !keep[i]) continue;
+      const u32 o16 = detail::load<u16>(fp);
+      u32 rgb = c[i];
+      if (T.blend) {
+        const int src[4] = {static_cast<int>(c[i] & 255), static_cast<int>((c[i] >> 8) & 255), static_cast<int>((c[i] >> 16) & 255), alp[i]};
+        int res[4];
+        blend_px(T, src, unpack16(o16, F), res);
+        rgb = static_cast<u32>(res[0]) | static_cast<u32>(res[1]) << 8 | static_cast<u32>(res[2]) << 16;
+      }
+      u32 n16 = pack_rgb<F>(rgb);
+      if (amode == kKeep) {
+        n16 |= o16 & amask16;
+      } else if (amode == kConst) {
+        n16 |= alpha_bits<F>(aconst);
+      } else {
+        const int stencil = F == 1 ? ((o16 & 0x8000u) ? 255 : 0) : F == 2 ? static_cast<int>(o16 >> 12) * 17 : 0;
+        n16 |= alpha_bits<F>(static_cast<u32>(stencil_op(T.sop_pass, stencil, T.sref, F)));
+      }
+      detail::store<u16>(fp, static_cast<u16>((o16 & T.pm16) | (n16 & ~T.pm16)));
+    }
+  };
+  if (T.fmt == 0) run16(std::integral_constant<int, 0>());
+  else if (T.fmt == 1) run16(std::integral_constant<int, 1>());
+  else run16(std::integral_constant<int, 2>());
+}
+
+// The pixel pipeline after the texture sample: texture function, specular colour, fog, tests, blending, logic op, write. r, g, b, a are the vertex colour
+// in 0..255, `tx` the texel (when texturing), `sc` the secondary colour (nullptr: none), `fogf` the 8 bit fog factor (when fogging).
+PSPRT_FORCE_INLINE void Ge::shade(const Target& T, int x, int y, float z, int r, int g, int b, int a, u32 tx, const int* sc, int fogf) const {
+  const size_t bpp = T.fmt == 3 ? 4 : 2;
+  u8* fp = T.fb + (static_cast<size_t>(y) * static_cast<size_t>(T.fb_stride) + static_cast<size_t>(x)) * bpp;
   const u32 old = T.fmt == 3 ? detail::load<u32>(fp) : unpack16(detail::load<u16>(fp), T.fmt);
   auto store = [&](u32 c) {
     // Colour/alpha write masks (a set bit keeps the old value).
-    const u32 mask = (reg_[0xe8] & 0x00ffffffu) | (reg_[0xe9] & 0xff) << 24;
-    if (T.fmt == 3) {
-      detail::store<u32>(fp, (old & mask) | (c & ~mask));
-    } else {
-      const u32 pm = pack16(mask, T.fmt), po = pack16(old, T.fmt), pc = pack16(c, T.fmt);
-      detail::store<u16>(fp, static_cast<u16>((po & pm) | (pc & ~pm)));
-    }
+    if (T.fmt == 3) detail::store<u32>(fp, (old & T.wmask) | (c & ~T.wmask));
+    else detail::store<u16>(fp, static_cast<u16>((pack16(old, T.fmt) & T.pm16) | (pack16(c, T.fmt) & ~T.pm16)));
   };
 
-  if (T.clear) {
-    u32 n = old;
-    if (T.clear_color) n = (n & 0xff000000u) | rgba(r, g, b, 0);
-    if (T.clear_alpha) n = (n & 0x00ffffffu) | static_cast<u32>(a) << 24;
-    if (T.clear_color || T.clear_alpha) store(n);
-    if (T.clear_depth) detail::store<u16>(T.zb + (static_cast<size_t>(y) * static_cast<size_t>(T.z_stride) + static_cast<size_t>(x)) * 2, static_cast<u16>(z));
-    return;
-  }
-
-  if (T.tex) {
-    const float ii = T.through ? 1.0f : 1.0f / iw;
-    const u32 tx = T.through ? tex_sample(u, v) : tex_sample(u * ii * static_cast<float>(tex_.w), v * ii * static_cast<float>(tex_.h));
-    const int tr = tx & 255, tg = (tx >> 8) & 255, tb = (tx >> 16) & 255, ta = tx >> 24;
-    const int er = reg_[0xca] & 255, eg = (reg_[0xca] >> 8) & 255, eb = (reg_[0xca] >> 16) & 255;
-    int nr, ng, nb, na = T.talpha ? mul255(ta, a) : a;
-    switch (T.tfunc) {
-      case 0: nr = mul255(tr, r); ng = mul255(tg, g); nb = mul255(tb, b); break;
-      case 1:
-        if (T.talpha) {
-          nr = mul255(tr, ta) + mul255(r, 255 - ta);
-          ng = mul255(tg, ta) + mul255(g, 255 - ta);
-          nb = mul255(tb, ta) + mul255(b, 255 - ta);
-        } else {
-          nr = tr; ng = tg; nb = tb;
-        }
-        na = a;
-        break;
-      case 2: nr = mul255(r, 255 - tr) + mul255(er, tr); ng = mul255(g, 255 - tg) + mul255(eg, tg); nb = mul255(b, 255 - tb) + mul255(eb, tb); break;
-      case 3: nr = tr; ng = tg; nb = tb; na = T.talpha ? ta : a; break;
-      default: nr = std::min(r + tr, 255); ng = std::min(g + tg, 255); nb = std::min(b + tb, 255); break;
-    }
-    if (T.tdouble) {
-      nr = std::min(nr * 2, 255);
-      ng = std::min(ng * 2, 255);
-      nb = std::min(nb * 2, 255);
-    }
-    r = nr; g = ng; b = nb; a = na;
-  }
+  if (T.tex) tex_func(T, r, g, b, a, tx);
 
   if (sc) {
-    r = std::min(r + static_cast<int>(sc[0] + 0.5f), 255);
-    g = std::min(g + static_cast<int>(sc[1] + 0.5f), 255);
-    b = std::min(b + static_cast<int>(sc[2] + 0.5f), 255);
+    r = std::min(r + sc[0], 255);
+    g = std::min(g + sc[1], 255);
+    b = std::min(b + sc[2], 255);
   }
 
   if (T.fog) {
-    const int fr = reg_[0xcf] & 255, fg = (reg_[0xcf] >> 8) & 255, fb = (reg_[0xcf] >> 16) & 255;
     // The hardware's 8 bit fog factor (floor of 256 times the 0..1 factor, at most 255) and its rounding, which always goes up.
-    const int f = clampi(static_cast<int>(fog * 256.0f), 0, 255);
-    r = (r * f + fr * (255 - f) + 255) / 256;
-    g = (g * f + fg * (255 - f) + 255) / 256;
-    b = (b * f + fb * (255 - f) + 255) / 256;
+    r = (r * fogf + T.fogc[0] * (255 - fogf) + 255) / 256;
+    g = (g * fogf + T.fogc[1] * (255 - fogf) + 255) / 256;
+    b = (b * fogf + T.fogc[2] * (255 - fogf) + 255) / 256;
   }
 
-  if (T.atest && !cmp(reg_[0xdb] & 7, a & static_cast<int>((reg_[0xdb] >> 16) & 255), static_cast<int>((reg_[0xdb] >> 8) & 255) & static_cast<int>((reg_[0xdb] >> 16) & 255))) return;
+  if (T.atest && !cmp(T.afunc, a & T.amask, T.aref)) return;
 
-  if (reg_[0x27] & 1) {  // colour test, on the colour after the texture function
-    const u32 cmask = reg_[0xda] & 0xffffffu, cfunc = reg_[0xd8] & 3;
+  if (T.ctest) {  // colour test, on the colour after the texture function
     const u32 src_rgb = static_cast<u32>(r) | static_cast<u32>(g) << 8 | static_cast<u32>(b) << 16;
-    const bool ceq = ((src_rgb ^ reg_[0xd9]) & cmask) == 0;
-    if (cfunc == 0 || (cfunc == 2 && !ceq) || (cfunc == 3 && ceq)) return;
+    const bool ceq = ((src_rgb ^ T.cref) & T.cmask) == 0;
+    if (T.cfunc == 0 || (T.cfunc == 2 && !ceq) || (T.cfunc == 3 && ceq)) return;
   }
 
   // The alpha channel of the buffer is its stencil and is written by the stencil operations only: with the test off, the pixel keeps its alpha.
   // A 565 buffer has no stencil and compares as 0.
   int stencil = T.fmt == 0 ? 0 : static_cast<int>(old >> 24);
-  const int sref = static_cast<int>((reg_[0xdc] >> 8) & 255);
   auto write_stencil = [&](u32 op) {
-    const int ns = stencil_op(op, stencil, sref, T.fmt);
+    const int ns = stencil_op(op, stencil, T.sref, T.fmt);
     store((old & 0x00ffffffu) | static_cast<u32>(ns) << 24);
   };
   if (T.stest) {
-    const int smask = static_cast<int>((reg_[0xdc] >> 16) & 255);
-    if (!cmp(reg_[0xdc] & 7, sref & smask, stencil & smask)) {
-      write_stencil(reg_[0xdd] & 7);
+    if (!cmp(T.sfunc, T.sref & T.smask, stencil & T.smask)) {
+      write_stencil(T.sop_fail);
       return;
     }
   }
@@ -401,56 +722,23 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
   const int zi = clampi(static_cast<int>(z), 0, 65535);
   if (T.ztest) {
     zp = T.zb + (static_cast<size_t>(y) * static_cast<size_t>(T.z_stride) + static_cast<size_t>(x)) * 2;
-    if (!cmp(reg_[0xde] & 7, zi, detail::load<u16>(zp))) {
-      if (T.stest) write_stencil((reg_[0xdd] >> 8) & 7);
+    if (!cmp(T.zfunc, zi, detail::load<u16>(zp))) {
+      if (T.stest) write_stencil(T.sop_zfail);
       return;
     }
   }
-  if (T.stest) stencil = stencil_op((reg_[0xdd] >> 16) & 7, stencil, sref, T.fmt);
+  if (T.stest) stencil = stencil_op(T.sop_pass, stencil, T.sref, T.fmt);
 
   int res[4] = {r, g, b, a};
   if (T.blend) {
-    const int src[4] = {r, g, b, a}, dst[4] = {static_cast<int>(old & 255), static_cast<int>((old >> 8) & 255), static_cast<int>((old >> 16) & 255), static_cast<int>(old >> 24)};
-    const int fa[4] = {static_cast<int>(reg_[0xe0] & 255), static_cast<int>((reg_[0xe0] >> 8) & 255), static_cast<int>((reg_[0xe0] >> 16) & 255), 0};
-    const int fb2[4] = {static_cast<int>(reg_[0xe1] & 255), static_cast<int>((reg_[0xe1] >> 8) & 255), static_cast<int>((reg_[0xe1] >> 16) & 255), 0};
-    const u32 bm = reg_[0xdf];
-    // kind: 0/1 colour of the other side (and inverse), 2..9 alphas, 10 fixed.
-    auto factor = [&](u32 kind, bool is_src, int ch) {
-      const int sa = src[3], da = dst[3];
-      switch (kind) {
-        case 0: return is_src ? dst[ch] : src[ch];
-        case 1: return 255 - (is_src ? dst[ch] : src[ch]);
-        case 2: return sa;
-        case 3: return 255 - sa;
-        case 4: return da;
-        case 5: return 255 - da;
-        case 6: return std::min(2 * sa, 255);
-        case 7: return std::max(255 - 2 * sa, 0);
-        case 8: return std::min(2 * da, 255);
-        case 9: return std::max(255 - 2 * da, 0);
-        default: return is_src ? fa[ch] : fb2[ch];
-      }
-    };
-    const u32 eq = (bm >> 8) & 7;
-    for (int ch = 0; ch < 4; ch++) {
-      const int s = mul255(src[ch], factor(bm & 15, true, ch)), d = mul255(dst[ch], factor((bm >> 4) & 15, false, ch));
-      int o;
-      switch (eq) {
-        case 0: o = s + d; break;
-        case 1: o = s - d; break;
-        case 2: o = d - s; break;
-        case 3: o = std::min(src[ch], dst[ch]); break;
-        case 4: o = std::max(src[ch], dst[ch]); break;
-        default: o = std::abs(s - d); break;
-      }
-      res[ch] = clampi(o, 0, 255);
-    }
+    const int src[4] = {r, g, b, a};
+    blend_px(T, src, old, res);
   }
   u32 out = rgba(res[0], res[1], res[2], stencil);
   if (T.logic) {
     const u32 s = out, d = old;
     u32 o;
-    switch (reg_[0xe6] & 15) {
+    switch (T.lop) {
       case 0: o = 0; break;
       case 1: o = s & d; break;
       case 2: o = s & ~d; break;
@@ -472,6 +760,24 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
   }
   store(out);
   if (zp && T.zwrite) detail::store<u16>(zp, static_cast<u16>(zi));
+}
+
+// One fragment from interpolated attributes (lines and points; the triangle and rectangle loops below do the same inline).
+void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float* col, const float* sc, float fog) {
+  const Target T = t_;
+  if (x < T.sx1 || x >= T.sx2 || y < T.sy1 || y >= T.sy2) return;
+  const int r = c8(col[0]), g = c8(col[1]), b = c8(col[2]), a = c8(col[3]);
+  if (T.clear) {
+    clear_fragment(T, x, y, z, r, g, b, a);
+    return;
+  }
+  u32 tx = 0;
+  if (T.tex) {
+    const float ii = T.through ? 1.0f : 1.0f / iw;
+    tx = T.through ? sample(u, v) : sample(u * ii * static_cast<float>(tex_.w), v * ii * static_cast<float>(tex_.h));
+  }
+  const int sci[3] = {static_cast<int>(sc[0] + 0.5f), static_cast<int>(sc[1] + 0.5f), static_cast<int>(sc[2] + 0.5f)};
+  shade(T, x, y, z, r, g, b, a, tx, sci, T.fog ? clampi(static_cast<int>(fog * 256.0f), 0, 255) : 0);
 }
 
 // ---- Primitives -----------------------------------------------------------------------------------------------------------------------
@@ -515,20 +821,59 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
   auto tl = [](const Vtx& p, const Vtx& q) { return (p.y == q.y && q.x > p.x) || q.y < p.y; };
   const bool t0 = tl(b, c), t1 = tl(c, a), t2 = tl(a, b);
   const float inv = 1.0f / area;
+  const Target T = t_;  // a copy of its own: the stores into the frame buffer cannot change it, so the compiler keeps its fields in registers
+  const bool has_sc = a.sc[0] != 0 || a.sc[1] != 0 || a.sc[2] != 0 || b.sc[0] != 0 || b.sc[1] != 0 || b.sc[2] != 0 || c.sc[0] != 0 || c.sc[1] != 0 || c.sc[2] != 0;
+  // edge(ax, ay, bx, by, px, py) = (bx - ax) * (py - ay) - (px - ax) * (by - ay): the parts that do not depend on the pixel
+  const float d0x = c.x - b.x, d0y = c.y - b.y, d1x = a.x - c.x, d1y = a.y - c.y, d2x = b.x - a.x, d2y = b.y - a.y;
+  const float tw = static_cast<float>(tex_.w), th = static_cast<float>(tex_.h);
+  // Vertex colours that are equal whole numbers give that number at every pixel (the interpolation error is far below the rounding step).
+  auto whole = [](float f) { return f >= 0.0f && f <= 255.0f && f == std::floor(f); };
+  bool flat_colour = true;
+  for (int i = 0; i < 4; i++) flat_colour = flat_colour && a.c[i] == b.c[i] && b.c[i] == c.c[i] && whole(a.c[i]);
+  const int cr = c8(a.c[0]), cg = c8(a.c[1]), cb = c8(a.c[2]), ca = c8(a.c[3]);
+  const bool need_z = T.ztest || T.clear_depth;
+  u64 inside = 0;
   for (int y = miny; y <= maxy; y++) {
     const float py = static_cast<float>(y) + 0.5f;
+    const float r0 = d0x * (py - b.y), r1 = d1x * (py - c.y), r2 = d2x * (py - a.y);
     for (int x = minx; x <= maxx; x++) {
       const float px = static_cast<float>(x) + 0.5f;
-      const float e0 = edge(b.x, b.y, c.x, c.y, px, py), e1 = edge(c.x, c.y, a.x, a.y, px, py), e2 = edge(a.x, a.y, b.x, b.y, px, py);
+      const float e0 = r0 - (px - b.x) * d0y, e1 = r1 - (px - c.x) * d1y, e2 = r2 - (px - a.x) * d2y;
       if (!(e0 > 0 || (e0 == 0 && t0)) || !(e1 > 0 || (e1 == 0 && t1)) || !(e2 > 0 || (e2 == 0 && t2))) continue;
       const float l0 = e0 * inv, l1 = e1 * inv, l2 = e2 * inv;
-      float col[4], sc[3];
-      for (int i = 0; i < 4; i++) col[i] = l0 * a.c[i] + l1 * b.c[i] + l2 * c.c[i];
-      for (int i = 0; i < 3; i++) sc[i] = l0 * a.sc[i] + l1 * b.sc[i] + l2 * c.sc[i];
-      fragment(x, y, l0 * a.z + l1 * b.z + l2 * c.z, l0 * a.iw + l1 * b.iw + l2 * c.iw, l0 * a.u + l1 * b.u + l2 * c.u, l0 * a.v + l1 * b.v + l2 * c.v, col, sc,
-               l0 * a.fog + l1 * b.fog + l2 * c.fog);
+      ++inside;
+      int r = cr, g = cg, bl = cb, al = ca;
+      if (!flat_colour) {
+        r = c8(l0 * a.c[0] + l1 * b.c[0] + l2 * c.c[0]);
+        g = c8(l0 * a.c[1] + l1 * b.c[1] + l2 * c.c[1]);
+        bl = c8(l0 * a.c[2] + l1 * b.c[2] + l2 * c.c[2]);
+        al = c8(l0 * a.c[3] + l1 * b.c[3] + l2 * c.c[3]);
+      }
+      const float z = need_z ? l0 * a.z + l1 * b.z + l2 * c.z : 0.0f;
+      if (T.clear) {
+        clear_fragment(T, x, y, z, r, g, bl, al);
+        continue;
+      }
+      u32 tx = 0;
+      if (T.tex) {
+        const float u = l0 * a.u + l1 * b.u + l2 * c.u, v = l0 * a.v + l1 * b.v + l2 * c.v;
+        if (T.through) {
+          tx = sample(u, v);
+        } else {
+          const float ii = 1.0f / (l0 * a.iw + l1 * b.iw + l2 * c.iw);
+          tx = sample(u * ii * tw, v * ii * th);
+        }
+      }
+      int sci[3] = {0, 0, 0};
+      if (has_sc)
+        for (int i = 0; i < 3; i++) sci[i] = static_cast<int>((l0 * a.sc[i] + l1 * b.sc[i] + l2 * c.sc[i]) + 0.5f);
+      const int fogf = T.fog ? clampi(static_cast<int>((l0 * a.fog + l1 * b.fog + l2 * c.fog) * 256.0f), 0, 255) : 0;
+      shade(T, x, y, z, r, g, bl, al, tx, has_sc ? sci : nullptr, fogf);
     }
   }
+  triangle_pixels += inside;
+  if (T.tex) textured_pixels += inside;
+  if (T.blend) blended_pixels += inside;
 }
 
 void Ge::rect(const Vtx& a, const Vtx& b) {
@@ -542,11 +887,61 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
   const float au = through ? a.u : a.u / a.iw, av = through ? a.v : a.v / a.iw, bu = through ? b.u : b.u / b.iw, bv = through ? b.v : b.v / b.iw;
   const float du = (bu - au) / (b.x - a.x), dv = (bv - av) / (b.y - a.y);
   if (t_.tex) set_lod(std::max(std::fabs(du) * (through ? 1.0f : static_cast<float>(tex_.w)), std::fabs(dv) * (through ? 1.0f : static_cast<float>(tex_.h))));
+  if (ix0 >= ix1 || iy0 >= iy1) return;
+  const Target T = t_;
+  const u64 covered = static_cast<u64>(ix1 - ix0) * static_cast<u64>(iy1 - iy0);
+  sprite_pixels += covered;
+  if (T.tex) textured_pixels += covered;
+  if (T.blend) blended_pixels += covered;
+  // Everything but the texel is the same for every pixel of the rectangle: the vertex colour, secondary colour, fog factor and depth.
+  const int r = c8(b.c[0]), g = c8(b.c[1]), bl = c8(b.c[2]), al = c8(b.c[3]);
+  const int sci[3] = {static_cast<int>(b.sc[0] + 0.5f), static_cast<int>(b.sc[1] + 0.5f), static_cast<int>(b.sc[2] + 0.5f)};
+  const bool has_sc = sci[0] != 0 || sci[1] != 0 || sci[2] != 0;
+  const int fogf = T.fog ? clampi(static_cast<int>(b.fog * 256.0f), 0, 255) : 0;
+  const float tw = static_cast<float>(tex_.w), th = static_cast<float>(tex_.h);
+  if (T.clear) {
+    for (int y = iy0; y < iy1; y++) clear_row(T, y, ix0, ix1, b.z, r, g, bl, al);
+    return;
+  }
+  // Unscaled 2D sprites (one texel per pixel, a position and a texture origin on half pixels, so that every step of the coordinate arithmetic is exact) take
+  // the texel of pixel x+1 from pixel x plus one: whole runs of a row are decoded at once.
+  const Plan& P = plan_;
+  const auto half_step = [](float f) { return std::fabs(f) < 1e6f && f * 2.0f == std::floor(f * 2.0f); };
+  const bool run_ok = T.tex && through && P.l1 < 0 && !P.lin0 && P.l0 == 0 && du == 1.0f && half_step(a.x) && half_step(au) && tex_.fmt < 8;
+  constexpr int kRun = 512;
+  u32 trow[kRun];
+  const bool simple = !T.ztest && !T.fog && !T.logic && !has_sc && (!T.stest || T.sfunc == 1);
+  const TexLevel& L0 = tex_.levels[P.l0];
+  int tx0 = 0;
+  if (run_ok) tx0 = floor_i((au + (static_cast<float>(ix0) + 0.5f - a.x) * du) * P.ru0);
   for (int y = iy0; y < iy1; y++) {
     const float v = av + (static_cast<float>(y) + 0.5f - a.y) * dv;
-    for (int x = ix0; x < ix1; x++) {
-      const float u = au + (static_cast<float>(x) + 0.5f - a.x) * du;
-      fragment(x, y, b.z, 1.0f, u, v, b.c, b.sc, b.fog);
+    const float vv = through ? v : (v * 1.0f) * th;
+    int ty = 0;
+    if (T.tex && P.l1 < 0 && !P.lin0) {
+      const int yy = floor_i(vv * P.rv0);
+      ty = tex_.clamp_v ? clampi(yy, 0, L0.h - 1) : (yy & (L0.h - 1));
+    }
+    for (int xs = ix0; xs < ix1; xs += kRun) {
+      const int n = std::min(kRun, ix1 - xs);
+      bool have_run = false;
+      if (run_ok) {
+        const int t0 = tx0 + (xs - ix0);
+        if (t0 >= 0 && t0 + n <= L0.w) {
+          decode_run(L0, t0, ty, n, trow);
+          have_run = true;
+        }
+      }
+      if (!have_run && T.tex) {
+        for (int i = 0; i < n; i++) {
+          const float u = au + (static_cast<float>(xs + i) + 0.5f - a.x) * du;
+          trow[i] = sample(through ? u : (u * 1.0f) * tw, vv);
+        }
+        have_run = true;
+      }
+      if (simple) composite_simple(T, y, xs, n, trow, r, g, bl, al);
+      else
+        for (int i = 0; i < n; i++) shade(T, xs + i, y, b.z, r, g, bl, al, T.tex ? trow[i] : 0u, has_sc ? sci : nullptr, fogf);
     }
   }
 }
