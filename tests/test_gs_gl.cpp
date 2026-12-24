@@ -585,6 +585,108 @@ struct Window {
   u32 at(int x, int y) const { return shown[static_cast<std::size_t>(h - 1 - y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)]; }
 };
 
+
+// Bytes of local memory [lo, hi) that differ between the reference and the host backend.
+u64 differing_bytes(Rig& r, u32 lo, u32 hi) {
+  const std::uint8_t* a = r.sw.vram_view();
+  const std::uint8_t* b = r.gl.vram_view();
+  u64 n = 0;
+  for (u32 i = lo; i < hi; ++i) n += a[i] != b[i];
+  return n;
+}
+
+// Sprite of a flat colour with z, in whatever state the test registers are in.
+void sprite(Rig& r, double x0, double y0, double x1, double y1, u32 rgba_bits, u32 z) {
+  r.prim(6, 0);
+  r.rgba(rgba_bits & 0xFF, (rgba_bits >> 8) & 0xFF, (rgba_bits >> 16) & 0xFF, rgba_bits >> 24);
+  r.xyz(x0, y0, z);
+  r.xyz(x1, y1, z);
+}
+
+// The title's frame buffer (512 x 480, CT32) lies over the first pages of its Z16S buffer: eight pages are colour in one primitive and
+// depth in the next. The host keeps them in its memory texture, packed from one surface and made into the other without a CPU round trip;
+// local memory must come out the same as the reference's, byte for byte.
+void frame_and_depth_share_pages() {
+  Rig r;
+  if (!r.ok) return;
+  r.frame(0, 8, 0);
+  r.zbuf(112, 0xA, false);  // Z16S from page 112: the last row of the frame's pages (rows 448..479)
+  r.reg(0x18, 0);
+  r.scissor(0, 511, 0, 479);
+  r.reg(0x4A, 0);
+  r.reg(0x45, 0);
+  r.reg(0x46, 1);
+  r.reg(0x47, 1ull << 16 | 1ull << 17);  // ZTE, ALWAYS
+  sprite(r, 0, 0, 512, 448, 0xFF203040, 0x1000);
+  r.zbuf(112, 0xA, true);  // colour only: rows 448..479 are the first Z pages
+  sprite(r, 0, 448, 512, 480, 0xFF8040C0, 0);
+  sprite(r, 100, 450, 300, 470, 0xFF10F020, 0);
+  r.zbuf(112, 0xA, false);
+  r.reg(0x47, 1ull << 16 | 2ull << 17);  // GEQUAL: reads Z that the colour primitives overwrote
+  for (int i = 0; i < 6; ++i) sprite(r, 20 + i * 70, 4 + i * 5, 120 + i * 70, 50 + i * 3, 0xFF000000u | (0x30u * (i + 1)) | (0x20u * i << 8), 0x1000 + i * 0x200);
+  r.zbuf(112, 0xA, true);
+  r.reg(0x47, 1ull << 16 | 1ull << 17);
+  sprite(r, 0, 440, 512, 480, 0xFFC0C0C0, 0);  // colour again over the pages the depth test just wrote
+  const Diff d = compare(r, 0, 0, 8, 512, 480);
+  CHECK(d.worst == 0, "shared pages, colour: %.5f equal, worst %d", d.eq, d.worst);
+  const u64 bad = differing_bytes(r, 0, (112 + 64) * 8192);
+  CHECK(bad == 0, "shared pages: %llu bytes of local memory differ", static_cast<unsigned long long>(bad));
+  if (std::getenv("GL_TEST_VERBOSE")) std::printf("%s\n", r.gl.backend()->stats().c_str());
+}
+
+// A primitive that samples the frame it draws into: the left half of the frame is the texture of a sprite on its right half.
+void texture_is_the_frame_being_drawn() {
+  Rig r;
+  if (!r.ok) return;
+  setup(r);
+  r.frame(0, 8, 0);
+  r.scissor(0, 511, 0, 255);
+  clear(r, 0xFF000000, 512, 256);
+  for (int i = 0; i < 4; ++i) sprite(r, i * 64, 0, i * 64 + 64, 256, 0xFF000000u | (60u * (i + 1)) | (40u * i << 8) | (200u - 50u * i) << 16, 0);
+  sprite(r, 30, 30, 100, 90, 0xFFFFFFFF, 0);
+  r.reg(0x06, 0ull | (8ull << 14) | (0ull << 20) | (9ull << 26) | (8ull << 30) | (1ull << 34));  // the frame itself: 512 x 256 CT32 at 0
+  r.reg(0x14, 0);
+  r.prim(6, TME | FST);
+  r.rgba(128, 128, 128, 128);
+  r.uv(0, 0); r.xyz(256, 0);
+  r.uv(256, 256); r.xyz(512, 256);
+  r.prim(6, TME | FST);  // and again from a part the first copy did not touch
+  r.rgba(128, 128, 128, 128);
+  r.uv(20, 20); r.xyz(300, 40);
+  r.uv(80, 100); r.xyz(360, 120);
+  const Diff d = compare(r, 0, 0, 8, 512, 256);
+  CHECK(d.worst == 0, "texture is the frame: %.5f equal, worst %d", d.eq, d.worst);
+  if (std::getenv("GL_TEST_VERBOSE")) std::printf("%s\n", r.gl.backend()->stats().c_str());
+}
+
+// Pixels sent by a transfer to the frame and to the Z buffer are what the next primitives draw over and depth test against.
+void uploads_to_surfaces(int zpsm_reg, int z_xfer_psm) {
+  Rig r;
+  if (!r.ok) return;
+  r.frame(0, 8, 0);
+  r.zbuf(112, zpsm_reg, false);
+  r.reg(0x18, 0);
+  r.scissor(0, 511, 0, 255);
+  r.reg(0x4A, 0);
+  r.reg(0x45, 0);
+  r.reg(0x46, 1);
+  r.reg(0x47, 1ull << 16 | 1ull << 17);
+  sprite(r, 0, 0, 512, 256, 0xFF404040, 0x8000);  // the surfaces exist before the transfers
+  std::mt19937 rng(5);
+  std::vector<u32> px(256 * 128);
+  for (u32& v : px) v = rng() | 0x80000000u;
+  r.upload(px, 0, 0, 8, 256, 128);  // CT32 into the frame
+  std::vector<u32> zpx(512 * 128);
+  for (u32& v : zpx) v = rng() & 0xC0F0C0F0u;
+  r.upload(zpx, z_xfer_psm, 112, 8, z_xfer_psm == 0x3A || z_xfer_psm == 0x32 ? 512 : 256, 128);  // raw words into the depth pages
+  r.reg(0x47, 1ull << 16 | 2ull << 17);
+  for (int i = 0; i < 5; ++i) sprite(r, 10 + i * 90, 10 + i * 20, 100 + i * 90, 90 + i * 20, 0xFF000000u | (0x40u * i) | (0x30u * i << 16), 0x4000 + i * 0x3000);
+  const Diff d = compare(r, 0, 0, 8, 512, 256);
+  CHECK(d.worst == 0, "uploads to surfaces: %.5f equal, worst %d (z psm %02x)", d.eq, d.worst, z_xfer_psm);
+  const u64 bad = differing_bytes(r, 0, (112 + 64) * 8192);
+  CHECK(bad == 0, "uploads to surfaces: %llu bytes of local memory differ (z psm %02x)", static_cast<unsigned long long>(bad), z_xfer_psm);
+}
+
 void priv(Rig& r, u32 offset, u64 v) {
   r.sw.priv_write(offset, v);
   r.gl.priv_write(offset, v);
@@ -753,6 +855,10 @@ int main() {
   random_scenes(false, false, true, false, 0.01);
   random_scenes(true, true, true, false, 0.03);
   texels_from_surfaces();
+  frame_and_depth_share_pages();
+  texture_is_the_frame_being_drawn();
+  uploads_to_surfaces(0xA, 0x3A);
+  uploads_to_surfaces(0x2, 0x32);
   present_single_circuit();
   present_blended_circuits();
   present_from_memory_and_stale_pages();

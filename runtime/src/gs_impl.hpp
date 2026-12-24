@@ -139,6 +139,7 @@ struct Gs::Impl {
   bool track_buffers = false;
   std::vector<BufUse> buffers;
   void note_buffer(const Draw& d);
+  int last_row(const Draw& d, int n) const;
   u64 xr_lo = 0, xr_hi = 0;  // bytes of local memory the transfer in progress covers
   bool xr_read = false;       // read_memory was called for them
   u64 state_ver = 0;   // counts writes to registers a primitive captures; equal versions and PRIM attributes give equal Draws

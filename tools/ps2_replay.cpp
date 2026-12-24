@@ -8,7 +8,9 @@
 //       counts, the wall time and a hash of all results; exit status 1 when a run differs.
 //   ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--times N]
 //       restores the snapshot and runs the ops; prints a hash of local memory every OPS ops and at the end, and the wall time. With
-//       --compare the host backend draws beside the chosen one and the buffers drawn into are compared at the end.
+//       --compare the host backend draws beside the chosen one and the buffers drawn into are compared at the end. With
+//       --dump PREFIX PSM BP BW W H the picture of that buffer (and, with --compare, the shadow's) is written to PREFIX.main.png
+//       (PREFIX.shadow.png). --ops N stops after N ops, --trace FROM TO prints those ops.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +21,7 @@
 #include <vector>
 
 #include "ps2rt/gs.hpp"
+#include "ps2rt/png.hpp"
 #include "ps2rt/replay.hpp"
 #include "ref_vu1.hpp"
 #include "vu1.hpp"
@@ -106,7 +109,13 @@ int do_vu1(const std::string& file, const std::string& engine, std::uint64_t lim
   return run_vu1<vu1::Core>(file, limit, times);
 }
 
-int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int times, const std::string& backend, bool compare, std::size_t chunk) {
+struct DumpReq {
+  std::string prefix;
+  int psm = 0;
+  std::uint32_t bp = 0, bw = 0, w = 0, h = 0;
+};
+
+int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int times, const std::string& backend, bool compare, std::size_t chunk, const DumpReq& dump, std::uint64_t stop_ops, std::uint64_t trace_lo, std::uint64_t trace_hi, const std::string& raw_dump) {
   for (int pass = 0; pass < times; ++pass) {
     replay::GsReader rd(file);
     std::vector<std::uint8_t> vram, state;
@@ -141,11 +150,21 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
     std::vector<Gs::Op> ops;
     std::uint64_t n = 0, next = hash_every;
     const double t0 = now();
-    while (rd.ops(ops)) {
+    while ((!stop_ops || n < stop_ops) && rd.ops(ops)) {
       std::size_t i = 0;
       while (i < ops.size()) {
         std::size_t take = std::min<std::size_t>(ops.size() - i, chunk);
+        if (stop_ops && n + take > stop_ops) take = static_cast<std::size_t>(stop_ops - n);
+        if (take == 0) break;
         if (hash_every && n + take > next) take = static_cast<std::size_t>(next - n);
+        if (trace_lo < trace_hi)
+          for (std::size_t k = 0; k < take; ++k) {
+            const std::uint64_t at = n + k;
+            if (at >= trace_lo && at < trace_hi) {
+              const Gs::Op& o = ops[i + k];
+              std::printf("op %llu: kind %d reg %02x a %016llx b %016llx\n", static_cast<unsigned long long>(at), o.kind, o.reg, static_cast<unsigned long long>(o.a), static_cast<unsigned long long>(o.b));
+            }
+          }
         gs.execute(ops.data() + i, take);
         i += take;
         n += take;
@@ -161,6 +180,21 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
     std::printf("gs: %llu ops, vram %016llx, %.3f s\n", static_cast<unsigned long long>(n), static_cast<unsigned long long>(h), t);
     std::fputs(gs.stats().c_str(), stdout);
     if (compare) std::fputs(gs.compare_shadow().c_str(), stdout);
+    if (!raw_dump.empty()) {
+      if (FILE* f = std::fopen(raw_dump.c_str(), "wb")) {
+        std::fwrite(gs.vram_view(), 1, Gs::kVramSize, f);
+        std::fclose(f);
+      }
+    }
+    if (!dump.prefix.empty()) {
+      std::vector<std::uint32_t> rgba;
+      gs.read_image(dump.psm, dump.bp, dump.bw, 0, 0, dump.w, dump.h, rgba);
+      write_png(dump.prefix + ".main.png", static_cast<int>(dump.w), static_cast<int>(dump.h), rgba);
+      if (compare) {
+        shadow.read_image(dump.psm, dump.bp, dump.bw, 0, 0, dump.w, dump.h, rgba);
+        write_png(dump.prefix + ".shadow.png", static_cast<int>(dump.w), static_cast<int>(dump.h), rgba);
+      }
+    }
   }
   return 0;
 }
@@ -170,7 +204,7 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
 int main(int argc, char** argv) {
   if (argc < 3) {
     std::fputs("usage: ps2-replay vu1 FILE [--engine fast|interp|ref] [--sse2] [--limit N] [--times N]\n"
-               "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--chunk OPS] [--times N]\n", stderr);
+               "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--dump PREFIX PSM BP BW W H] [--ops N] [--trace FROM TO] [--dump-vram FILE] [--chunk OPS] [--times N]\n", stderr);
     return 2;
   }
   const std::string mode = argv[1], file = argv[2];
@@ -178,6 +212,9 @@ int main(int argc, char** argv) {
   std::uint64_t limit = 0, hash_every = 0;
   int times = 1, threads = -1;
   bool compare = false;
+  DumpReq dump;
+  std::uint64_t stop_ops = 0, trace_lo = 0, trace_hi = 0;
+  std::string raw_dump;
   std::size_t chunk = ~static_cast<std::size_t>(0);
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
@@ -187,6 +224,17 @@ int main(int argc, char** argv) {
     else if (a == "--hash-every" && i + 1 < argc) hash_every = std::strtoull(argv[++i], nullptr, 0);
     else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
     else if (a == "--compare") compare = true;
+    else if (a == "--trace" && i + 2 < argc) { trace_lo = std::strtoull(argv[i + 1], nullptr, 0); trace_hi = std::strtoull(argv[i + 2], nullptr, 0); i += 2; }
+    else if (a == "--dump-vram" && i + 1 < argc) raw_dump = argv[++i];
+    else if (a == "--ops" && i + 1 < argc) stop_ops = std::strtoull(argv[++i], nullptr, 0);
+    else if (a == "--dump" && i + 5 < argc) {
+      dump.prefix = argv[++i];
+      dump.psm = std::atoi(argv[++i]);
+      dump.bp = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      dump.bw = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      dump.w = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+      dump.h = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+    }
     else if (a == "--sse2") vu1::force_sse2(true);
     else if (a == "--chunk" && i + 1 < argc) chunk = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 0));
     else if (a == "--times" && i + 1 < argc) times = std::atoi(argv[++i]);
@@ -195,7 +243,7 @@ int main(int argc, char** argv) {
   if (mode == "vu1") return do_vu1(file, engine, limit, times);
   if (mode == "gs") {
     if (backend != "software" && backend != "gl") { std::fprintf(stderr, "backend is software or gl\n"); return 2; }
-    return do_gs(file, hash_every, threads, times, backend, compare, chunk);
+    return do_gs(file, hash_every, threads, times, backend, compare, chunk, dump, stop_ops, trace_lo, trace_hi, raw_dump);
   }
   std::fputs("mode is vu1 or gs\n", stderr);
   return 2;
