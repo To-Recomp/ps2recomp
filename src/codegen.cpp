@@ -506,7 +506,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--vu-engine fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -584,6 +584,12 @@ int main(int argc, char** argv) {
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
     else if (a == "--gs-sync") gs_sync = true;
+    else if (a == "--vu-engine" && i + 1 < argc) {  // fast (block engine, the default) or interp (the pair interpreter, the reference): same machine either way
+      if (!ps2rt::set_vu1_engine(argv[++i])) {
+        std::fprintf(stderr, "--vu-engine is fast or interp\n");
+        return 2;
+      }
+    }
     else if (a == "--vu-sync") vu_sync = true;  // the VU1 runs on the thread that feeds the VIF (the reference; the default is a thread of its own)
     else if (a == "--gs" && i + 1 < argc) gs_kind = argv[++i];
     else if (a == "--gs-compare") gs_compare = true;

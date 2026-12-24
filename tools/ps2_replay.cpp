@@ -2,8 +2,8 @@
 // ps2-replay: runs a capture file (see ps2rt/replay.hpp) through one implementation of the unit it was taken from and prints hashes, so
 // that two implementations (or two builds) can be compared on the same input without the game.
 //
-//   ps2-replay vu1 FILE [--engine fast|ref] [--sse2] [--limit N] [--times N]
-//       (ref: the frozen interpreter of tests/vu1_ref) every recorded microprogram run is started again from the recorded machine; the state hash after the run and the hash of
+//   ps2-replay vu1 FILE [--engine fast|interp|ref] [--sse2] [--limit N] [--times N]
+//       (fast: the block engine, interp: the pair interpreter it falls back on, ref: the frozen interpreter of tests/vu1_ref) every recorded microprogram run is started again from the recorded machine; the state hash after the run and the hash of
 //       the packets it sent are compared with the ones the capturing run recorded (they come from the interpreter). Prints the
 //       counts, the wall time and a hash of all results; exit status 1 when a run differs.
 //   ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--times N]
@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "ps2rt/gs.hpp"
@@ -43,7 +44,7 @@ double now() {
 }
 
 template <class CoreT>
-int run_vu1(const std::string& file, std::uint64_t limit, int times) {
+int run_vu1(const std::string& file, std::uint64_t limit, int times, bool skip_run = false) {
   int bad_total = 0;
   for (int pass = 0; pass < times; ++pass) {
     replay::Vu1Reader rd(file);
@@ -68,7 +69,7 @@ int run_vu1(const std::string& file, std::uint64_t limit, int times) {
       sink.h = replay::kFnvBasis;
       sink.n = 0;
       const double t0 = now();
-      core->run(rec.start);
+      if (!skip_run) core->run(rec.start);
       busy += now() - t0;
       const std::uint64_t sh = core->state_hash();
       if (sh != rec.state_hash || sink.h != rec.packet_hash || sink.n != rec.packets) {
@@ -86,6 +87,9 @@ int run_vu1(const std::string& file, std::uint64_t limit, int times) {
     std::printf("vu1: %llu runs, %llu differ from the record, results %016llx, %.3f s in the VU1, %llu VU cycles (%.2f ns each)\n", static_cast<unsigned long long>(runs),
                 static_cast<unsigned long long>(bad), static_cast<unsigned long long>(all), busy, static_cast<unsigned long long>(core->cycle),
                 core->cycle ? busy * 1e9 / static_cast<double>(core->cycle) : 0.0);
+    if constexpr (std::is_same_v<CoreT, vu1::Core>)
+      std::printf("block engine: %llu pairs in %llu blocks (%llu left early), %llu pairs by the interpreter\n", static_cast<unsigned long long>(core->stats.block_pairs),
+                  static_cast<unsigned long long>(core->stats.blocks), static_cast<unsigned long long>(core->stats.early_exits), static_cast<unsigned long long>(core->stats.interp_pairs));
     bad_total += static_cast<int>(bad);
   }
   return bad_total ? 1 : 0;
@@ -93,6 +97,12 @@ int run_vu1(const std::string& file, std::uint64_t limit, int times) {
 
 int do_vu1(const std::string& file, const std::string& engine, std::uint64_t limit, int times) {
   if (engine == "ref") return run_vu1<vu1ref::Core>(file, limit, times);
+  if (engine == "none") return run_vu1<vu1::Core>(file, limit, times, true);  // only the replay's own work (reading, hashing): subtract it from a count of instructions
+  if (engine != "fast" && engine != "interp") {
+    std::fprintf(stderr, "engine is fast, interp, ref or none\n");
+    return 2;
+  }
+  vu1::set_default_engine(engine == "interp" ? vu1::Engine::Interp : vu1::Engine::Fast);
   return run_vu1<vu1::Core>(file, limit, times);
 }
 
@@ -159,7 +169,7 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fputs("usage: ps2-replay vu1 FILE [--engine fast|ref] [--sse2] [--limit N] [--times N]\n"
+    std::fputs("usage: ps2-replay vu1 FILE [--engine fast|interp|ref] [--sse2] [--limit N] [--times N]\n"
                "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--chunk OPS] [--times N]\n", stderr);
     return 2;
   }

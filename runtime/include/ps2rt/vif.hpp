@@ -12,6 +12,11 @@
 
 namespace ps2rt {
 
+// Chooses the VU1 engine of the VIF1 units made after this call: "fast" (the block engine, ADR 0009) or "interp" (the pair interpreter, the
+// reference). False for any other name. The default is fast where the CPU has SSE2; the environment variable PS2RT_VU_ENGINE does the same
+// for programs that have no such option.
+bool set_vu1_engine(const std::string& name);
+
 // Where VU1 (XGKICK, PATH1) and VIF1 (DIRECT, PATH2) deliver GIF packets. `Gif` is adapted to it by Vif1(Memory&, Gif&); tests
 // and other consumers can supply their own. `qwords` quadwords, tags included; a packet may arrive in several calls (DIRECT).
 class GifSink {

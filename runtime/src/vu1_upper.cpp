@@ -195,6 +195,10 @@ void Core::decode(Dec& d, u64 word) {
     static const bool nofast = std::getenv("NOFAST") != nullptr;  // debugging: the scalar routines only
     d.fast = nofast ? nullptr : fast_for(static_cast<int>(k), static_cast<int>(s), dest);
     d.dropl = d.fast && !acc && fd && d.lvf == fd;
+    d.fk = static_cast<s8>(k);
+    d.fsrc = static_cast<s8>(s);
+    d.urs = static_cast<u8>(dest);
+    d.urt = static_cast<u8>(s == Src::Vec ? dest : (s >= Src::X && s <= Src::W ? 8u >> (static_cast<int>(s) - 1) : 0u));
   };
   static const Kind kBc[7] = {Kind::Add, Kind::Sub, Kind::Madd, Kind::Msub, Kind::Max, Kind::Mini, Kind::Mul};
   if (f < 0x1C) {
@@ -219,6 +223,9 @@ void Core::decode(Dec& d, u64 word) {
       static const bool nofast_special = std::getenv("NOFAST") != nullptr;
       d.fast = nofast_special ? nullptr : fast_special(idx, dest);
       if (d.fast) {
+        d.fspec = static_cast<s16>(idx);
+        d.urs = idx == 31 ? 0xE : static_cast<u8>(dest);
+        d.urt = idx == 31 ? 1 : 0;
         d.ufd = idx == 31 ? 0 : static_cast<u8>(ft);
         d.dropl = idx == 31 ? d.lfcset : (d.ufd && d.lvf == d.ufd);
       }

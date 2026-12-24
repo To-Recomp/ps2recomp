@@ -17,6 +17,12 @@
 
 namespace ps2rt {
 
+bool set_vu1_engine(const std::string& name) {
+  if (name != "fast" && name != "interp") return false;
+  vu1::set_default_engine(name == "fast" ? vu1::Engine::Fast : vu1::Engine::Interp);
+  return true;
+}
+
 Vif1::Impl::Impl(Memory& m, GifSink* s, std::unique_ptr<GifSink> own) : mem(m), owned(std::move(own)), sink(s) { vu.sink = s; }
 
 namespace {

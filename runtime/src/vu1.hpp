@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 #include "ps2rt/cpu.hpp"
 #include "ps2rt/replay.hpp"
@@ -31,6 +32,13 @@ struct Pending {  // the result of the upper instruction, committed after the lo
   float v[4] = {0, 0, 0, 0};
 };
 
+// Which engine runs the microprograms. Interp: the pair-by-pair interpreter (decoded pairs, dynamic pipeline model), the reference.
+// Fast: the block engine (vu1_block.cpp, ADR 0009): programs decoded once into basic blocks whose stalls are resolved when the block is
+// made, with the interpreter as the fallback for everything it does not take. Both leave identical machines.
+enum class Engine : u8 { Interp, Fast };
+Engine default_engine();            // Fast where the CPU has SSE2, the engine tests and --vu-engine change it
+void set_default_engine(Engine e);
+
 class Core {
 public:
   alignas(16) u8 micro[kMicroBytes] = {};
@@ -45,8 +53,15 @@ public:
   GifSink* sink = nullptr;
 
   Core();
+  Engine engine = default_engine();
+  // What the block engine did (counters for tools and tests): pairs run in blocks and by the interpreter, blocks started, blocks left before their end.
+  struct Stats { u64 block_pairs = 0, interp_pairs = 0, blocks = 0, early_exits = 0; } stats;
   // Runs from instruction index `start` until the E bit (plus its delay slot). Throws Fault after kMaxInstructions pairs.
   void run(u32 start);
+  void run_interp(u32 start);
+  void run_fast(u32 start);
+  // One pair of the interpreter (branch delay slot and E-bit state in pend / e_next); true when the program has ended.
+  bool step(int& pend, bool& e_next);
 
   // The state that survives between runs (see replay.hpp), for capture and replay, and its hash with the data memory.
   void save_regs(replay::Vu1Regs& out) const;
@@ -58,6 +73,10 @@ public:
   u64 vf_ready[32][4] = {};  // per lane: the cycle a result written to the lane can be read
   u64 vf_all[32] = {};       // per register: the latest of its lanes (the cycle of its last write plus 4): when it is past, nothing can stall
   u64 ialu_ready[16] = {};   // ILW/ILWR results: only a branch waits for them
+  bool acc_dirty = false;    // the accumulator may hold a value fpu::in changes (set by load_regs: every other writer stores results of the FMAC)
+  u32 vf_pend = 0;           // a superset of the vf registers that may not be ready yet (the block engine's entry check looks at these first)
+  u64 vf_hi = 0;             // the latest of all vf_ready (a result is ready 4 cycles after the newest write, and the clock never goes back)
+  u64 ialu_hi = 0;           // the latest of all ialu_ready
   bool q_pend = false, p_pend = false;
   float q_new = 0, p_new = 0;
   u32 q_status = 0;          // D/I status bits that arrive with Q
@@ -80,17 +99,41 @@ public:
     if (!r) return;
     for (int k = 0; k < 4; ++k) if ((mask >> (3 - k)) & 1) vf_ready[r][k] = cycle + 4;
     vf_all[r] = cycle + 4;  // the clock never goes back: this is the newest of the lanes
+    vf_hi = cycle + 4;
+    vf_pend |= 1u << r;
   }
-  void vi_backup(unsigned r);                // called before an integer op writes VI register r
+  // Called before an integer op writes VI register r: a branch right after it still reads the old value.
+  void vi_backup(unsigned r) {
+    r &= 15;
+    if (!r) return;
+    if (static_cast<int>(r) == vi_bk_reg && cycle - vi_bk_cycle < 2) {
+      vi_bk_cycle = cycle;  // a chain of writes: the branch still sees the value from before the first
+      return;
+    }
+    vi_bk_reg = static_cast<int>(r);
+    vi_bk_old = vi[r];
+    vi_bk_cycle = cycle;
+  }
   void need_branch_vi(unsigned r) { if (r && ialu_ready[r] > cycle) cycle = ialu_ready[r]; }
   u16 branch_vi(unsigned r) const { return (static_cast<int>(r) == vi_bk_reg && cycle - vi_bk_cycle < 2) ? vi_bk_old : vi[r]; }
   static unsigned lower_vf_dest(u32 raw);    // the vf register a lower instruction writes (0: none)
   void wait_p();  // WAITP and a following EFU op: released one cycle before P is visible, as PCSX2 does
   void settle_q();
-  float read_q();
-  float read_p();
+  float read_q() {
+    if (q_pend && cycle >= q_ready) settle_q();
+    return q;
+  }
+  float read_p() {
+    if (p_pend && cycle >= p_ready) { p = p_new; p_pend = false; }
+    return p;
+  }
   void flush_flags();
-  void push_flag(u32 kind, u32 a, u32 b);
+  void push_flag_slow(u32 kind, u32 a, u32 b);
+  void push_flag(u32 kind, u32 a, u32 b) {
+    if (fev_n == 16) { push_flag_slow(kind, a, b); return; }  // (the flags are applied lazily; a full queue is flushed first)
+    fev[(fev_head + fev_n) & 15] = FlagEv{cycle + 4, kind, a, b};
+    ++fev_n;
+  }
   void finish_pipes();
   void upper(u32 raw, Pending& out);
   void lower(u32 raw);
@@ -126,9 +169,17 @@ public:
     bool lfcset = false;    // FCSET: it and an upper half that sets the clip flag cannot both act
     bool dropl = false;     // a vector routine writes the vf register the lower half writes: the lower half is dropped
     u8 lvf = 0;             // the vf register the lower half writes (0: none)
+    s8 fk = -1, fsrc = -1;  // the vector routine's kind and operand form (fast_for), or
+    s16 fspec = -1;         // its index in the special group (fast_special); fast_unchecked finds the routine without the waits
+    u8 urs = 0, urt = 0;    // the vf lanes the upper half reads from fs and ft (dest layout), what a wait would be for
   };
+  // The routine of a decoded pair without the wait for the vf lanes it reads (block engine: the block's plan has the waits).
+  static FastFn fast_unchecked(const Dec& d, int clean = 0, int cm = 0);
   Dec dec[2048];
   void decode(Dec& d, u64 word);
+
+  struct BlockCache;
+  std::shared_ptr<BlockCache> blocks;  // the block engine's translations (vu1_block.cpp)
 };
 
 // The FMAC routines come in an SSE2 and an AVX2 version (vu1_fast.cpp) that give identical results; AVX2 is used when the CPU has it.

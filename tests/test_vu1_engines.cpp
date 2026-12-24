@@ -14,6 +14,7 @@ using namespace ps2rt;
 
 namespace {
 
+std::uint64_t g_block_pairs = 0, g_interp_pairs = 0, g_early = 0;  // what the block engine did over all the programs
 int g_fail = 0;
 #define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL line %d: ", __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); ++g_fail; } } while (0)
 
@@ -158,6 +159,7 @@ Prog make_program() {
   return p;
 }
 
+
 template <class C>
 void setup(C& c, const Prog& p, std::mt19937_64& g) {
   std::memset(c.micro, 0, sizeof c.micro);
@@ -186,7 +188,71 @@ void fill_state(replay::Vu1Regs& r, std::vector<std::uint8_t>& data) {
   }
 }
 
-void check_engine(const Prog& p, const replay::Vu1Regs& regs, const std::vector<std::uint8_t>& data, vu1ref::Core& ref, const Sink& s2, const std::string& e2, int seed_info, int variant);
+// A loop: a counter in vi15 (which the random lower words never touch), a body of random pairs without branches, the counter step and the
+// backward branch with a random pair in its delay slot, run 2 to 6 times; then the E bit. Blocks start at the loop head again and again, with
+// results of the last iteration still in flight: the entry checks and the carried-over pipelines.
+Prog make_loop_program() {
+  Prog p;
+  const std::uint32_t iters = 2 + r32() % 5;
+  auto pair = [](std::uint32_t hi, std::uint32_t lo) { return (static_cast<std::uint64_t>(hi) << 32) | lo; };
+  p.pairs.push_back(pair(0x000002FFu, (8u << 25) | (15u << 16) | iters));  // IADDIU vi15, vi0, iters
+  const int body = 3 + static_cast<int>(r32() % 14);
+  const int head = static_cast<int>(p.pairs.size());
+  for (int i = 0; i < body; ++i) {
+    std::uint32_t hi = (r32() % 6 == 0) ? 0x000002FFu : upper_word();
+    std::uint32_t lo = lower_word(i, body, false);
+    if (r32() % 25 == 0) { hi |= 0x80000000u; lo = special_float(); }
+    p.pairs.push_back(pair(hi, lo));
+  }
+  p.pairs.push_back(pair((r32() % 3 == 0) ? 0x000002FFu : upper_word(), (9u << 25) | (15u << 16) | (15u << 11) | 1));  // ISUBIU vi15, vi15, 1
+  const int br = static_cast<int>(p.pairs.size());
+  const std::uint32_t off = static_cast<std::uint32_t>(head - (br + 1)) & 0x7FFu;
+  p.pairs.push_back(pair(upper_word(), (0x29u << 25) | (15u << 16) | off));  // IBNE vi15, vi0, head
+  p.pairs.push_back(pair(upper_word(), 0x8000033Cu));                           // delay slot
+  p.pairs.push_back(pair(upper_word() | 0x40000000u, 0x8000033Cu));
+  for (int i = 0; i < 5; ++i) p.pairs.push_back(pair(upper_word(), 0x8000033Cu));
+  return p;
+}
+
+// Several programs one after the other on the same machine (micro memory rewritten between them, as an MPG upload does, the machine as the
+// last one left it): every engine must leave what the reference leaves, and the block engine must not run a program it translated before the upload.
+void run_sequence(int seed_info, const std::vector<Prog>& progs) {
+  replay::Vu1Regs regs;
+  std::vector<std::uint8_t> data;
+  fill_state(regs, data);
+  auto run_all = [&](auto& core, Sink& sink, std::string& fault) {
+    core.sink = &sink;
+    std::memcpy(core.data, data.data(), data.size());
+    core.load_regs(regs);
+    for (const Prog& p : progs) {
+      setup(core, p, rng);
+      try { core.run(0); } catch (const Fault& f) { fault = f.what(); return; }
+    }
+  };
+  vu1ref::Core ref;
+  Sink s2;
+  std::string e2;
+  run_all(ref, s2, e2);
+  for (int e = 0; e < 2; ++e) {
+    vu1::Core c;
+    c.engine = e ? vu1::Engine::Fast : vu1::Engine::Interp;
+    Sink s1;
+    std::string e1;
+    run_all(c, s1, e1);
+    if (e) { g_block_pairs += c.stats.block_pairs; g_interp_pairs += c.stats.interp_pairs; g_early += c.stats.early_exits; }
+    CHECK(e1 == e2, "sequence %d (engine %d): fault '%s' vs reference '%s'", seed_info, e, e1.c_str(), e2.c_str());
+    if (!e1.empty() || !e2.empty()) continue;
+    replay::Vu1Regs a, b;
+    c.save_regs(a);
+    ref.save_regs(b);
+    CHECK(std::memcmp(&a, &b, sizeof a) == 0 && std::memcmp(c.data, ref.data, 16384) == 0, "sequence %d (engine %d): the machine differs from the reference", seed_info, e);
+    CHECK(s1.h == s2.h && s1.n == s2.n, "sequence %d (engine %d): packets differ", seed_info, e);
+  }
+}
+
+
+std::uint64_t check_engine(const Prog& p, const replay::Vu1Regs& regs, const std::vector<std::uint8_t>& data, vu1ref::Core& ref, const Sink& s2, const std::string& e2, int seed_info, int variant,
+                           vu1::Engine engine);
 
 void run_one(int seed_info) {
   const Prog p = make_program();
@@ -206,13 +272,19 @@ void run_one(int seed_info) {
   for (int variant = 0; variant < 2; ++variant) {
     if (variant == 1 && !vu1::avx2_active()) break;
     vu1::force_sse2(variant == 1);
-    check_engine(p, regs, data, ref, s2, e2, seed_info, variant);
+    const std::uint64_t ci = check_engine(p, regs, data, ref, s2, e2, seed_info, variant, vu1::Engine::Interp);
+    const std::uint64_t cf = check_engine(p, regs, data, ref, s2, e2, seed_info, variant, vu1::Engine::Fast);
+    // the block engine's cycle count (what the flags and the Q/P latencies were timed by) is the interpreter's
+    if (ci != cf) for (std::size_t i = 0; i < p.pairs.size(); ++i) std::printf("    %2zu: %08x %08x\n", i, static_cast<std::uint32_t>(p.pairs[i] >> 32), static_cast<std::uint32_t>(p.pairs[i]));
+    CHECK(ci == cf, "program %d (variant %d): cycles %llu (block engine) vs %llu (interpreter)", seed_info, variant, static_cast<unsigned long long>(cf), static_cast<unsigned long long>(ci));
   }
   vu1::force_sse2(false);
 }
 
-void check_engine(const Prog& p, const replay::Vu1Regs& regs, const std::vector<std::uint8_t>& data, vu1ref::Core& ref, const Sink& s2, const std::string& e2, int seed_info, int variant) {
+std::uint64_t check_engine(const Prog& p, const replay::Vu1Regs& regs, const std::vector<std::uint8_t>& data, vu1ref::Core& ref, const Sink& s2, const std::string& e2, int seed_info, int variant,
+                           vu1::Engine engine) {
   vu1::Core fast;
+  fast.engine = engine;
   Sink s1;
   fast.sink = &s1;
   setup(fast, p, rng);
@@ -220,8 +292,8 @@ void check_engine(const Prog& p, const replay::Vu1Regs& regs, const std::vector<
   fast.load_regs(regs);
   std::string e1;
   try { fast.run(0); } catch (const Fault& f) { e1 = f.what(); }
-  CHECK(e1 == e2, "program %d (variant %d): fault differs: '%s' vs reference '%s'", seed_info, variant, e1.c_str(), e2.c_str());
-  if (!e1.empty() || !e2.empty()) return;
+  CHECK(e1 == e2, "program %d (variant %d, engine %d): fault differs: '%s' vs reference '%s'", seed_info, variant, static_cast<int>(engine), e1.c_str(), e2.c_str());
+  if (!e1.empty() || !e2.empty()) return 0;
   replay::Vu1Regs a, b;
   fast.save_regs(a);
   ref.save_regs(b);
@@ -236,15 +308,22 @@ void check_engine(const Prog& p, const replay::Vu1Regs& regs, const std::vector<
     if (std::memcmp(fast.data, ref.data, 16384)) std::printf("  data memory differs\n");
     for (std::size_t i = 0; i < p.pairs.size() && i < 20; ++i) std::printf("    %2zu: %08x %08x\n", i, static_cast<std::uint32_t>(p.pairs[i] >> 32), static_cast<std::uint32_t>(p.pairs[i]));
   }
-  CHECK(same, "program %d (variant %d): the machine differs from the reference", seed_info, variant);
-  CHECK(s1.h == s2.h && s1.n == s2.n, "program %d (variant %d): packets differ", seed_info, variant);
+  CHECK(same, "program %d (variant %d, engine %d): the machine differs from the reference", seed_info, variant, static_cast<int>(engine));
+  CHECK(s1.h == s2.h && s1.n == s2.n, "program %d (variant %d, engine %d): packets differ", seed_info, variant, static_cast<int>(engine));
+  return fast.cycle;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   const int programs = argc > 1 ? std::atoi(argv[1]) : 4000;
-  for (int i = 0; i < programs && g_fail < 5; ++i) run_one(i);
+  for (int i = 0; i < programs && g_fail < 5; ++i) {
+    run_one(i);
+    if (i % 4 == 0) run_sequence(i, {make_loop_program()});
+    if (i % 4 == 1) run_sequence(i, {make_program(), make_program(), make_loop_program()});
+  }
+  // the sequences must have run mostly in blocks, and left some of them before their end (entry stalls, waits for Q/P): else nothing was tested
+  CHECK(g_block_pairs > 5 * g_interp_pairs && g_early > 0, "block engine ran %llu pairs in blocks, %llu in the interpreter, %llu early exits", static_cast<unsigned long long>(g_block_pairs), static_cast<unsigned long long>(g_interp_pairs), static_cast<unsigned long long>(g_early));
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);
     return 1;
