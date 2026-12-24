@@ -48,6 +48,7 @@ public:
   void mfhi(unsigned rd) { emit(r(0, 0, rd, 0, 0x10)); }
   void lw(unsigned rt, unsigned rs, int off) { emit(i(0x23, rs, rt, off)); }
   void sw(unsigned rt, unsigned rs, int off) { emit(i(0x2B, rs, rt, off)); }
+  void sh(unsigned rt, unsigned rs, int off) { emit(i(0x29, rs, rt, off)); }
   void ld(unsigned rt, unsigned rs, int off) { emit(i(0x37, rs, rt, off)); }
   void sd(unsigned rt, unsigned rs, int off) { emit(i(0x3F, rs, rt, off)); }
   void lwl(unsigned rt, unsigned rs, int off) { emit(i(0x22, rs, rt, off)); }

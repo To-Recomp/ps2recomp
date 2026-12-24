@@ -23,6 +23,9 @@ struct GenOptions {
   bool dispatch_calls = false;
   // PS1 only: every basic block reports its address to ps1rt::trace_block() (PS1RT_DIFF_FUNC compares it with the interpreter).
   bool trace_blocks = false;
+  // PS2 only, a debugging aid: every store instruction first records its own address in `c.pc_hint` (the store watch of the runtime, built with
+  // PS2RT_STORE_WATCH, then names the instruction that wrote, not only the last function entered).
+  bool store_pc = false;
   // Names of functions by entry address (a table the player made, see read_name_table): each generated function gets a `// name` comment line above it.
   // Comments only: function names, symbols and behaviour of the generated code do not change.
   std::map<std::uint32_t, std::string> names;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ps2-gen: turns a PlayStation 2 executable into C++ that runs on the ps2rt library.
-//   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]...
+//   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--store-pc] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]...
 //   ps2-gen - <out-dir> --iso GAME.ISO --config GAME.cfg
 // reads the executable and the overlays named in the config (lines `exe NAME` and `overlay NAME PATH`, `|` enters a CVM archive,
 // `#` starts a comment) from the player's disc image; the executable is also written to <out-dir>/NAME for the runner.
@@ -36,7 +36,7 @@ std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fputs("usage: ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]...\n", stderr);
+      std::fputs("usage: ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--store-pc] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]...\n", stderr);
       return 2;
     }
     GenOptions opt;
@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
       if (a == "--namespace" && i + 1 < argc) opt.ns = argv[++i];
       else if (a == "--per-file" && i + 1 < argc) opt.instructions_per_file = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       else if (a == "--stats") stats = true;
+      else if (a == "--store-pc") opt.store_pc = true;
       else if (a == "--overlay" && i + 1 < argc) overlay_args.push_back(argv[++i]);
       else if (a == "--patch" && i + 1 < argc) {
         const std::string arg = argv[++i];
@@ -173,6 +174,7 @@ int main(int argc, char** argv) {
       GenOptions oo;
       oo.ns = "ov_" + name;
       oo.instructions_per_file = opt.instructions_per_file;
+      oo.store_pc = opt.store_pc;
       oo.overlay_base = base;
       oo.overlay_size = static_cast<std::uint32_t>(bytes.size());
       oo.overlay_hash = fnv1a(bytes.data(), bytes.size());
