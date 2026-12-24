@@ -39,7 +39,7 @@ for h in "${hs[@]}"; do hash_args+=(--hash-at "$h"); done
 
 prefix=(nice -n 19 ionice -c3)
 stat_file="$out/$tag.perf"
-if command -v perf > /dev/null 2>&1; then
+if command -v perf > /dev/null 2>&1 && perf stat -x, -e instructions:u -o /dev/null -- true > /dev/null 2>&1; then  # perf that cannot count (a container, perf_event_paranoid) is not used
   prefix+=(perf stat -x, -e instructions:u,cycles:u -o "$stat_file" --)
 fi
 
