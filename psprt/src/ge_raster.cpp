@@ -953,7 +953,7 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
   const Plan& P = plan_;
   const auto half_step = [](float f) { return std::fabs(f) < 1e6f && f * 2.0f == std::floor(f * 2.0f); };
   const bool run_ok = T.tex && through && P.l1 < 0 && !P.lin0 && P.l0 == 0 && du == 1.0f && half_step(a.x) && half_step(au) && tex_.fmt < 8;
-  constexpr int kRun = 512;
+  static constexpr int kRun = 512;
   const bool simple = !T.ztest && !T.fog && !T.logic && !has_sc && (!T.stest || T.sfunc == 1);
   const TexLevel& L0 = tex_.levels[P.l0];
   int tx0 = 0;
