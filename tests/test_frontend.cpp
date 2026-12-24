@@ -110,6 +110,8 @@ int main() {
         CHECK(wait_for([&] { return pad.buttons.load() == static_cast<std::uint16_t>(~(1u << m.bit)); }));
         button(m.sdl, false);
       }
+      SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERLEFT, -32768);
+      SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, -32768);
       // Sticks: full left / full down, centre again; the triggers are the digital L2/R2.
       SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_LEFTX, -32768);
       SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_LEFTY, 32767);
@@ -121,10 +123,10 @@ int main() {
       CHECK(wait_for([&] { return pad.left_x.load() == 0x80 && pad.left_y.load() == 0x80 && pad.right_x.load() == 0x80; }));
       SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERLEFT, 32767);
       CHECK(wait_for([&] { return pressed(pad, kL2) && !pressed(pad, kR2); }));
-      SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERLEFT, 0);
+      SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERLEFT, -32768);  // a trigger at rest is the bottom of the raw axis
       SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 32767);
       CHECK(wait_for([&] { return pressed(pad, kR2) && !pressed(pad, kL2); }));
-      SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 0);
+      SDL_JoystickSetVirtualAxis(js, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, -32768);
       CHECK(wait_for([&] { return pad.buttons.load() == 0xFFFF; }));
       // The sound device asks for 48 kHz: after a while the source has been pulled about that many frames (the dummy driver runs in
       // real time).
