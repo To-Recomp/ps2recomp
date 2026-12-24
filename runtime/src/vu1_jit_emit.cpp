@@ -27,6 +27,9 @@ Emit::Emit(Core& c, const blk::Block& blk) : b_(blk) {
   o_fevn_ = off(&c.fev_n);
   o_fevhead_ = off(&c.fev_head);
   o_fev_ = off(&c.fev[0]);
+  o_bkreg_ = off(&c.vi_bk_reg);
+  o_bkold_ = off(&c.vi_bk_old);
+  o_bkcycle_ = off(&c.vi_bk_cycle);
 }
 
 void Emit::build() {
@@ -95,15 +98,15 @@ void Emit::epilogue() {
   a_.ret();
 }
 
-// fpu::in on four lanes: exponent 0 is a signed zero, exponent 255 the largest finite value
-void Emit::emit_in(int dst, int src) {
-  vpand(kT1, src, K(offsetof(Consts, exp)));
-  vpcmpeqd(kT2, kT1, K(offsetof(Consts, zero)));
-  vpcmpeqd(kT1, kT1, K(offsetof(Consts, exp)));
-  vpand(kT3, src, K(offsetof(Consts, sgn)));
-  vblendv(dst, src, kT3, kT2);
-  vpor(kT3, kT3, K(offsetof(Consts, fmax)));
-  vblendv(dst, dst, kT3, kT1);
+// fpu::in on four lanes (eight with y: two operands at once): exponent 0 is a signed zero, exponent 255 the largest finite value
+void Emit::emit_in(int dst, int src, bool y) {
+  vpand(kT1, src, K(offsetof(Consts, exp)), y);
+  vpcmpeqd(kT2, kT1, K(offsetof(Consts, zero)), y);
+  vpcmpeqd(kT1, kT1, K(offsetof(Consts, exp)), y);
+  vpand(kT3, src, K(offsetof(Consts, sgn)), y);
+  vblendv(dst, src, kT3, kT2, y);
+  vpor(kT3, kT3, K(offsetof(Consts, fmax)), y);
+  vblendv(dst, dst, kT3, kT1, y);
 }
 
 // the lanes of dest (bit 3 = x) of v into the quadword at m
@@ -182,8 +185,16 @@ void Emit::arith(const blk::Op& o) {
   }
   vload(0, vf(d.ufs));
   int ai = 0, bi = 1;
-  if (!o.ac) { emit_in(2, 0); ai = 2; }
-  if (!o.bc) { emit_in(3, 1); bi = 3; }
+  if (!o.ac && !o.bc) {  // both operands converted in one 256-bit pass: a in the low half, b in the high half
+    a_.vr(0x38, 1, 3, 1, 0, 0, 1, 1);  // vinserti128 ymm0, ymm0, xmm1, 1
+    emit_in(2, 0, true);
+    a_.vr(0x39, 1, 3, 1, 2, 0, 3, 1);  // vextracti128 xmm3, ymm2, 1
+    ai = 2;
+    bi = 3;
+  } else {
+    if (!o.ac) { emit_in(2, 0); ai = 2; }
+    if (!o.bc) { emit_in(3, 1); bi = 3; }
+  }
   if (k >= 5) {  // MAX, MINI: the winning operand's own bits
     a_.vr(0xC2, 0, 1, 0, 4, ai, bi, k == 5 ? 0x0E : 0x01);  // vcmpps: a > b (GT_OS) or a < b (LT_OS)
     vblendv(4, 1, 0, 4);                                    // where it holds from a, elsewhere from b
@@ -238,48 +249,142 @@ void Emit::arith(const blk::Op& o) {
   }
 }
 
+// Core::vi_backup(reg) at the cycle E + rel: a branch right after an integer write still reads the old value
+void Emit::vi_backup(unsigned reg, s64 rel) {
+  if (!reg) return;
+  const Mem bk_reg = mem(RBX, o_bkreg_), bk_old = mem(RBX, o_bkold_), bk_cycle = mem(RBX, o_bkcycle_);
+  auto new_chain = [&]() {
+    a_.mov_mi32(bk_reg, reg);
+    a_.movzx_rm16(RAX, mem(RBX, o_vi_ + 2 * static_cast<s32>(reg)));
+    a_.mov_mr16(bk_old, RAX);
+  };
+  auto set_cycle_now = [&]() {
+    a_.lea(R9, mem(R12, static_cast<s32>(rel)));
+    a_.mov_mr64(bk_cycle, R9);
+  };
+  if (bk_known_) {
+    if (!(bk_reg_ == reg && rel - bk_rel_ < 2)) new_chain();
+  } else {
+    Label fresh, same;
+    a_.mov_rm32(R9, bk_reg);
+    a_.cmp_ri32(R9, reg);
+    a_.jcc(kCcNe, fresh);
+    a_.lea(R9, mem(R12, static_cast<s32>(rel)));
+    a_.sub_rm64(R9, bk_cycle);
+    a_.cmp_ri64_8(R9, 2);
+    a_.jcc(kCcB, same);
+    a_.bind(fresh);
+    new_chain();
+    a_.bind(same);
+  }
+  set_cycle_now();
+  bk_known_ = true;
+  bk_reg_ = reg;
+  bk_rel_ = rel;
+}
+
+// Core::branch_vi(reg) at the cycle E + rel into the 32 bit register dst (zero extended)
+void Emit::branch_value(unsigned reg, int dst, s64 rel) {
+  const Mem cur = mem(RBX, o_vi_ + 2 * static_cast<s32>(reg));
+  if (!reg) {
+    a_.movzx_rm16(dst, cur);
+    return;
+  }
+  const Mem bk_old = mem(RBX, o_bkold_);
+  if (bk_known_) {
+    a_.movzx_rm16(dst, (bk_reg_ == reg && rel - bk_rel_ < 2) ? bk_old : cur);
+    return;
+  }
+  Label now, done;
+  a_.mov_rm32(R9, mem(RBX, o_bkreg_));
+  a_.cmp_ri32(R9, reg);
+  a_.jcc(kCcNe, now);
+  a_.lea(R9, mem(R12, static_cast<s32>(rel)));
+  a_.sub_rm64(R9, mem(RBX, o_bkcycle_));
+  a_.cmp_ri64_8(R9, 2);
+  a_.jcc(kCcAe, now);
+  a_.movzx_rm16(dst, bk_old);
+  a_.jmp(done);
+  a_.bind(now);
+  a_.movzx_rm16(dst, cur);
+  a_.bind(done);
+}
+
+// the lanes of dest of the quadword at m into vf[ft]
+void Emit::vf_from_mem(unsigned ft, u32 dest, const Mem& m) {
+  if (!ft || !dest) return;
+  if (dest == 15) {
+    vload(0, m);
+    vstore(vf(ft), 0);
+  } else {
+    vload(1, vf(ft));
+    vblendps(1, 1, m, static_cast<int>(kRev[dest & 15]));
+    vstore(vf(ft), 1);
+  }
+}
+
+// the lanes of dest of vf[fs] into the quadword at m
+void Emit::mem_from_vf(const Mem& m, u32 dest, unsigned fs) {
+  if (!dest) return;
+  if (dest == 15) {
+    vload(0, vf(fs));
+    vstore(m, 0);
+  } else {
+    vload(0, m);
+    vblendps(0, 0, vf(fs), static_cast<int>(kRev[dest & 15]));
+    vstore(m, 0);
+  }
+}
+
+// vi[reg] += delta
+void Emit::vi_step(unsigned reg, int delta) {
+  if (!reg) return;
+  const Mem m = mem(RBX, o_vi_ + 2 * static_cast<s32>(reg));
+  a_.movzx_rm16(RAX, m);
+  a_.add_ri32(RAX, static_cast<u32>(delta));
+  a_.mov_mr16(m, RAX);
+}
+
+// c.taken = target unless the branch is not taken (skip_cc: the condition code that jumps over it)
+void Emit::branch_to(const blk::Op& o, int skip_cc) {
+  Label skip;
+  a_.jcc(skip_cc, skip);
+  a_.mov_mi32(mem(RBX, o_taken_), o.target);
+  a_.bind(skip);
+}
+
 // The lower halves written out inline (the others call the routine of the threaded code).
 void Emit::lower_inline(const blk::Op& o) {
-  if (!o.lo || o.ldest == 0) return;
+  if (!o.lo) return;
   const u32 dest = o.ldest;
-  const int imm = static_cast<int>(kRev[dest & 15]);
+  const s64 rel = o.off;
   switch (o.lk) {
     case blk::kLkLq: {
+      if (!dest) break;
       const Mem m = quad_addr(o.lis, o.imm);
-      if (dest == 15) {
-        vload(0, m);
-        vstore(vf(o.lft), 0);
-      } else {
-        vload(1, vf(o.lft));
-        vblendps(1, 1, m, imm);
-        vstore(vf(o.lft), 1);
-      }
+      vf_from_mem(o.lft, dest, m);
       break;
     }
     case blk::kLkSq: {
+      if (!dest) break;
       const Mem m = quad_addr(o.lit, o.imm);
-      if (dest == 15) {
-        vload(0, vf(o.lfs));
-        vstore(m, 0);
-      } else {
-        vload(0, m);
-        vblendps(0, 0, vf(o.lfs), imm);
-        vstore(m, 0);
-      }
+      mem_from_vf(m, dest, o.lfs);
       break;
     }
     case blk::kLkMove: {
+      if (!dest) break;
       if (dest == 15) {
         vload(0, vf(o.lfs));
         vstore(vf(o.lft), 0);
       } else {
         vload(1, vf(o.lft));
-        vblendps(1, 1, vf(o.lfs), imm);
+        vblendps(1, 1, vf(o.lfs), static_cast<int>(kRev[dest & 15]));
         vstore(vf(o.lft), 1);
       }
       break;
     }
     case blk::kLkIsw: {
+      if (!dest) break;
       const Mem m = quad_addr(o.lis, o.imm);
       a_.movzx_rm16(RDX, mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lit)));
       a_.vr(0x6E, 1, 1, 0, 0, 0, RDX);  // vmovd xmm0, edx
@@ -288,12 +393,13 @@ void Emit::lower_inline(const blk::Op& o) {
         vstore(m, 0);
       } else {
         vload(1, m);
-        vblendps(1, 1, 0, imm);
+        vblendps(1, 1, 0, static_cast<int>(kRev[dest & 15]));
         vstore(m, 1);
       }
       break;
     }
     case blk::kLkIlw: {
+      if (!dest) break;
       Mem m = quad_addr(o.lis, o.imm);
       const int k = (dest & 1) ? 3 : ((dest & 2) ? 2 : ((dest & 4) ? 1 : 0));
       m.disp += 4 * k;
@@ -301,6 +407,58 @@ void Emit::lower_inline(const blk::Op& o) {
       a_.mov_mr16(mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lit)), RDX);
       break;
     }
+    case blk::kLkIaddiu: case blk::kLkIaddi: case blk::kLkIsubiu: {
+      vi_backup(o.lit, rel);
+      a_.movzx_rm16(RAX, mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lis)));
+      const s32 imm = o.lk == blk::kLkIsubiu ? -o.imm : o.imm;
+      if (imm) a_.add_ri32(RAX, static_cast<u32>(imm));
+      a_.mov_mr16(mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lit)), RAX);
+      break;
+    }
+    case blk::kLkIadd: case blk::kLkIsub: case blk::kLkIand: case blk::kLkIor: {
+      vi_backup(o.lfd, rel);
+      a_.movzx_rm16(RAX, mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lis)));
+      const Mem t = mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lit));  // (the low 16 bits of the result do not depend on the other half of the dword)
+      if (o.lk == blk::kLkIadd) a_.add_rm32(RAX, t);
+      else if (o.lk == blk::kLkIsub) a_.sub_rm32(RAX, t);
+      else if (o.lk == blk::kLkIand) a_.and_rm32(RAX, t);
+      else a_.or_rm32(RAX, t);
+      a_.mov_mr16(mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lfd)), RAX);
+      break;
+    }
+    case blk::kLkLqi: case blk::kLkLqd: {
+      vi_backup(o.lis, rel);
+      if (o.lk == blk::kLkLqd) vi_step(o.lis, -1);
+      a_.movzx_rm16(RAX, mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lis)));
+      a_.and_ri32(RAX, 0x3FF);
+      a_.shl_ri32(RAX, 4);
+      vf_from_mem(o.lft, dest, memx(RBX, RAX, 0, o_data_));
+      if (o.lk == blk::kLkLqi) vi_step(o.lis, 1);
+      break;
+    }
+    case blk::kLkSqi: case blk::kLkSqd: {
+      vi_backup(o.lit, rel);
+      if (o.lk == blk::kLkSqd) vi_step(o.lit, -1);
+      a_.movzx_rm16(RAX, mem(RBX, o_vi_ + 2 * static_cast<s32>(o.lit)));
+      a_.and_ri32(RAX, 0x3FF);
+      a_.shl_ri32(RAX, 4);
+      mem_from_vf(memx(RBX, RAX, 0, o_data_), dest, o.lfs);
+      if (o.lk == blk::kLkSqi) vi_step(o.lit, 1);
+      break;
+    }
+    case blk::kLkB: a_.mov_mi32(mem(RBX, o_taken_), o.target); break;
+    case blk::kLkIbeq: case blk::kLkIbne:
+      branch_value(o.lit, RAX, rel);
+      branch_value(o.lis, RCX, rel);
+      a_.cmp_rr32(RAX, RCX);
+      branch_to(o, o.lk == blk::kLkIbeq ? kCcNe : kCcE);
+      break;
+    case blk::kLkIbltz: case blk::kLkIbgtz: case blk::kLkIblez: case blk::kLkIbgez:
+      branch_value(o.lis, RAX, rel);
+      a_.movsx_rr16(RAX, RAX);
+      a_.cmp_ri32(RAX, 0);
+      branch_to(o, o.lk == blk::kLkIbltz ? kCcGe : o.lk == blk::kLkIbgtz ? kCcLe : o.lk == blk::kLkIblez ? kCcG : kCcL);
+      break;
     default: break;
   }
 }
@@ -339,6 +497,7 @@ void Emit::op(u32 k) {
     } else {
       set_cycle(o.off);
       call_ptr(reinterpret_cast<const void*>(o.lo), &o);
+      bk_known_ = false;  // (a routine may have written a VI register)
       if (o.flags & blk::kDyn) cyc_ = kUnknown;
     }
   }
@@ -366,6 +525,14 @@ void Emit::op(u32 k) {
     a_.cmp_rr64(RAX, RDX);
     a_.jcc(kCcNe, stubs_.back().label);
     cyc_ = o.off;
+  }
+  if (o.flags & blk::kSideEnd) {  // the delay slot of a branch inside the block: left here when it was taken
+    Label cont;
+    a_.cmp_mi32_8(mem(RBX, o_taken_), 0);
+    a_.jcc(kCcL, cont);
+    a_.mov_ri32(RAX, (k + 1) | 0x40000000u);
+    a_.jmp(epi_);
+    a_.bind(cont);
   }
 }
 }  // namespace ps2rt::vu1::jit

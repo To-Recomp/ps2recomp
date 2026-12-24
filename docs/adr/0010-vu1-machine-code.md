@@ -23,10 +23,21 @@ ADR 0009 took the VU1 from 289 to 182 x86 instructions per VU cycle and the cour
 
 **Assembler.** `vu1_jit_asm.hpp` encodes the few dozen instructions used (VEX for the vector ones, REX for the integer ones, `[base + index*scale + disp]` operands, labels with 32 bit patches); no inline assembly and no third-party library, so MSVC compiles it. Constants are addressed through a register that holds a table in the binary. The calling convention is the host's (System V or Win64: shadow space, `xmm6`..`xmm9` saved on Windows, `vzeroupper` before every call and at return).
 
+## What the second step changed (what the machine code and the planner share)
+
+The first step left the block engine's bookkeeping around each block in C++: about 55 of the 141 instructions per VU cycle were the dispatch, the entry checks, the scoreboard writes at the exit and the flag queue. Measured on the capture, after the first merge, each of these was cut without changing what a block does:
+
+- **Scoreboard writes at the exit are lazy** (`Core::lazy_blk`, `settle_exit`). A block that ran through only records itself (`vf_pend`, `vf_hi`, `ialu_hi` are made at once, the per-lane `vf_ready`/`vf_all`/`ialu_ready` writes are made when something reads them: the interpreter, an entry check that may stall, a block left early, the end of the run, and the routines that write the scoreboard themselves (`vf_written`, ILW)). A block of 4 cycles or more makes the writes of the block before it irrelevant, so they are dropped, not made.
+- **Entry checks are remembered per successor** (`Block::succ`): when a block of 4 cycles or more has just run through and the next block passed its entry check in full, the same pair needs no check again (what is in flight is the exit list of the first and the reads of the second, both fixed). The caches are cleared when blocks are dropped.
+- **A conditional forward branch does not end a block** (`kSideEnd`). The block goes on after the delay slot with the plan of the not-taken path; when the branch is taken the block is left after its delay slot (machine code and threaded code alike) through an exit with its own list of results in flight (`Block::sides`), made lazily like the end of the block. Backward branches, unconditional ones and E bits still end it.
+- Integer lower halves (IADD.., IADDIU, ISUBIU, IADDI, IAND, IOR), LQI/LQD/SQI/SQD and the branches are written out inline; the branch's view of a VI write (`vi_backup`, `branch_vi`) is followed statically inside the block and read from memory at its first use.
+- The two operands of an FMAC are converted (`fpu::in`) in one 256-bit pass; the flag flush applies a batch of events with one pair of nibble lookups (the sticky bits of a batch are those of the OR of its MAC words); CLIP compares as floats (the converted operands are finite).
+
 ## Verification
 
 - `ps2rt_vu1_engine_tests`: the 80 000 random programs, the loops and the sequences of ADR 0009, now on the frozen reference, the interpreter, the block engine and the machine code, with and without the AVX2 routines (the SSE2 variant makes `jit` fall back): every register, flag, the data memory, the packets, the faults and the **cycle count** equal. The test fails if no block ran as machine code on a CPU with AVX2.
 - `ps2-replay vu1 FILE --engine jit|fast|interp|ref`: 8000 captured runs, results hash `5424f449bee3552a` on all four.
+- Cost on that capture (user instructions per VU cycle, `perf stat` minus the replay's own work): interpreter 260, block engine 182, machine code 141 when first merged, **120** with the second step.
 - `ps2rt_vu1_tests` (the hand-written cases) on all three engines.
 
 ## Consequences

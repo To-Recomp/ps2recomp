@@ -80,6 +80,11 @@ private:
   Label epi_;
   std::vector<Stub> stubs_;
   s64 cyc_ = 0;  // c.cycle in memory is E + cyc_ (kUnknown: a routine changed it, it is read from memory)
+  // the branch's view of a VI write (Core::vi_backup): what the code knows of it since its last write in this block
+  bool bk_known_ = false;
+  unsigned bk_reg_ = 0;
+  s64 bk_rel_ = 0;
+  s32 o_bkreg_, o_bkold_, o_bkcycle_;
   s32 o_vf_, o_acc_, o_q_, o_i_, o_vi_, o_data_, o_cycle_, o_taken_, o_pc_, o_ures_, o_umac_, o_qpend_, o_accdirty_, o_fevn_, o_fevhead_, o_fev_;
 
   Mem vf(unsigned r, int lane = 0) const { return mem(RBX, o_vf_ + static_cast<s32>(r) * 16 + lane * 4); }
@@ -93,8 +98,8 @@ private:
   void vpor(int d, int s1, const Mem& m, bool y = false) { a_.vm(0xEB, 1, 1, y, d, s1, m); }
   void vpor(int d, int s1, int s2, bool y = false) { a_.vr(0xEB, 1, 1, y, d, s1, s2); }
   void vpandn(int d, int s1, int s2, bool y = false) { a_.vr(0xDF, 1, 1, y, d, s1, s2); }
-  void vpcmpeqd(int d, int s1, const Mem& m) { a_.vm(0x76, 1, 1, 0, d, s1, m); }
-  void vblendv(int d, int s1, int s2, int mask) { a_.vr(0x4C, 1, 3, 0, d, s1, s2, mask << 4); }
+  void vpcmpeqd(int d, int s1, const Mem& m, bool y = false) { a_.vm(0x76, 1, 1, y, d, s1, m); }
+  void vblendv(int d, int s1, int s2, int mask, bool y = false) { a_.vr(0x4C, 1, 3, y, d, s1, s2, mask << 4); }
   void vblendps(int d, int s1, int s2, int imm) { a_.vr(0x0C, 1, 3, 0, d, s1, s2, imm); }
   void vblendps(int d, int s1, const Mem& m, int imm) { a_.vm(0x0C, 1, 3, 0, d, s1, m, imm); }
   void vpshufd(int d, int s, int imm) { a_.vr(0x70, 1, 1, 0, d, 0, s, imm); }
@@ -110,12 +115,18 @@ private:
   void call_ptr(const void* fn, const void* p);
   void prologue();
   void epilogue();
-  void emit_in(int dst, int src);
+  void emit_in(int dst, int src, bool y = false);
   void write_masked(const Mem& m, int v, u32 dest);
   void push_mac(s64 rel);
   Mem quad_addr(unsigned base, s32 imm);
   void arith(const blk::Op& o);
   void lower_inline(const blk::Op& o);
+  void vi_backup(unsigned reg, s64 rel);
+  void branch_value(unsigned reg, int dst, s64 rel);
+  void vf_from_mem(unsigned ft, u32 dest, const Mem& m);
+  void mem_from_vf(const Mem& m, u32 dest, unsigned fs);
+  void vi_step(unsigned reg, int delta);
+  void branch_to(const blk::Op& o, int skip_cc);
   static bool lower_is_inline(const blk::Op& o) { return !o.lo || o.lk != blk::kLkCall; }
   void op(u32 k);
 };

@@ -100,15 +100,15 @@ void Core::flush_flags() {
   u32 n = fev_n, head = fev_head;
   if (!n || fev[head].ready > cycle) return;
   // The events that are due, in order: the last MAC event sets the MAC flags and the four low status bits, and every one of them sets its
-  // bits in the sticky half of the status (4 lanes of one kind of flag at once: zero, sign, underflow, overflow).
-  u32 last_mac = 0, low = 0, sticky = 0;
+  // bits in the sticky half of the status (4 lanes of one kind of flag at once: zero, sign, underflow, overflow). The bits an event sets are
+  // "some lane has the flag" per kind, which distributes over the OR of the events' MAC words.
+  u32 last_mac = 0, or_mac = 0;
   bool any = false;
   while (n && fev[head].ready <= cycle) {
     const FlagEv& e = fev[head];
     if (e.kind == 0) {
       last_mac = e.a & 0xFFFF;
-      low = g_now.t[last_mac & 0xFF] | (g_now.t[last_mac >> 8] << 2);
-      sticky |= low;
+      or_mac |= last_mac;
       any = true;
     } else {
       clip = ((clip << 6) | e.a) & 0xFFFFFFu;
@@ -119,6 +119,8 @@ void Core::flush_flags() {
   fev_head = head;
   fev_n = n;
   if (any) {
+    const u32 low = g_now.t[last_mac & 0xFF] | (g_now.t[last_mac >> 8] << 2);
+    const u32 sticky = g_now.t[or_mac & 0xFF] | (g_now.t[or_mac >> 8] << 2);
     mac = last_mac;
     status = (status & 0xFF0u) | low | (sticky << 6);
   }
@@ -194,7 +196,7 @@ inline void Core::lower_fast(u32 raw) {
         std::memcpy(&v, m + 4 * k, 4);
         if (it) vi[it] = static_cast<u16>(v);
       }
-      if (it) { ialu_ready[it] = cycle + 4; ialu_hi = cycle + 4; }
+      if (it) { if (lazy_blk) settle_exit(); ialu_ready[it] = cycle + 4; ialu_hi = cycle + 4; }
       return;
     }
     case 0x05: {  // ISW
