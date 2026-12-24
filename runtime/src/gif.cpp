@@ -3,6 +3,7 @@
 
 #include "ps2rt/thread_name.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -213,6 +214,51 @@ Gif::~Gif() {
 }
 
 void Gif::apply_event(const Event& e) { gs_->write_event(e.reg, e.value); }
+
+void Gif::hold_path3(const std::uint8_t* data, std::size_t qwords) {
+  std::lock_guard<std::mutex> g(hold_.mu);
+  hold_.bytes.insert(hold_.bytes.end(), data, data + qwords * 16);
+}
+
+bool Gif::path3_held() const {
+  std::lock_guard<std::mutex> g(hold_.mu);
+  return hold_.head < hold_.bytes.size();
+}
+
+bool Gif::take_path3(std::vector<std::uint8_t>& out, bool all) {
+  std::lock_guard<std::mutex> g(hold_.mu);
+  Hold& h = hold_;
+  const std::size_t start = h.head;
+  while (h.head < h.bytes.size()) {
+    if (h.remain == 0) {  // at a GIF tag
+      std::uint64_t tag;
+      std::memcpy(&tag, h.bytes.data() + h.head, 8);
+      const std::uint64_t nloop = tag & 0x7FFF, flg = (tag >> 58) & 3;
+      std::uint64_t nreg = (tag >> 60) & 15;
+      if (nreg == 0) nreg = 16;
+      h.eop = ((tag >> 15) & 1) != 0;
+      h.remain = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+      h.head += 16;
+      if (h.remain == 0 && h.eop && !all) break;
+      continue;
+    }
+    const std::size_t avail = (h.bytes.size() - h.head) / 16;
+    const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(h.remain, avail));
+    h.head += n * 16;
+    h.remain -= n;
+    if (h.remain == 0 && h.eop && !all) break;
+  }
+  if (h.head == start) return false;
+  out.assign(h.bytes.begin() + static_cast<std::ptrdiff_t>(start), h.bytes.begin() + static_cast<std::ptrdiff_t>(h.head));
+  if (h.head == h.bytes.size()) {
+    h.bytes.clear();
+    h.head = 0;
+  } else if (h.head >= (1u << 22)) {
+    h.bytes.erase(h.bytes.begin(), h.bytes.begin() + static_cast<std::ptrdiff_t>(h.head));
+    h.head = 0;
+  }
+  return true;
+}
 
 void Gif::set_upstream_wait(std::function<void()> wait) { upstream_wait_ = std::move(wait); }
 

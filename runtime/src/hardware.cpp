@@ -319,6 +319,7 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
     if (log && !(addr >= 0x10008000 && addr < 0x1000F000)) std::fprintf(stderr, "[hw] write 0x%08x = 0x%08x\n", addr, v);
     regs_[addr] = v;
   }
+  if (addr == kGifRegs + 0x10 && !path3_masked()) vif1_.release_path3(true);  // M3R cleared: PATH3 runs again
   const int ch = channel_of(addr);
   if (ch == 4 && (addr & 0xFF) == 0 && !(v & 0x100)) ipu_stop();
   if (ch == 3 && (addr & 0xFF) == 0 && !(v & 0x100)) ipu_stop_from();
@@ -506,6 +507,13 @@ void EeHardware::ipu_sync_regs() {
   }
 }
 
+bool EeHardware::path3_masked() {
+  if (vif1_.path3_masked()) return true;
+  std::lock_guard<std::mutex> g(mu_);
+  const auto m = regs_.find(kGifRegs + 0x10);
+  return m != regs_.end() && (m->second & 1) != 0;
+}
+
 void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords, u32 tadr_after, bool chained, u32 tag_hi) {
   if (qwords == 0) return;
   {
@@ -517,9 +525,16 @@ void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords, u32 tadr_after
     case 1:
       vif1_.write(mem_.ptr(p, static_cast<std::size_t>(qwords) * 16), qwords);
       break;
-    case 2:
-      gif_.submit(3, mem_.ptr(p, static_cast<std::size_t>(qwords) * 16), qwords);
+    case 2: {
+      const u8* src = mem_.ptr(p, static_cast<std::size_t>(qwords) * 16);
+      if (path3_masked() || gif_.path3_held()) {  // MSKPATH3 / GIF_MODE.M3R: the VIF code that lifts the mask lets the packets through
+        gif_.hold_path3(src, qwords);
+        if (!path3_masked()) vif1_.release_path3(true);
+      } else {
+        gif_.submit(3, src, qwords);
+      }
       break;
+    }
     case 8:    // scratchpad to memory
     case 9: {  // memory to scratchpad
       u32 sadr;
@@ -678,6 +693,7 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
   if (channel != 5 && channel != 6) {  // the SIF channels are the IOP layer's business
     if (((chcr >> 2) & 3) == 1) {
       moved_qwords = chain(channel, base);
+      if (channel == 1) vif1_.end_of_chain();
     } else {
       if (channel == 4) {
         std::lock_guard<std::mutex> ig(ipu_mu_);

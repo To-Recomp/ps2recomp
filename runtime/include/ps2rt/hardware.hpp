@@ -59,6 +59,7 @@ private:
   std::vector<DmaDone> dma_done_;
   // Hands `qwords` quadwords at `addr` to the device behind a channel (GIF, VIF1) or drops them (channels nobody listens to).
   // `tadr_after` is, for a source-chain transfer, the address of the tag that follows the one these quadwords came from.
+  bool path3_masked();  // MSKPATH3 (VIF1) or GIF_MODE.M3R
   void dma_feed(unsigned channel, u32 addr, u32 qwords, u32 tadr_after = 0, bool chained = false, u32 tag_hi = 0);
   u32 chain(unsigned channel, u32 base);  // source-chain transfer; returns the number of quadwords moved
   // The IPU's side of channels 3 and 4. A transfer is queued as segments of guest memory and pumped between the IPU and memory

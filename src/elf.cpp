@@ -157,6 +157,32 @@ Elf Elf::from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, s
   return e;
 }
 
+bool Elf::parse_mwo3(const std::vector<std::uint8_t>& bytes, Mwo3& out) {
+  if (bytes.size() <= 0x80 || std::memcmp(bytes.data(), "MWo3", 4) != 0) return false;
+  auto le32 = [&](std::size_t at) {
+    return static_cast<std::uint32_t>(bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (static_cast<std::uint32_t>(bytes[at + 3]) << 24));
+  };
+  out = Mwo3{};
+  out.base = le32(8);
+  out.code_size = le32(12);
+  const std::uint32_t size = static_cast<std::uint32_t>(bytes.size());
+  const std::uint32_t lo = le32(24), hi = le32(28);
+  if (lo < out.base || hi > out.base + size || lo >= hi || ((lo | hi) & 3)) return true;
+  for (std::uint32_t p = lo; p < hi; p += 4) {
+    const std::uint32_t t = le32(p - out.base);
+    if (t >= out.base + 0x80 && t < out.base + size && (t & 3) == 0) out.ctors.push_back(t);
+  }
+  // Behind the code: the thunks are laid out one after the other, so the last one ends a thunk's stride (the smallest distance between
+  // two) after its start.
+  std::vector<std::uint32_t> sorted = out.ctors;
+  std::sort(sorted.begin(), sorted.end());
+  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+  std::uint32_t stride = 0x40;
+  for (std::size_t i = 1; i < sorted.size(); ++i) stride = i == 1 ? sorted[1] - sorted[0] : std::min(stride, sorted[i] - sorted[i - 1]);
+  if (!sorted.empty() && sorted.back() - out.base >= out.code_size) out.code_size = std::min(size, sorted.back() + stride - out.base);
+  return true;
+}
+
 Elf Elf::from_segments(std::uint32_t entry, std::uint32_t flags, std::vector<Segment> segments) {
   Elf e;
   e.entry_ = entry;

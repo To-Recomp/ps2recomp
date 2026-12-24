@@ -76,6 +76,10 @@ void Vif1::Impl::execute(const u32* w, std::size_t n) {
         sink->submit(2, reinterpret_cast<const u8*>(w + i), count);
         i += 4 * std::size_t(count);
         break;
+      case kPath3:
+        sink->submit(3, reinterpret_cast<const u8*>(w + i), count);
+        i += 4 * std::size_t(count);
+        break;
       case kRun:
         vu.top = w[i + 1];
         vu.itop = w[i + 2];
@@ -361,7 +365,10 @@ void Vif1::Impl::decode(u32 w) {
     case 0x03: base = imm & 0x3FF; break;
     case 0x04: itops = imm & 0x3FF; break;
     case 0x05: mode = imm & 3; break;
-    case 0x06: path3 = ((imm >> 15) & 1) != 0; break;
+    case 0x06:
+      path3 = ((imm >> 15) & 1) != 0;
+      if (!path3) release_path3(false);
+      break;
     case 0x07: mark = imm; stat |= kMrk; break;
     case 0x10: case 0x11: case 0x13: break;  // FLUSHE / FLUSH / FLUSHA: everything is synchronous
     case 0x14: case 0x15: start_vu(imm & 0x7FF); break;  // MSCAL / MSCALF
@@ -606,6 +613,24 @@ void Vif1::write_words(const std::uint8_t* data, std::size_t words) {
   if (impl_->async) impl_->post();
 }
 bool Vif1::path3_masked() const { return impl_->path3; }
+void Vif1::release_path3(bool all) {
+  impl_->release_path3(all);
+  if (impl_->async) impl_->post();
+}
+void Vif1::end_of_chain() {
+  if (!impl_->path3 && impl_->sink->path3_held()) release_path3(true);
+}
+
+void Vif1::Impl::release_path3(bool all) {
+  std::vector<u8> packet;
+  if (!sink->take_path3(packet, all) || packet.empty()) return;
+  const std::size_t qwords = packet.size() / 16;
+  if (!async) {
+    sink->submit(3, packet.data(), qwords);
+    return;
+  }
+  emit_words(kPath3, static_cast<u32>(qwords), nullptr, 0, packet.data(), qwords * 4);
+}
 
 bool Vif1::take_interrupt() {
   const bool was = impl_->irq_pending;

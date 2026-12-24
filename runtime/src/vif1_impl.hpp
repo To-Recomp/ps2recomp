@@ -58,8 +58,9 @@ struct Vif1::Impl {
   Gif* gif = nullptr;
   std::vector<u32> stage;
   std::size_t vec_open = ~std::size_t(0);  // index in `stage` of the header of the kVec group being filled
-  enum : u32 { kVec = 1, kMpg = 2, kDirect = 3, kRun = 4, kTpc = 0xFFFFFFFFu };
+  enum : u32 { kVec = 1, kMpg = 2, kDirect = 3, kRun = 4, kPath3 = 5, kTpc = 0xFFFFFFFFu };
   void emit_vec(u32 daddr, u32 lanes, const u32 v[4]);
+  void release_path3(bool all);
   void emit_words(u32 kind, u32 count, const u32* head, std::size_t nhead, const void* data, std::size_t data_words);
   void post();                                   // hands `stage` to the VU1 thread; applies the GS events that are due
   void execute(const u32* w, std::size_t n);     // the VU1 thread: runs the commands
