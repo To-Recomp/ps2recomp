@@ -141,6 +141,13 @@ if(PS2RT_SDL_TARGET)
   endif()
   target_link_libraries(psprt_runner PUBLIC ${PS2RT_SDL_TARGET})
 endif()
+if(BUILD_TESTING AND PS2RT_SDL_TARGET)
+  # A virtual game controller through the real SDL front end (dummy video and audio drivers).
+  add_executable(psprt_frontend_tests tests/test_psp_frontend.cpp)
+  target_link_libraries(psprt_frontend_tests PRIVATE psprt_runner)
+  target_include_directories(psprt_frontend_tests PRIVATE psprt/runner)
+  add_test(NAME psprt_frontend_tests COMMAND psprt_frontend_tests)
+endif()
 
 # The runner of a generated PS1 game (headless; see ps1rt/runner/runner.hpp): link it with the generated library and call run_game().
 add_library(ps1rt_runner STATIC ps1rt/runner/runner.cpp)
