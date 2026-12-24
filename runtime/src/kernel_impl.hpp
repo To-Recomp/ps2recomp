@@ -23,6 +23,7 @@ struct Kernel::Thread {
   bool terminated = false, deleted = false, delete_on_exit = false;
   Cpu cpu;
   std::thread host;
+  std::condition_variable cv;  // the baton: the thread waits here until current_ is its id (see Kernel::hand_over)
   std::function<void(Cpu&)> body;
 };
 

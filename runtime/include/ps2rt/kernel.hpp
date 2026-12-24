@@ -107,6 +107,13 @@ public:
     std::lock_guard<std::mutex> g(mu_);
     devices_.push_back({std::move(tick), ~0ull});
   }
+  // Like add_device, but `tick` runs only when no thread can run and the kernel is about to wait for the next event: whatever the
+  // machine still owes the program at that point (work another thread of the host has not finished) is brought in first. When it
+  // raises an interrupt the kernel looks again before it waits.
+  void add_idle_device(DeviceTick tick) {
+    std::lock_guard<std::mutex> g(mu_);
+    idle_devices_.push_back(std::move(tick));
+  }
   u64 now_ns() { return clock_->now_ns(); }
   // Vertical blanks raised so far (one per guest frame at vblank_hz): with the wall time it is the speed counter of a run.
   u64 vblanks() const { return vblank_count_.load(std::memory_order_relaxed); }
@@ -164,6 +171,7 @@ private:
   void yield_if_urgent(std::unique_lock<std::mutex>& lk, Thread& me);  // a more urgent thread is ready: let it run
   void thread_main(Thread* t);
   void fail(const std::string& why);
+  void wake_all();  // shutdown and the end of the run: every parked host thread looks at its predicate again (mu_ held)
   Thread* find(s32 id);
   Thread& self();
   void end_wait(Thread& t, s32 result);
@@ -209,7 +217,8 @@ private:
   std::unique_ptr<Clock> owned_clock_;
   Clock* clock_ = nullptr;
   std::mutex mu_;
-  std::condition_variable cv_;
+  std::condition_variable cv_;       // the idle loop on the host clock (interrupts and timeline events wake it)
+  std::condition_variable done_cv_;  // run() waits here for the end; the threads wait on their own (Thread::cv)
   std::map<s32, std::unique_ptr<Thread>> threads_;
   std::map<s32, std::deque<Thread*>> ready_;  // by priority
   std::map<s32, std::unique_ptr<Sema>> semas_;
@@ -222,6 +231,7 @@ private:
     u64 due;
   };
   std::vector<Device> devices_;
+  std::vector<DeviceTick> idle_devices_;
   struct Timed {
     u64 at;
     std::function<void()> fn;

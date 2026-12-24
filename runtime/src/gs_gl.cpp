@@ -446,6 +446,10 @@ private:
     ++refused_[why];
     return false;
   }
+  bool refuse_text(const std::string& why) {
+    ++refused_[why];
+    return false;
+  }
   Surf* surface(bool depth, int psm, u32 bp, u32 bw, int rows);
   Surf* find_surface(bool depth, int psm, u32 bp, u32 bw) {
     for (auto& up : surfs_)
@@ -1221,7 +1225,19 @@ bool same_state(const GsDraw& a, const GsDraw& b) {
   return std::memcmp(a.clut, b.clut, 512 * sizeof(u32)) == 0;
 }
 
-bool GlBackend::draw(const GsDraw& d, const GsVtx* v, int n) {
+bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
+  // AFAIL = FB_ONLY with the depth buffer write masked: a pixel that fails the alpha test updates the frame buffer (and, with the mask,
+  // nothing else), exactly as one that passes does, and the depth test gates both alike. The test changes nothing: draw it without.
+  // (The title's decals and the courtyard's shadows are drawn this way; refusing them sent every such primitive through the software
+  // rasterizer and made the frame and depth pages travel to the CPU and back.)
+  GsDraw relaxed;
+  const GsDraw* pd = &d0;
+  if (d0.ate && d0.afail == 1 && d0.atst != 1 && d0.zmsk) {
+    relaxed = d0;
+    relaxed.ate = false;
+    pd = &relaxed;
+  }
+  const GsDraw& d = *pd;
   ++n_draws_;
   if (d.type < 3 && d.type != 6) return refuse("point or line");
   if (d.date) return refuse("destination alpha test");
@@ -1231,7 +1247,11 @@ bool GlBackend::draw(const GsDraw& d, const GsVtx* v, int n) {
     // would differ.
     const bool fails_only_at_zero = (d.atst == 5 && d.aref == 1) || (d.atst == 6 && d.aref == 0) || (d.atst == 7 && d.aref == 0);
     const bool neutral = d.abe && d.bc == 0 && d.bd == 1 && d.ba != 1 && d.bb != 0;
-    if (!(d.afail == 1 && fails_only_at_zero && neutral && !d.pabe)) return refuse("alpha test fail mode");
+    if (!(d.afail == 1 && fails_only_at_zero && neutral && !d.pabe)) {
+      char b[120];
+      std::snprintf(b, sizeof b, "alpha test fail mode (afail %d atst %d aref %d abe %d ztst %d zmsk %d)", d.afail, d.atst, d.aref, d.abe ? 1 : 0, d.ztst, d.zmsk ? 1 : 0);
+      return refuse_text(b);
+    }
   }
   if (d.fbw == 0 || d.fbw > 32) return refuse("frame width");
   const bool f16 = d.fbits == 16;

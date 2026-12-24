@@ -4,6 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
 
 #include "ps2rt/gs.hpp"
 
@@ -28,8 +31,28 @@ public:
   // formats (PRIM, RGBAQ, ST, UV, XYZF2, XYZ2, TEX0, CLAMP, FOG, XYZF3, XYZ3, A+D, NOP).
   void submit(int path, const std::uint8_t* data, std::size_t qwords);
 
-  // Waits until everything submitted so far has been drawn.
+  // Waits until everything submitted so far has been drawn (and, with set_upstream_wait, until the stage that feeds paths 1 and 2 has
+  // handed over everything the program gave it).
   void flush();
+
+  // SIGNAL, FINISH and LABEL writes (GS registers 0x60-0x62) found in a stream. By default the GIF applies them to the GS the moment
+  // the stream reaches them; a thread that registered a vector with capture_events() collects them there instead and the owner of
+  // the vector applies them later, in order, with apply_event() (the VU1 thread does: the machine sees them at a point of the
+  // program's own choosing, not when the host's threads happen to get there).
+  struct Event {
+    std::uint8_t reg = 0;
+    std::uint64_t value = 0;
+  };
+  static void capture_events(std::vector<Event>* into);  // for the calling thread; nullptr stops
+  void apply_event(const Event& e);
+
+  // Something upstream of the GIF (the VU1 thread) works asynchronously on paths 1 and 2 and `wait` brings it up to date: called
+  // before a PATH3 packet is taken (the paths keep the order the program gave them) and by flush(). Never called from the thread
+  // that submits on paths 1 and 2. nullptr removes it.
+  void set_upstream_wait(std::function<void()> wait);
+  bool pipelined() const { return worker_ != nullptr; }
+  // "GIF: 1200 batches of 31 ops on average ..." for the speed summary (empty when the GIF draws in step).
+  std::string stats() const;
 
 private:
   struct Impl;
@@ -38,6 +61,7 @@ private:
   Impl* impl_;
   Gs* gs_;
   Worker* worker_ = nullptr;
+  std::function<void()> upstream_wait_;
 };
 
 }  // namespace ps2rt

@@ -86,7 +86,7 @@ s32 Kernel::terminate_thread(std::unique_lock<std::mutex>&, s32 id) {
   t->state = ThreadState::Dormant;
   t->wait = WaitKind::None;
   t->terminated = true;
-  cv_.notify_all();  // its host thread is parked: let it unwind
+  t->cv.notify_all();  // its host thread is parked: let it unwind
   return ke::kOk;
 }
 

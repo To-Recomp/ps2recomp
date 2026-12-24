@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 #include "ps2rt/cpu.hpp"
 #include "ps2rt/gif.hpp"
@@ -53,9 +54,27 @@ public:
   // `path`, for replay checks (replay.hpp). False when the file cannot be created.
   bool start_capture(const std::string& path, std::uint64_t max_runs);
 
-  // VU1 control registers and memory as the EE sees them (0x11008000 micro memory 16 KiB, 0x1100C000 data memory 16 KiB).
+  // VU1 control registers and memory as the EE sees them (0x11008000 micro memory 16 KiB, 0x1100C000 data memory 16 KiB). With the VU1
+  // thread the pointers are given out after sync().
   std::uint8_t* vu1_micro();
   std::uint8_t* vu1_data();
+
+  // The VU1 on a thread of its own (ADR 0008). The decoder (registers, codes, the arithmetic of UNPACK) stays on the calling thread;
+  // what it does to VU1 (writes to micro and data memory, microprogram starts, DIRECT packets) goes to the VU1 thread as commands
+  // that run in order, so the program goes on while the microprograms run and their packets reach the GIF. The state the program can
+  // see does not depend on how far that thread has got: GS events (SIGNAL, FINISH, LABEL) a microprogram's packets carry are held
+  // back and applied by sync() and at fixed distances of the program's own progress (every `kEventLag` commands posted), never at a
+  // moment the host chose. Needs a Gif that queues its stream (Gif(gs, true)); returns false (and changes nothing) otherwise.
+  // The Vif1 must be destroyed before the Gif.
+  bool enable_async(Gif& gif);
+  // The VU1 thread has done everything posted so far and the GS events of it have been applied to the GS (calling thread: the one
+  // that feeds the VIF). The caller then raises the GS interrupt as for any event (`take_interrupt` of the GS). Returns false when
+  // there was nothing to wait for.
+  bool sync();
+  // Number of commands the program may be ahead of the VU1 thread before the thread that feeds the VIF waits for it.
+  static constexpr unsigned kEventLag = 32;
+  // Run-time counters of the VU1 thread for the speed summary (empty without it).
+  std::string async_stats() const;
 
 private:
   struct Impl;

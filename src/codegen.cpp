@@ -446,6 +446,7 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -562,8 +563,8 @@ int main(int argc, char** argv) {
   std::string iso;
   std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
   std::string wav_path;  // headless: the sound the machine produces, 48 kHz 16-bit stereo, kept valid while it grows
-  bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false, gs_sync = false;
-  std::string gs_kind = "software";                    // --gs software|gl: what draws (the software rasterizer is the reference)
+  bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false, gs_sync = false, vu_sync = false;
+  std::string gs_kind = "software";                    // --gs software|gl|auto: what draws (the software rasterizer is the reference; auto: the OpenGL backend in a window that can have a context, software otherwise)
   bool gs_compare = false;                             // --gs-compare: the OpenGL backend draws beside the software one and the two are compared
   std::vector<double> compare_at;                      // --gs-compare-at SECONDS (repeatable; also at the end of the run)
   struct CaptureReq { double at; std::uint64_t count; std::string path; };
@@ -583,6 +584,7 @@ int main(int argc, char** argv) {
     else if (a == "--iop-cpu-log") iop_cpu_log = true;
     else if (a == "--headless") headless = true;
     else if (a == "--gs-sync") gs_sync = true;
+    else if (a == "--vu-sync") vu_sync = true;  // the VU1 runs on the thread that feeds the VIF (the reference; the default is a thread of its own)
     else if (a == "--gs" && i + 1 < argc) gs_kind = argv[++i];
     else if (a == "--gs-compare") gs_compare = true;
     else if (a == "--gs-compare-at" && i + 1 < argc) { compare_at.push_back(parse_time(argv[++i])); gs_compare = true; }
@@ -730,15 +732,20 @@ int main(int argc, char** argv) {
       s.presented = presented ? presented->load(std::memory_order_relaxed) : 0;
       return s;
     };
+    std::function<std::string()> vu_stats, gif_stats;  // set once the VIF and the GIF exist
     const auto speed_summary = [&]() {
       std::fputs(ps2rt::SpeedMeter::summary(speed_sample()).c_str(), stderr);
       const double guest = static_cast<double>(kernel.now_ns()) * 1e-9;
+      const std::string vu_line = vu_stats ? vu_stats() : std::string();
+      if (!vu_line.empty()) std::fprintf(stderr, "speed: %s\n", vu_line.c_str());
+      const std::string gif_line = gif_stats ? gif_stats() : std::string();
+      if (!gif_line.empty()) std::fprintf(stderr, "speed: %s\n", gif_line.c_str());
       std::fprintf(stderr, "speed: CPU seconds per guest second by thread (the threads alive now): %s\n",
                    ps2rt::format_thread_cpu(ps2rt::sample_thread_cpu(), {}, guest).c_str());
     };
     ps2rt::Gs gs;
     std::unique_ptr<ps2rt::Gs> shadow_gs;
-    if (gs_kind != "software" && gs_kind != "gl") throw std::runtime_error("--gs is software or gl");
+    if (gs_kind != "software" && gs_kind != "gl" && gs_kind != "auto") throw std::runtime_error("--gs is software, gl or auto");
 #ifdef PS2RT_SDL
     // The window comes first when the GS is to draw on it: the OpenGL backend uses the window's context and shows the picture itself.
     std::unique_ptr<ps2rt::SdlFrontend> window;
@@ -752,14 +759,26 @@ int main(int argc, char** argv) {
         return meter->tick(speed_sample(), &r, 1.0) ? ps2rt::SpeedMeter::title("@NS@", r) : std::string();
       };
       for (const bool opengl : {true, false}) {
-        if (opengl && gs_kind != "gl") continue;
+        if (opengl && gs_kind == "software") continue;
         try {
           fo.opengl = opengl;
           window = std::make_unique<ps2rt::SdlFrontend>(gs, iop.pad_input(), fo);
-          break;
         } catch (const std::exception& e) {
           std::fprintf(stderr, "no %swindow (%s)%s\n", opengl ? "OpenGL " : "", e.what(), opengl ? ": trying a plain one" : ": running without one");
+          continue;
         }
+        if (opengl && gs_kind == "auto") {
+          // auto: the backend has to work on this window's context, or the window is made again without one (software GS)
+          std::string why;
+          auto be = ps2rt::make_gl_backend(gs.vram(), &why, window->take_gl_host());
+          if (!be) {
+            std::fprintf(stderr, "--gs auto: no OpenGL backend (%s): the software GS draws\n", why.c_str());
+            window.reset();
+            continue;
+          }
+          gs.set_backend(std::move(be));
+        }
+        break;
       }
       if (window) {
         presented = &window->presented();
@@ -790,6 +809,9 @@ int main(int argc, char** argv) {
     // way: the picture and the hashes are identical).
     ps2rt::Gif gif(gs, !gs_sync && std::thread::hardware_concurrency() > 1);
     ps2rt::Vif1 vif1(*mem, gif);
+    if (!vu_sync) vif1.enable_async(gif);  // false (and nothing changes) when the GIF draws in step
+    vu_stats = [&vif1] { return vif1.async_stats(); };
+    gif_stats = [&gif] { return gif.stats(); };
     ps2rt::EeHardware hardware(*mem, kernel, iop, gs, gif, vif1);
     hardware.log = hw_log;
     mem->hardware = &hardware;

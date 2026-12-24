@@ -49,8 +49,8 @@ Kernel::~Kernel() {
   {
     std::lock_guard<std::mutex> g(mu_);
     shutdown_ = true;
+    wake_all();
   }
-  cv_.notify_all();
   for (auto& t : threads_) {
     if (t.second->host.joinable()) t.second->host.join();
   }
@@ -158,7 +158,13 @@ Kernel::Thread& Kernel::self() {
 void Kernel::fail(const std::string& why) {
   if (fault_.empty()) fault_ = why;
   shutdown_ = true;
+  wake_all();
+}
+
+void Kernel::wake_all() {
   cv_.notify_all();
+  done_cv_.notify_all();
+  for (auto& t : threads_) t.second->cv.notify_all();
 }
 
 // ---- ready queues -----------------------------------------------------------------------------------------------------
@@ -192,7 +198,7 @@ void Kernel::hand_over(std::unique_lock<std::mutex>& lk) {
   for (;;) {
     if (shutdown_) {
       current_ = 0;
-      cv_.notify_all();
+      wake_all();
       return;
     }
     pump();
@@ -210,15 +216,19 @@ void Kernel::hand_over(std::unique_lock<std::mutex>& lk) {
       unready(*t);
       t->state = ThreadState::Running;
       current_ = t->id;
-      cv_.notify_all();
+      t->cv.notify_one();  // only the thread that gets the baton wakes: the others stay parked on their own variables
       return;
+    }
+    if (!idle_devices_.empty()) {
+      for (auto& f : idle_devices_) f(clock_->now_ns(), raised_);
+      if (!raised_.empty()) continue;  // pump() turns them into handler calls
     }
     bool alive = false;
     for (auto& t : threads_) alive = alive || (!t.second->deleted && t.second->state != ThreadState::Dormant);
     if (!alive) {
       current_ = 0;
       done_ = true;
-      cv_.notify_all();
+      done_cv_.notify_all();
       return;
     }
     const u64 deadline = next_deadline();
@@ -233,7 +243,7 @@ void Kernel::hand_over(std::unique_lock<std::mutex>& lk) {
 
 void Kernel::block(std::unique_lock<std::mutex>& lk, Thread& me) {
   hand_over(lk);
-  cv_.wait(lk, [&] { return current_ == me.id || me.terminated || shutdown_; });
+  me.cv.wait(lk, [&] { return current_ == me.id || me.terminated || shutdown_; });
   if (me.terminated || shutdown_) throw ThreadExit{};
 }
 
@@ -250,7 +260,7 @@ void Kernel::thread_main(Thread* t) {
   name_this_thread("ps2-ee");
   tl_self = t;
   std::unique_lock<std::mutex> lk(mu_);
-  cv_.wait(lk, [&] { return current_ == t->id || t->terminated || shutdown_; });
+  t->cv.wait(lk, [&] { return current_ == t->id || t->terminated || shutdown_; });
   if (t->terminated || shutdown_) return;
   lk.unlock();
   bool faulted = false;
@@ -301,10 +311,10 @@ void Kernel::run(const std::function<void(Cpu&)>& main) {
     tp->host = std::thread(&Kernel::thread_main, this, tp);
     make_ready(*tp);
     hand_over(lk);
-    cv_.wait(lk, [&] { return done_ || shutdown_; });
+    done_cv_.wait(lk, [&] { return done_ || shutdown_; });
     shutdown_ = true;
+    wake_all();
   }
-  cv_.notify_all();
   for (auto& t : threads_) {
     if (t.second->host.joinable()) t.second->host.join();
   }

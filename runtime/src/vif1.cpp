@@ -2,17 +2,225 @@
 // VIF1: register file, VIF code decoder (word granular state machine: codes and their data may be split anywhere), UNPACK, MPG,
 // DIRECT and microprogram start. See vif.hpp for the contract.
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <thread>
 
+#include "ps2rt/thread_name.hpp"
 #include "vif1_impl.hpp"
 
 namespace ps2rt {
 
 Vif1::Impl::Impl(Memory& m, GifSink* s, std::unique_ptr<GifSink> own) : mem(m), owned(std::move(own)), sink(s) { vu.sink = s; }
 
+namespace {
+// The feeder may be this many words of commands ahead of the thread (about 16 MiB) before it waits.
+constexpr std::size_t kMaxQueuedWords = 4u << 20;
+}  // namespace
+
+void Vif1::Impl::emit_vec(u32 daddr, u32 lanes, const u32 v[4]) {
+  if (vec_open == ~std::size_t(0)) {
+    vec_open = stage.size();
+    stage.push_back(kVec << 24);
+  }
+  ++stage[vec_open];
+  stage.push_back((daddr << 4) | lanes);
+  stage.insert(stage.end(), v, v + 4);
+}
+
+void Vif1::Impl::emit_words(u32 kind, u32 count, const u32* head, std::size_t nhead, const void* data, std::size_t data_words) {
+  vec_open = ~std::size_t(0);
+  stage.push_back((kind << 24) | count);
+  stage.insert(stage.end(), head, head + nhead);
+  if (data_words) {
+    const std::size_t at = stage.size();
+    stage.resize(at + data_words);
+    std::memcpy(stage.data() + at, data, data_words * 4);
+  }
+}
+
+void Vif1::Impl::submit_direct(const u8* p, std::size_t qwords) {
+  if (!async) {
+    sink->submit(2, p, qwords);
+    return;
+  }
+  emit_words(kDirect, static_cast<u32>(qwords), nullptr, 0, p, qwords * 4);
+}
+
+void Vif1::Impl::execute(const u32* w, std::size_t n) {
+  for (std::size_t i = 0; i < n;) {
+    const u32 hdr = w[i++], kind = hdr >> 24, count = hdr & 0xFFFFFF;
+    switch (kind) {
+      case kVec:
+        for (u32 r = 0; r < count; ++r, i += 5) apply_vec(w[i] >> 4, w[i] & 15, w + i + 1);
+        break;
+      case kMpg: {
+        const u32 first = w[i++];
+        for (u32 k = 0; k < count; ++k) std::memcpy(vu.micro + ((first + k) & 0xFFF) * 4, w + i + k, 4);
+        i += count;
+        break;
+      }
+      case kDirect:
+        sink->submit(2, reinterpret_cast<const u8*>(w + i), count);
+        i += 4 * std::size_t(count);
+        break;
+      case kRun:
+        vu.top = w[i + 1];
+        vu.itop = w[i + 2];
+        run_vu(w[i] == kTpc ? vu.tpc : w[i]);
+        i += 3;
+        break;
+      default: return;  // cannot happen: the commands are made here
+    }
+  }
+}
+
+namespace {
+using Due = std::vector<std::pair<std::uint64_t, std::vector<Gif::Event>>>;
+
+// Waits (lock held) until the thread has finished batch `upto`; an error it met is thrown here, on the program's thread.
+void wait_done(VifQueue& q, std::unique_lock<std::mutex>& lk, std::uint64_t upto) {
+  if (q.done < upto && !q.error) {
+    ++q.waits;
+    q.cv_idle.wait(lk, [&] { return q.done >= upto || q.error; });
+  }
+  if (q.error) std::rethrow_exception(q.error);
+}
+
+// Takes the GS events of the batches up to `upto` (lock held; they are applied after it is released, in order).
+void take_events(VifQueue& q, std::uint64_t upto, Due& due) {
+  while (!q.events.empty() && q.events.front().first <= upto) {
+    due.push_back(std::move(q.events.front()));
+    q.events.pop_front();
+  }
+  q.released = std::max(q.released, upto);
+}
+}  // namespace
+
+void Vif1::Impl::post() {
+  vec_open = ~std::size_t(0);
+  VifQueue& q = *async;
+  std::unique_lock<std::mutex> lk(q.mu);
+  if (q.error) std::rethrow_exception(q.error);
+  if (!stage.empty()) {
+    if (q.queued_words >= kMaxQueuedWords) {
+      ++q.stalls;
+      q.cv_space.wait(lk, [&] { return q.queued_words < kMaxQueuedWords; });
+    }
+    q.queued_words += stage.size();
+    q.commands += stage.size();
+    q.batches.push_back(std::move(stage));
+    ++q.posted;
+    const bool wake = q.idle.exchange(false);
+    stage.clear();
+    stage.reserve(1024);
+    if (wake) {
+      lk.unlock();
+      q.cv_work.notify_one();
+      lk.lock();
+    }
+  }
+  // The program stays at a fixed distance from the thread: what batches older than that did to the GS is applied now, whatever the
+  // thread's speed (it is waited for when it is behind).
+  if (q.posted <= q.released + Vif1::kEventLag) return;
+  const std::uint64_t upto = q.posted - Vif1::kEventLag;
+  wait_done(q, lk, upto);
+  Due due;
+  take_events(q, upto, due);
+  lk.unlock();
+  for (auto& d : due)
+    for (const Gif::Event& e : d.second) gif->apply_event(e);
+}
+
+void Vif1::Impl::worker() {
+  name_this_thread("ps2-vu1");
+  VifQueue& q = *async;
+  std::vector<Gif::Event> found;
+  Gif::capture_events(&found);
+  std::unique_lock<std::mutex> lk(q.mu);
+  for (;;) {
+    q.cv_work.wait(lk, [&] { return q.stop || !q.batches.empty(); });
+    if (q.batches.empty()) return;
+    std::vector<u32> batch = std::move(q.batches.front());
+    q.batches.pop_front();
+    q.queued_words -= batch.size();
+    const bool failed = q.error != nullptr;
+    q.cv_space.notify_all();
+    lk.unlock();
+    std::exception_ptr err;
+    if (!failed) {
+      try {
+        execute(batch.data(), batch.size());
+      } catch (...) {
+        err = std::current_exception();
+      }
+    }
+    lk.lock();
+    ++q.done;
+    if (err && !q.error) q.error = err;
+    if (!found.empty()) {
+      q.events.emplace_back(q.done, std::move(found));
+      found.clear();
+    }
+    if (q.batches.empty()) q.idle = true;
+    q.cv_idle.notify_all();
+  }
+}
+
+bool Vif1::enable_async(Gif& g) {
+  Impl& s = *impl_;
+  if (s.async) return true;
+  if (!g.pipelined()) return false;
+  s.gif = &g;
+  s.async.reset(new VifQueue);
+  Impl* ip = impl_;
+  s.async->thread = std::thread([ip] { ip->worker(); });
+  s.async->thread_id = s.async->thread.get_id();
+  g.set_upstream_wait([ip] {
+    VifQueue& q = *ip->async;
+    if (std::this_thread::get_id() == q.thread_id) return;
+    std::unique_lock<std::mutex> lk(q.mu);
+    const std::uint64_t target = q.posted;
+    if (q.done < target && !q.error) q.cv_idle.wait(lk, [&] { return q.done >= target || q.error; });
+  });
+  return true;
+}
+
+bool Vif1::sync() {
+  Impl& s = *impl_;
+  if (!s.async) return false;
+  VifQueue& q = *s.async;
+  std::unique_lock<std::mutex> lk(q.mu);
+  const std::uint64_t target = q.posted;
+  if (q.released >= target && !q.error) return false;
+  wait_done(q, lk, target);
+  Due due;
+  take_events(q, target, due);
+  lk.unlock();
+  for (auto& d : due)
+    for (const Gif::Event& e : d.second) s.gif->apply_event(e);
+  return true;
+}
+
+std::string Vif1::async_stats() const {
+  const Impl& s = *impl_;
+  if (!s.async) return std::string();
+  VifQueue& q = *s.async;
+  std::lock_guard<std::mutex> g(q.mu);
+  char b[200];
+  std::snprintf(b, sizeof b, "VU1 thread: %llu batches, %.1f M command words, the program waited %llu times for it (%llu for room)", static_cast<unsigned long long>(q.posted),
+                static_cast<double>(q.commands) * 1e-6, static_cast<unsigned long long>(q.waits), static_cast<unsigned long long>(q.stalls));
+  return b;
+}
+
 bool Vif1::start_capture(const std::string& path, std::uint64_t max_runs) {
+  sync();  // the thread is idle: it does not touch `cap` while it is being set up
   impl_->cap.reset(new replay::Vu1Writer(path));
   if (!impl_->cap->ok()) impl_->cap.reset();
   impl_->cap_max = max_runs;
@@ -21,7 +229,21 @@ bool Vif1::start_capture(const std::string& path, std::uint64_t max_runs) {
 }
 
 Vif1::Vif1(Memory& mem, GifSink& sink) : impl_(new Impl(mem, &sink, nullptr)) {}
-Vif1::~Vif1() { delete impl_; }
+
+Vif1::~Vif1() {
+  Impl& s = *impl_;
+  if (s.async) {
+    VifQueue& q = *s.async;
+    s.gif->set_upstream_wait(nullptr);
+    {
+      std::lock_guard<std::mutex> g(q.mu);
+      q.stop = true;
+    }
+    q.cv_work.notify_all();  // the thread runs what is queued and ends
+    q.thread.join();
+  }
+  delete impl_;
+}
 
 namespace {
 inline u32 load(const u8* p) { u32 v; std::memcpy(&v, p, 4); return v; }
@@ -94,10 +316,15 @@ void Vif1::Impl::run_vu(u32 addr) {
 void Vif1::Impl::start_vu(u32 addr) {
   top = tops;
   itop = itops;
-  vu.top = top;
-  vu.itop = itop;
   stat ^= kDbf;
   tops = (base + ((stat & kDbf) ? ofst : 0)) & 0x3FF;
+  if (async) {
+    const u32 head[3] = {addr, top, itop};
+    emit_words(kRun, 0, head, 3, nullptr, 0);
+    return;
+  }
+  vu.top = top;
+  vu.itop = itop;
   run_vu(addr);
 }
 
@@ -132,7 +359,7 @@ void Vif1::Impl::decode(u32 w) {
     case 0x07: mark = imm; stat |= kMrk; break;
     case 0x10: case 0x11: case 0x13: break;  // FLUSHE / FLUSH / FLUSHA: everything is synchronous
     case 0x14: case 0x15: start_vu(imm & 0x7FF); break;  // MSCAL / MSCALF
-    case 0x17: start_vu(vu.tpc); break;                  // MSCNT
+    case 0x17: start_vu(async ? kTpc : vu.tpc); break;                  // MSCNT
     case 0x20: st = St::Mask; left = 1; return;
     case 0x30: st = St::Row; left = 4; return;
     case 0x31: st = St::Col; left = 4; return;
@@ -187,7 +414,7 @@ void Vif1::Impl::write_vec(const u32 d[4]) {
   const u32 g = up_done / up_wl, c = up_done % up_wl;
   const u32 daddr = (up_cl >= up_wl ? up_base + g * up_cl + c : up_base + up_done) & 0x3FF;
   const u32 j = c < 3 ? c : 3;
-  u8* dst = vu.data + daddr * 16;
+  u32 out[4] = {0, 0, 0, 0}, lanes = 0;
   for (u32 f = 0; f < 4; ++f) {
     const u32 m = up_mask ? (mask >> (2 * f + 8 * j)) & 3 : 0;
     u32 v;
@@ -202,8 +429,11 @@ void Vif1::Impl::write_vec(const u32 d[4]) {
     } else {
       continue;
     }
-    std::memcpy(dst + 4 * f, &v, 4);
+    out[f] = v;
+    lanes |= 1u << f;
   }
+  if (async) emit_vec(daddr, lanes, out);
+  else apply_vec(daddr, lanes, out);
   ++up_done;
 }
 
@@ -255,9 +485,14 @@ std::size_t Vif1::Impl::step(const u8* p, std::size_t n) {
     case St::Mpg: {
       data_started = true;
       const u32 k = static_cast<u32>(std::min<std::size_t>(n, left));
-      for (u32 i = 0; i < k; ++i) {
-        std::memcpy(vu.micro + mpg_word * 4, p + 4 * i, 4);
-        mpg_word = (mpg_word + 1) & 0xFFF;
+      if (async) {
+        emit_words(kMpg, k, &mpg_word, 1, p, k);
+        mpg_word = (mpg_word + k) & 0xFFF;
+      } else {
+        for (u32 i = 0; i < k; ++i) {
+          std::memcpy(vu.micro + mpg_word * 4, p + 4 * i, 4);
+          mpg_word = (mpg_word + 1) & 0xFFF;
+        }
       }
       left -= k;
       num = left / 2;
@@ -269,7 +504,7 @@ std::size_t Vif1::Impl::step(const u8* p, std::size_t n) {
       std::size_t used;
       if (qhave == 0 && n >= 4) {
         const u32 k = static_cast<u32>(std::min<std::size_t>(n / 4, left));
-        sink->submit(2, p, k);
+        submit_direct(p, k);
         left -= k;
         used = 4u * k;
       } else {
@@ -278,7 +513,7 @@ std::size_t Vif1::Impl::step(const u8* p, std::size_t n) {
         qhave += k;
         used = k;
         if (qhave == 4) {
-          sink->submit(2, reinterpret_cast<const u8*>(qbuf), 1);
+          submit_direct(reinterpret_cast<const u8*>(qbuf), 1);
           qhave = 0;
           --left;
         }
@@ -356,8 +591,14 @@ void Vif1::Impl::fbrst(u32 v) {
   drain();
 }
 
-void Vif1::write(const std::uint8_t* data, std::size_t qwords) { impl_->feed(data, qwords * 4); }
-void Vif1::write_words(const std::uint8_t* data, std::size_t words) { impl_->feed(data, words); }
+void Vif1::write(const std::uint8_t* data, std::size_t qwords) {
+  impl_->feed(data, qwords * 4);
+  if (impl_->async) impl_->post();
+}
+void Vif1::write_words(const std::uint8_t* data, std::size_t words) {
+  impl_->feed(data, words);
+  if (impl_->async) impl_->post();
+}
 bool Vif1::path3_masked() const { return impl_->path3; }
 
 bool Vif1::take_interrupt() {
@@ -365,8 +606,14 @@ bool Vif1::take_interrupt() {
   impl_->irq_pending = false;
   return was;
 }
-std::uint8_t* Vif1::vu1_micro() { return impl_->vu.micro; }
-std::uint8_t* Vif1::vu1_data() { return impl_->vu.data; }
+std::uint8_t* Vif1::vu1_micro() {
+  sync();
+  return impl_->vu.micro;
+}
+std::uint8_t* Vif1::vu1_data() {
+  sync();
+  return impl_->vu.data;
+}
 
 std::uint32_t Vif1::reg_read(std::uint32_t o) {
   Impl& s = *impl_;
@@ -402,7 +649,10 @@ void Vif1::reg_write(std::uint32_t o, std::uint32_t v) {
   }
   switch (o) {
     case 0x00: s.stat = (s.stat & ~Impl::kFdr) | (v & Impl::kFdr); break;
-    case 0x10: s.fbrst(v); break;
+    case 0x10:
+      s.fbrst(v);
+      if (s.async) s.post();
+      break;
     case 0x20: s.err = v & 7; break;
     case 0x30: s.mark = v & 0xFFFF; s.stat &= ~Impl::kMrk; break;
     case 0x40: s.cycle_reg = v & 0xFFFF; break;

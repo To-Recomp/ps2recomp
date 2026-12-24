@@ -69,7 +69,7 @@ void Kernel::dispatch(Cpu& c, int nr) {
       exit_code_ = static_cast<int>(arg(0));
       done_ = true;
       shutdown_ = true;
-      cv_.notify_all();
+      wake_all();
       throw ThreadExit{};
     case 2: ret(0); return;  // SetGsCrt
     case 1: case 6: case 7: case 12: case 123: case 135:  // ResetEE, LoadExecPS2, ExecPS2, Interrupt2Iop, ExecOSD, ExecPSX

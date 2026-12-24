@@ -279,6 +279,45 @@ void shader_blends() {
   CHECK(r.gl.backend_fallbacks() == 0, "shader blends fell back %llu times", static_cast<unsigned long long>(r.gl.backend_fallbacks()));
 }
 
+// AFAIL = FB_ONLY with the depth write masked is the same as no alpha test: the failing pixels update the frame buffer like the others.
+// Drawn by the host backend, not refused (the software path costs the surfaces' pages a trip to the CPU and back).
+void alpha_fail_fb_only_with_masked_depth() {
+  for (int ztst = 1; ztst <= 3; ++ztst) {
+    for (int blend = 0; blend < 2; ++blend) {
+      Rig r;
+      if (!r.ok) return;
+      setup(r, 0, true);
+      r.zbuf(140, 0, true);  // Z32, writes masked
+      clear(r, 0x30607090);
+      // ATE GREATER aref 100, AFAIL FB_ONLY, depth test ZTST
+      r.reg(0x47, 1ull | (6ull << 1) | (100ull << 4) | (1ull << 12) | (1ull << 16) | (static_cast<u64>(ztst) << 17));
+      if (blend) r.reg(0x42, 0 | (1u << 2) | (0u << 4) | (1u << 6));  // (Cs - Cd) * As + Cd
+      r.prim(3, IIP | (blend ? ABE : 0));
+      r.rgba(250, 30, 30, 20); r.xyz(20, 20, 1000);
+      r.rgba(30, 250, 30, 128); r.xyz(300, 30, 1000);  // alphas up to 128: a blend factor above 1 is the shader path's business, not this test's
+      r.rgba(30, 30, 250, 90); r.xyz(100, 300, 1000);
+      r.rgba(250, 250, 30, 120); r.xyz(200, 60, 500);
+      r.rgba(30, 250, 250, 40); r.xyz(500, 80, 500);
+      r.rgba(250, 30, 250, 128); r.xyz(260, 330, 500);
+      const Diff d = compare(r, 0, 0, 10, 640, 448);
+      CHECK(d.far == 0 && d.eq + d.w2 > 0.999, "afail FB_ONLY, masked depth, ztst %d blend %d: %.4f equal, far %.5f worst %d", ztst, blend, d.eq, d.far, d.worst);
+      CHECK(r.gl.backend_fallbacks() == 0, "afail FB_ONLY with masked depth fell back %llu times (ztst %d blend %d)", static_cast<unsigned long long>(r.gl.backend_fallbacks()), ztst, blend);
+    }
+  }
+  // with the depth write on, a failing pixel must not write depth: the host backend leaves that to the software rasterizer, same picture
+  Rig r;
+  if (!r.ok) return;
+  setup(r, 0, true);
+  clear(r, 0x30607090);
+  r.reg(0x47, 1ull | (6ull << 1) | (100ull << 4) | (1ull << 12) | (1ull << 16) | (2ull << 17));
+  r.prim(3, IIP);
+  r.rgba(250, 30, 30, 20); r.xyz(20, 20, 1000);
+  r.rgba(30, 250, 30, 220); r.xyz(300, 30, 1000);
+  r.rgba(30, 30, 250, 90); r.xyz(100, 300, 1000);
+  const Diff d = compare(r, 0, 0, 10, 640, 448);
+  CHECK(d.far == 0 && d.eq + d.w2 > 0.999, "afail FB_ONLY with depth writes: %.4f equal, far %.5f worst %d", d.eq, d.far, d.worst);
+}
+
 // The scene the title draws most: triangle strips with a T8 texture, alpha test (A >= 1, FB_ONLY on failure), blending, a 16 bit depth
 // buffer (Z16S) and fog.
 void title_state() {
@@ -703,6 +742,7 @@ int main() {
   blending_and_alpha_test();
   shader_blends();
   title_state();
+  alpha_fail_fb_only_with_masked_depth();
   depth_test();
   frame_16bit_and_24bit();
   render_to_texture_and_copy();
