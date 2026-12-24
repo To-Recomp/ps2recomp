@@ -446,6 +446,14 @@ Core::FastFn Core::fast_unchecked(const Dec& d, int clean, int cm) {
 }
 
 void force_sse2(bool on) { g_force_sse2.store(on, std::memory_order_relaxed); }
+bool avx2_cpu() {
+#ifdef PS2RT_VU1_AVX2
+  static const bool avx2 = cpu_has_avx2();
+  return avx2;
+#else
+  return false;
+#endif
+}
 bool avx2_active() {
 #ifdef PS2RT_VU1_AVX2
   static const bool avx2 = cpu_has_avx2();

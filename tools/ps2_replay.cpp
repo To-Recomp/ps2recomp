@@ -2,7 +2,7 @@
 // ps2-replay: runs a capture file (see ps2rt/replay.hpp) through one implementation of the unit it was taken from and prints hashes, so
 // that two implementations (or two builds) can be compared on the same input without the game.
 //
-//   ps2-replay vu1 FILE [--engine fast|interp|ref] [--sse2] [--limit N] [--times N]
+//   ps2-replay vu1 FILE [--engine jit|fast|interp|ref] [--sse2] [--limit N] [--times N]
 //       (fast: the block engine, interp: the pair interpreter it falls back on, ref: the frozen interpreter of tests/vu1_ref) every recorded microprogram run is started again from the recorded machine; the state hash after the run and the hash of
 //       the packets it sent are compared with the ones the capturing run recorded (they come from the interpreter). Prints the
 //       counts, the wall time and a hash of all results; exit status 1 when a run differs.
@@ -91,8 +91,8 @@ int run_vu1(const std::string& file, std::uint64_t limit, int times, bool skip_r
                 static_cast<unsigned long long>(bad), static_cast<unsigned long long>(all), busy, static_cast<unsigned long long>(core->cycle),
                 core->cycle ? busy * 1e9 / static_cast<double>(core->cycle) : 0.0);
     if constexpr (std::is_same_v<CoreT, vu1::Core>)
-      std::printf("block engine: %llu pairs in %llu blocks (%llu left early), %llu pairs by the interpreter\n", static_cast<unsigned long long>(core->stats.block_pairs),
-                  static_cast<unsigned long long>(core->stats.blocks), static_cast<unsigned long long>(core->stats.early_exits), static_cast<unsigned long long>(core->stats.interp_pairs));
+      std::printf("block engine: %llu pairs in %llu blocks (%llu left early), %llu pairs by the interpreter, %llu blocks run as machine code\n", static_cast<unsigned long long>(core->stats.block_pairs),
+                  static_cast<unsigned long long>(core->stats.blocks), static_cast<unsigned long long>(core->stats.early_exits), static_cast<unsigned long long>(core->stats.interp_pairs), static_cast<unsigned long long>(core->stats.native_blocks));
     bad_total += static_cast<int>(bad);
   }
   return bad_total ? 1 : 0;
@@ -101,11 +101,11 @@ int run_vu1(const std::string& file, std::uint64_t limit, int times, bool skip_r
 int do_vu1(const std::string& file, const std::string& engine, std::uint64_t limit, int times) {
   if (engine == "ref") return run_vu1<vu1ref::Core>(file, limit, times);
   if (engine == "none") return run_vu1<vu1::Core>(file, limit, times, true);  // only the replay's own work (reading, hashing): subtract it from a count of instructions
-  if (engine != "fast" && engine != "interp") {
-    std::fprintf(stderr, "engine is fast, interp, ref or none\n");
+  if (engine != "jit" && engine != "fast" && engine != "interp") {
+    std::fprintf(stderr, "engine is jit, fast, interp, ref or none\n");
     return 2;
   }
-  vu1::set_default_engine(engine == "interp" ? vu1::Engine::Interp : vu1::Engine::Fast);
+  vu1::set_default_engine(engine == "interp" ? vu1::Engine::Interp : engine == "fast" ? vu1::Engine::Fast : vu1::Engine::Jit);
   return run_vu1<vu1::Core>(file, limit, times);
 }
 
@@ -203,12 +203,12 @@ int do_gs(const std::string& file, std::uint64_t hash_every, int threads, int ti
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fputs("usage: ps2-replay vu1 FILE [--engine fast|interp|ref] [--sse2] [--limit N] [--times N]\n"
+    std::fputs("usage: ps2-replay vu1 FILE [--engine jit|fast|interp|ref] [--sse2] [--limit N] [--times N]\n"
                "       ps2-replay gs FILE [--hash-every OPS] [--threads N] [--backend software|gl] [--compare] [--dump PREFIX PSM BP BW W H] [--ops N] [--trace FROM TO] [--dump-vram FILE] [--chunk OPS] [--times N]\n", stderr);
     return 2;
   }
   const std::string mode = argv[1], file = argv[2];
-  std::string engine = "fast", backend = "software";
+  std::string engine = "jit", backend = "software";
   std::uint64_t limit = 0, hash_every = 0;
   int times = 1, threads = -1;
   bool compare = false;

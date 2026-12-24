@@ -14,9 +14,10 @@ Engine initial_engine() {
   if (const char* e = std::getenv("PS2RT_VU_ENGINE")) {
     if (std::strcmp(e, "interp") == 0) return Engine::Interp;
     if (std::strcmp(e, "fast") == 0) return Engine::Fast;
+    if (std::strcmp(e, "jit") == 0) return Engine::Jit;
   }
 #ifdef PS2RT_VU1_SSE
-  return Engine::Fast;
+  return Engine::Jit;  // (the block engine where the machine code back end is not available)
 #else
   return Engine::Interp;
 #endif
@@ -322,7 +323,7 @@ bool Core::step(int& pend, bool& e_next) {
 }
 
 void Core::run(u32 start) {
-  if (engine == Engine::Fast) run_fast(start);
+  if (engine != Engine::Interp) run_fast(start);
   else run_interp(start);
 }
 

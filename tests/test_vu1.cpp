@@ -45,8 +45,8 @@ void run_all() {
 
 int main() {
   try {
-    // every case on both VU1 engines: the pair interpreter (the reference) and the block engine
-    for (const char* engine : {"interp", "fast"}) {
+    // every case on both VU1 engines: the pair interpreter (the reference), the block engine and the machine code back end
+    for (const char* engine : {"interp", "fast", "jit"}) {
       ps2rt::set_vu1_engine(engine);
       run_all();
     }

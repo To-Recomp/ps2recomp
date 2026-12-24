@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "vu1.hpp"
+#include "vu1_block.hpp"
+#include "vu1_jit.hpp"
 
 #ifdef PS2RT_VU1_SSE
 
@@ -20,64 +22,6 @@
 
 namespace ps2rt::vu1 {
 namespace blk {
-
-constexpr u32 kMaxPairs = 128;  // a block without a branch or an E bit stops here (the next block starts at the next pair)
-
-enum : u8 { kCtlBranch = 1, kCtlE = 2, kLoi = 4, kDyn = 8, kSplit = 16, kFlagEv = 32, kClipEv = 64 };
-enum : u8 { kCmNone = 0, kCmVf = 1, kCmAcc = 2 };  // where the upper half's result goes
-
-struct Op;
-using LoFn = void (*)(Core&, const Op&);
-
-struct Op {
-  Core::FastFn up = nullptr;  // the FMAC half without the vf waits (null: nothing to do)
-  LoFn lo = nullptr;          // the lower half (null: nothing to do)
-  Core::Dec d;                // operands of the upper half (and how its result is committed)
-  u32 off = 0;                // cycle the lower half runs at and the results are committed at, relative to the block's entry (stalls included)
-  u32 offu = 0;               // the cycle the upper half runs at: the stalls of its own reads only (a Q read sees Q at this cycle)
-  u32 lraw = 0;               // the lower word (a LOI pair: the immediate)
-  s32 imm = 0;
-  u16 target = 0;             // branch target
-  u8 flags = 0;
-  u8 cm = kCmNone;
-  u8 lit = 0, lis = 0, lft = 0, lfs = 0, lfd = 0, ldest = 0;
-};
-
-struct Write {  // a result that becomes readable `rel` cycles after the block's entry
-  u32 rel;
-  u16 pair;
-  u8 reg, mask;  // vf register and lanes (dest layout), or the VI register of an ILW result with mask 0 and ialu set
-  bool ialu;
-};
-
-struct Entry {  // a read of a register the block has not written before: it must be ready by the cycle the half runs at (`thr` after the entry)
-  u16 pair;
-  u8 reg, mask;
-  bool ialu;
-  u32 thr;
-};
-
-struct Block {
-  u32 start = 0, len = 0, cover = 1, total = 0;
-  u32 entry_mask = 0;  // vf registers with an entry check
-  bool ialu_entries = false;
-  u32 exit_mask = 0;   // vf registers with a result still in flight at the end
-  u8 ctl = 0;     // kCtlBranch, kCtlE: the block ends with that pair and its delay slot
-  int grp = -1;   // index of the control pair
-  std::vector<Op> ops;
-  std::vector<Entry> entries;
-  std::vector<Write> writes;       // all, in pair order
-  std::vector<Write> exit_writes;  // those still in flight at the end (all of them for a block of under 4 cycles)
-};
-
-struct LInfo {
-  u8 rd1 = 0, m1 = 0, rd2 = 0, m2 = 0;  // vf registers read, with the lanes the interpreter waits for
-  u8 hz1 = 0;                           // the lanes of rd1 the instruction really reads (a different set for MR32, whose wait the interpreter computes from the wrong lanes)
-  u8 wr = 0, wm = 0;                    // vf register written, with lanes
-  u8 ialu_w = 0;                        // VI register an ILW/ILWR result arrives in 4 cycles later
-  u8 vrd1 = 0, vrd2 = 0;                // VI registers a branch reads (and waits for)
-  bool branch = false, dyn = false, ok = true;
-};
 
 // What a lower instruction reads and writes, for the plan; mirrors the waits Core::lower makes.
 LInfo lower_info(u32 raw) {
@@ -234,10 +178,10 @@ void pick_lower(u32 raw, Op& o, const LInfo& li, u32 pc) {
   o.target = static_cast<u16>((pc + 1 + static_cast<u32>(imm11)) & 0x7FF);
   o.lo = &lo_thunk;
   switch (op) {
-    case 0x00: o.lo = o.lft ? &lo_lq : nullptr; return;
-    case 0x01: o.lo = &lo_sq; return;
-    case 0x04: o.lo = o.lit ? &lo_ilw : nullptr; return;  // the result's latency is in the plan
-    case 0x05: o.lo = &lo_isw; return;
+    case 0x00: o.lo = o.lft ? &lo_lq : nullptr; o.lk = kLkLq; return;
+    case 0x01: o.lo = &lo_sq; o.lk = kLkSq; return;
+    case 0x04: o.lo = o.lit ? &lo_ilw : nullptr; o.lk = kLkIlw; return;  // the result's latency is in the plan
+    case 0x05: o.lo = &lo_isw; o.lk = kLkIsw; return;
     case 0x08: o.imm = static_cast<s32>(((raw >> 10) & 0x7800) | (raw & 0x7FF)); o.lo = o.lit ? &lo_iaddiu : nullptr; return;
     case 0x09: o.imm = static_cast<s32>(((raw >> 10) & 0x7800) | (raw & 0x7FF)); o.lo = o.lit ? &lo_isubiu : nullptr; return;
     case 0x12: o.lo = &lo_fcand; return;
@@ -267,7 +211,7 @@ void pick_lower(u32 raw, Op& o, const LInfo& li, u32 pc) {
     default: break;
   }
   switch ((fd << 2) | (f & 3)) {
-    case 48: o.lo = o.lft ? &lo_move : nullptr; return;
+    case 48: o.lo = o.lft ? &lo_move : nullptr; o.lk = kLkMove; return;
     case 52: o.lo = &lo_lqi; return;
     case 54: o.lo = &lo_lqd; return;
     case 53: o.lo = &lo_sqi; return;
@@ -436,6 +380,9 @@ std::unique_ptr<Block> translate(Core& c, u32 start) {
         }
       }
       o.up = Core::fast_unchecked(o.d, (ac ? 1 : 0) | (bc ? 2 : 0), cmode);
+      o.ac = ac;
+      o.bc = bc;
+      o.cmode = static_cast<u8>(cmode);
       direct = cmode != 0;
     }
     if (p.has_up) {
@@ -562,7 +509,10 @@ u32 entry_limit(Core& c, const Block& b) {
   return limit;
 }
 
-inline void commit_block(Core& c, const Op& o) {
+}  // namespace
+
+namespace blk {
+void commit_block(Core& c, const Op& o) {
   const Core::Dec& d = o.d;
   if (o.cm == kCmVf) {
     put_vf(c, d.ufd, d.udest, _mm_load_si128(reinterpret_cast<const __m128i*>(c.ures)));
@@ -577,9 +527,12 @@ inline void commit_block(Core& c, const Op& o) {
     c.uclip = false;  // (the interpreter's commit looks at it)
   }
 }
+}  // namespace blk
+
+namespace {
 
 // Runs the first `limit` pairs of the block. Returns true when the program ended; `ran` is the number of pairs executed.
-bool exec(Core& c, const Block& b, u32 limit, int& pend, bool& e_next, u32& ran) {
+bool exec(Core& c, const Block& b, u32 limit, int& pend, bool& e_next, u32& ran, bool native) {
   const u64 E = c.cycle;
   const Op* ops = b.ops.data();
   u32 k = 0;
@@ -587,6 +540,13 @@ bool exec(Core& c, const Block& b, u32 limit, int& pend, bool& e_next, u32& ran)
   // a block of 4 cycles or more outlives everything that was in flight when it began (a result is ready 4 cycles after the write)
   const u32 old_pend = c.vf_pend;
   if (b.total >= 4 && limit == b.len) c.vf_pend = 0;
+  if (native && b.fn && limit == b.len) {  // machine code: all the pairs, from the machine as it is at entry
+    const u32 r = b.fn(&c, E);
+    mismatch = (r >> 31) != 0;
+    k = r & 0x7FFFFFFFu;
+    if (!mismatch) c.cycle = E + b.total - 1;  // (the cycle the last pair ran at)
+    limit = 0;
+  }
   for (; k < limit; ++k) {
     const Op& o = ops[k];
     c.cycle = E + o.offu;
@@ -642,6 +602,7 @@ void Core::run_fast(u32 start) {
   int pend = -1;
   bool e_next = false;
   u32 n = 0;
+  const bool use_jit = engine == Engine::Jit && jit::available() && avx2_active();
   for (;;) {
     if (n >= kMaxInstructions) {
       char buf[128];
@@ -651,16 +612,20 @@ void Core::run_fast(u32 start) {
     }
     if (pend < 0 && !e_next) {
       std::unique_ptr<Block>& slot = bc.tab[pc];
-      if (!slot) slot = translate(*this, pc);
+      if (!slot) {
+        slot = translate(*this, pc);
+        if (use_jit && slot->len) jit::compile(*this, *slot);
+      }
       const Block& b = *slot;
       if (b.len && n + b.len <= kMaxInstructions) {
         const u32 limit = entry_limit(*this, b);
         if (limit) {
           u32 ran = 0;
-          const bool done = exec(*this, b, limit, pend, e_next, ran);
+          const bool done = exec(*this, b, limit, pend, e_next, ran, use_jit);
           n += ran;
           stats.block_pairs += ran;
           ++stats.blocks;
+          if (use_jit && b.fn && limit == b.len) ++stats.native_blocks;
           if (ran < b.len) ++stats.early_exits;
           if (done) break;
           continue;

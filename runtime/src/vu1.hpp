@@ -35,8 +35,9 @@ struct Pending {  // the result of the upper instruction, committed after the lo
 // Which engine runs the microprograms. Interp: the pair-by-pair interpreter (decoded pairs, dynamic pipeline model), the reference.
 // Fast: the block engine (vu1_block.cpp, ADR 0009): programs decoded once into basic blocks whose stalls are resolved when the block is
 // made, with the interpreter as the fallback for everything it does not take. Both leave identical machines.
-enum class Engine : u8 { Interp, Fast };
-Engine default_engine();            // Fast where the CPU has SSE2, the engine tests and --vu-engine change it
+// Jit: the blocks of the block engine written out as x86-64 machine code (vu1_jit.cpp, ADR 0010); the block engine where that is not possible.
+enum class Engine : u8 { Interp, Fast, Jit };
+Engine default_engine();            // Jit where the CPU has AVX2 (x86-64 Linux, Windows), else Fast where it has SSE2; the engine tests and --vu-engine change it
 void set_default_engine(Engine e);
 
 class Core {
@@ -55,7 +56,7 @@ public:
   Core();
   Engine engine = default_engine();
   // What the block engine did (counters for tools and tests): pairs run in blocks and by the interpreter, blocks started, blocks left before their end.
-  struct Stats { u64 block_pairs = 0, interp_pairs = 0, blocks = 0, early_exits = 0; } stats;
+  struct Stats { u64 block_pairs = 0, interp_pairs = 0, blocks = 0, early_exits = 0, native_blocks = 0; } stats;
   // Runs from instruction index `start` until the E bit (plus its delay slot). Throws Fault after kMaxInstructions pairs.
   void run(u32 start);
   void run_interp(u32 start);
@@ -187,6 +188,7 @@ public:
 // run both; avx2_active() says which a pair decoded now gets.
 void force_sse2(bool on);
 bool avx2_active();
+bool avx2_cpu();  // the CPU has AVX2 (and the OS saves the YMM registers), whatever force_sse2 says
 
 }  // namespace vu1
 }  // namespace ps2rt
