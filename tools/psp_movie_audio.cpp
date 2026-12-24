@@ -3,6 +3,8 @@
 // reports what comes out: streams, frame counts, peak and RMS per second, silent frames. Game independent.
 //   psp-movie-audio [--wav out.wav] [--at3 out.at3] [--seconds] movie.pmf...      (--wav and --at3 take one movie)
 // --at3 writes the undecoded frames as an ATRAC3plus RIFF file, so another decoder (FFmpeg) can be compared with this one.
+// --y4m out.y4m decodes the picture stream instead and writes it as YUV4MPEG2 (4:2:0, one frame per access unit, in the order they come out of the
+// decoder), so FFmpeg's `-f rawvideo` decode of the same file can be compared with it; the line it prints counts frames and time stamps.
 // Exit status 1 when a movie has no audio stream, no decodable frame, or only silence.
 #include <algorithm>
 #include <cmath>
@@ -42,6 +44,60 @@ static bool write_at3(const std::string& path, const std::vector<std::vector<u8>
   std::ofstream o(path, std::ios::binary);
   o.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
   return bool(o);
+}
+
+// Decodes every access unit of the movie; writes a Y4M file when `y4m_path` is not empty.
+static bool analyse_video(const std::string& path, const std::string& y4m_path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    std::printf("%s: cannot open\n", path.c_str());
+    return false;
+  }
+  std::vector<u8> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  Psmf info;
+  if (!info.open(file.data(), file.size()) || !info.video_stream()) {
+    std::printf("%s: not a PSMF with video\n", path.c_str());
+    return false;
+  }
+  MpegPlayer player;
+  player.reset();
+  player.select(true, false);
+  player.feed(file.data(), file.size());
+  player.end_of_data();
+  std::ofstream out;
+  if (!y4m_path.empty()) out.open(y4m_path, std::ios::binary);
+  if (!y4m_path.empty() && !out) {
+    std::printf("  cannot write %s\n", y4m_path.c_str());
+    return false;
+  }
+  unsigned units = 0, pictures = 0, missing = 0, backwards = 0;
+  s64 last_pts = -1;
+  Psmf::AccessUnit au;
+  h264::Frame fr;
+  while (player.next_video(au)) {
+    ++units;
+    if (!player.decode_video(au, fr)) {
+      ++missing;
+      continue;
+    }
+    if (fr.pts < last_pts) ++backwards;
+    last_pts = fr.pts;
+    if (!y4m_path.empty()) {
+      if (pictures == 0) {
+        char head[96];
+        std::snprintf(head, sizeof head, "YUV4MPEG2 W%d H%d F30000:1001 Ip A1:1 C420jpeg\n", fr.w, fr.h);
+        out << head;
+      }
+      out << "FRAME\n";
+      out.write(reinterpret_cast<const char*>(fr.y.data()), std::streamsize(fr.y.size()));
+      out.write(reinterpret_cast<const char*>(fr.u.data()), std::streamsize(fr.u.size()));
+      out.write(reinterpret_cast<const char*>(fr.v.data()), std::streamsize(fr.v.size()));
+    }
+    ++pictures;
+  }
+  std::printf("%s: %u access units, %u pictures, %u without a picture, %u time stamps going backwards, %dx%d\n", path.c_str(), units, pictures,
+              missing, backwards, fr.w, fr.h);
+  return pictures != 0;
 }
 
 static bool analyse(const std::string& path, const std::string& wav_path, const std::string& at3_path, bool per_second) {
@@ -116,20 +172,22 @@ static bool analyse(const std::string& path, const std::string& wav_path, const 
 }
 
 int main(int argc, char** argv) {
-  std::string wav, at3;
-  bool per_second = false;
+  std::string wav, at3, y4m;
+  bool video = false, per_second = false;
   std::vector<std::string> files;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--wav") && i + 1 < argc) wav = argv[++i];
     else if (!std::strcmp(argv[i], "--at3") && i + 1 < argc) at3 = argv[++i];
+    else if (!std::strcmp(argv[i], "--y4m") && i + 1 < argc) y4m = argv[++i], video = true;
+    else if (!std::strcmp(argv[i], "--video")) video = true;
     else if (!std::strcmp(argv[i], "--seconds")) per_second = true;
     else files.push_back(argv[i]);
   }
-  if (files.empty() || ((!wav.empty() || !at3.empty()) && files.size() != 1)) {
-    std::fprintf(stderr, "usage: psp-movie-audio [--wav out.wav] [--at3 out.at3] [--seconds] movie.pmf...   (--wav and --at3 take one movie)\n");
+  if (files.empty() || ((!wav.empty() || !at3.empty() || !y4m.empty()) && files.size() != 1)) {
+    std::fprintf(stderr, "usage: psp-movie-audio [--wav out.wav] [--at3 out.at3] [--y4m out.y4m] [--video] [--seconds] movie.pmf...   (--wav, --at3 and --y4m take one movie)\n");
     return 2;
   }
   bool ok = true;
-  for (const auto& f : files) ok = analyse(f, wav, at3, per_second) && ok;
+  for (const auto& f : files) ok = (video ? analyse_video(f, y4m) : analyse(f, wav, at3, per_second)) && ok;
   return ok ? 0 : 1;
 }
