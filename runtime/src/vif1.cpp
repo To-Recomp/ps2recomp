@@ -18,8 +18,8 @@
 namespace ps2rt {
 
 bool set_vu1_engine(const std::string& name) {
-  if (name != "fast" && name != "interp") return false;
-  vu1::set_default_engine(name == "fast" ? vu1::Engine::Fast : vu1::Engine::Interp);
+  if (name != "jit" && name != "fast" && name != "interp") return false;
+  vu1::set_default_engine(name == "jit" ? vu1::Engine::Jit : name == "fast" ? vu1::Engine::Fast : vu1::Engine::Interp);
   return true;
 }
 

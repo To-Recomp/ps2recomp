@@ -1,6 +1,6 @@
 # 0009: VU1: a block engine that plans the pipeline once, the interpreter kept as the reference
 
-Status: accepted; `--vu-engine interp` keeps the pair interpreter, `fast` (the default where the CPU has SSE2) is the block engine.
+Status: accepted; `--vu-engine interp` keeps the pair interpreter, `fast` is the block engine (ADR 0010 writes its blocks out as machine code, `jit`, which is now the default where the CPU has AVX2; `fast` is the default with SSE2 only).
 
 ## Context
 

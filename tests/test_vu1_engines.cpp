@@ -14,7 +14,7 @@ using namespace ps2rt;
 
 namespace {
 
-std::uint64_t g_block_pairs = 0, g_interp_pairs = 0, g_early = 0;  // what the block engine did over all the programs
+std::uint64_t g_block_pairs = 0, g_interp_pairs = 0, g_early = 0, g_native = 0;  // what the block engine and the machine code back end did over all the programs
 int g_fail = 0;
 #define CHECK(c, ...) do { if (!(c)) { std::printf("FAIL line %d: ", __LINE__); std::printf(__VA_ARGS__); std::printf("\n"); ++g_fail; } } while (0)
 
@@ -233,13 +233,14 @@ void run_sequence(int seed_info, const std::vector<Prog>& progs) {
   Sink s2;
   std::string e2;
   run_all(ref, s2, e2);
-  for (int e = 0; e < 2; ++e) {
+  for (int e = 0; e < 3; ++e) {
     vu1::Core c;
-    c.engine = e ? vu1::Engine::Fast : vu1::Engine::Interp;
+    c.engine = e == 0 ? vu1::Engine::Interp : e == 1 ? vu1::Engine::Fast : vu1::Engine::Jit;
     Sink s1;
     std::string e1;
     run_all(c, s1, e1);
     if (e) { g_block_pairs += c.stats.block_pairs; g_interp_pairs += c.stats.interp_pairs; g_early += c.stats.early_exits; }
+    if (e == 2) g_native += c.stats.native_blocks;
     CHECK(e1 == e2, "sequence %d (engine %d): fault '%s' vs reference '%s'", seed_info, e, e1.c_str(), e2.c_str());
     if (!e1.empty() || !e2.empty()) continue;
     replay::Vu1Regs a, b;
@@ -274,8 +275,10 @@ void run_one(int seed_info) {
     vu1::force_sse2(variant == 1);
     const std::uint64_t ci = check_engine(p, regs, data, ref, s2, e2, seed_info, variant, vu1::Engine::Interp);
     const std::uint64_t cf = check_engine(p, regs, data, ref, s2, e2, seed_info, variant, vu1::Engine::Fast);
-    // the block engine's cycle count (what the flags and the Q/P latencies were timed by) is the interpreter's
-    if (ci != cf) for (std::size_t i = 0; i < p.pairs.size(); ++i) std::printf("    %2zu: %08x %08x\n", i, static_cast<std::uint32_t>(p.pairs[i] >> 32), static_cast<std::uint32_t>(p.pairs[i]));
+    const std::uint64_t cj = check_engine(p, regs, data, ref, s2, e2, seed_info, variant, vu1::Engine::Jit);
+    // the block engine's and the machine code's cycle count (what the flags and the Q/P latencies were timed by) is the interpreter's
+    CHECK(ci == cj, "program %d (variant %d): cycles %llu (machine code) vs %llu (interpreter)", seed_info, variant, static_cast<unsigned long long>(cj), static_cast<unsigned long long>(ci));
+    if (ci != cf || ci != cj) for (std::size_t i = 0; i < p.pairs.size(); ++i) std::printf("    %2zu: %08x %08x\n", i, static_cast<std::uint32_t>(p.pairs[i] >> 32), static_cast<std::uint32_t>(p.pairs[i]));
     CHECK(ci == cf, "program %d (variant %d): cycles %llu (block engine) vs %llu (interpreter)", seed_info, variant, static_cast<unsigned long long>(cf), static_cast<unsigned long long>(ci));
   }
   vu1::force_sse2(false);
@@ -324,6 +327,7 @@ int main(int argc, char** argv) {
   }
   // the sequences must have run mostly in blocks, and left some of them before their end (entry stalls, waits for Q/P): else nothing was tested
   CHECK(g_block_pairs > 5 * g_interp_pairs && g_early > 0, "block engine ran %llu pairs in blocks, %llu in the interpreter, %llu early exits", static_cast<unsigned long long>(g_block_pairs), static_cast<unsigned long long>(g_interp_pairs), static_cast<unsigned long long>(g_early));
+  CHECK(!vu1::avx2_cpu() || g_native > 0, "no block ran as machine code on a CPU with AVX2");
   if (g_fail) {
     std::printf("%d check(s) failed\n", g_fail);
     return 1;
