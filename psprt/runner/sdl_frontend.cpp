@@ -167,24 +167,32 @@ void SdlFrontend::publish_frame(const Frame& f) {
 
 void SdlFrontend::queue_audio(const s16* stereo, u32 frames) { impl_->queue.push(stereo, frames); }
 
-// Waits `us` microseconds. With PSPRT_SPIN_WAIT=1 (the default on Windows with 4 or more hardware threads; 0 turns it off) the core is kept busy instead of sleeping: a core that idles for
-// half of every video frame is clocked down by the power management, and the next frame's work then runs at a fraction of the speed (800 MHz to 3 GHz on
-// the i7-6700K the soak runs use: frames of 5 ms took 30 ms). Waits longer than 50 ms (the sound device stopped) sleep.
+// Waits `us` microseconds. On Windows with 4 or more hardware threads (PSPRT_SPIN_WAIT=1 forces it elsewhere, 0 turns it off) the last PSPRT_SPIN_US microseconds
+// of the wait (default 1500) keep the core busy instead of sleeping, the rest sleeps. The busy part matters: a core that idles for half of every video
+// frame is clocked down by the power management and the next frame's work then runs at a fraction of the speed (800 MHz to 3 GHz on the i7-6700K the
+// soak runs use: frames of 5 ms took 30 ms); but spinning the whole wait burns one core at 100 %. Waits longer than 50 ms (the sound device stopped) sleep.
 static void wait_hot(u32 us) {
-  static const bool spin = [] {
+  struct Spin {
+    bool on;
+    u32 us;
+  };
+  static const Spin spin = [] {
+    Spin r{false, 1500};
     const char* e = std::getenv("PSPRT_SPIN_WAIT");
 #ifdef _WIN32
-    if (!e) return std::thread::hardware_concurrency() >= 4;  // a machine with fewer cores needs the idle one for the sound and window threads
-    return std::atoi(e) != 0;
+    r.on = e ? std::atoi(e) != 0 : std::thread::hardware_concurrency() >= 4;  // a machine with fewer cores needs the idle one for the sound and window threads
 #else
-    return e && std::atoi(e) != 0;
+    r.on = e && std::atoi(e) != 0;
 #endif
+    if (const char* u = std::getenv("PSPRT_SPIN_US")) r.us = static_cast<u32>(std::max(0, std::atoi(u)));
+    return r;
   }();
-  if (!spin || us > 50000) {
+  if (!spin.on || us > 50000) {
     std::this_thread::sleep_for(std::chrono::microseconds(us));
     return;
   }
   const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(us);
+  if (us > spin.us) std::this_thread::sleep_for(std::chrono::microseconds(us - spin.us));
   while (std::chrono::steady_clock::now() < end) {
 #if defined(__SSE2__) || defined(_M_X64)
     _mm_pause();
