@@ -112,7 +112,7 @@ void wait_for_packet(Cpu& c) { sys(c, 50); }  // SleepThread: the SIF0 handler w
 
 void test_sif_protocol() {
   Env e;
-  e.kernel->run([](Cpu& c) {
+  e.kernel->run([&e](Cpu& c) {
     Memory& m = *c.mem;
     g_main = sys(c, 47);
     sys(c, 18, 5, 0x100100, 0, 0);  // AddDmacHandler(SIF0)
@@ -138,12 +138,16 @@ void test_sif_protocol() {
         CHECK(m.rd<u32>(end + 36) != 0 && m.rd<u32>(end + 40) != 0);  // server and its buffer
       } else {
         CHECK(m.rd<u32>(end + 36) == 0);                // no such server: the client sees NULL
+        CHECK(e.iop->bind_unanswered(sid));             // remembered: the program asks again until a module registers it
       }
       if (sid == 0x80001234u) {
         m.wr<u32>(0x330000 + 36, m.rd<u32>(end + 36));  // cd->server
         m.wr<u32>(0x330000 + 20, m.rd<u32>(end + 40));  // cd->buf
       }
     }
+
+    e.iop->add_service(0x80009999, echo_plus_one);  // the server registers later: the bind is no longer unanswered
+    CHECK(!e.iop->bind_unanswered(0x80009999));
 
     // A call with a request sent to the server's buffer beforehand; the reply data lands in the recv buffer before the end packet.
     const u32 sd = m.rd<u32>(0x330000 + 36), buf = m.rd<u32>(0x330000 + 20), recv = kScratch + 0x4000, send = kScratch + 0x3000;
