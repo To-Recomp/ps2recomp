@@ -659,6 +659,34 @@ void texture_is_the_frame_being_drawn() {
   if (std::getenv("GL_TEST_VERBOSE")) std::printf("%s\n", r.gl.backend()->stats().c_str());
 }
 
+// A glow pass: triangles over the whole frame sample the frame itself 1:1 (the texture is taller than the rows drawn, clamped) and add it
+// to what is there. The second pass of the same state must read what the first wrote, not what the frame held before it.
+void glow_passes_read_what_the_pass_before_wrote() {
+  Rig r;
+  if (!r.ok) return;
+  setup(r);
+  r.frame(0, 8, 0);
+  r.scissor(0, 511, 0, 447);
+  clear(r, 0xFF000000, 512, 448);
+  for (int i = 0; i < 8; ++i) sprite(r, i * 64, 0, i * 64 + 64, 448, 0xFF000000u | (20u + 14u * i) | ((10u + 9u * i) << 8) | ((90u - 8u * i) << 16), 0);
+  sprite(r, 100, 100, 300, 260, 0xFF204080, 0);
+  r.reg(0x06, 0ull | (8ull << 14) | (0ull << 20) | (9ull << 26) | (9ull << 30));  // the frame itself, 512 x 512 CT32 at 0, modulate, RGB
+  r.reg(0x14, 0);
+  r.reg(0x08, 1 | (1 << 2));  // clamp
+  r.reg(0x42, 1 | (2 << 2));  // (Cd - 0) * As + Cs
+  for (int pass = 0; pass < 3; ++pass) {
+    for (int t = 0; t < 2; ++t) {
+      r.prim(3, TME | FST | ABE);
+      r.rgba(128, 128, 128, 0x3F);
+      const double xs[2][3] = {{0, 0, 512}, {0, 512, 512}}, ys[2][3] = {{0, 448, 448}, {0, 448, 0}};
+      for (int i = 0; i < 3; ++i) { r.uv(xs[t][i], ys[t][i]); r.xyz(xs[t][i], ys[t][i]); }
+    }
+  }
+  const Diff d = compare(r, 0, 0, 8, 512, 448);
+  CHECK(d.worst <= 3 && d.far == 0, "glow passes: %.5f equal, %.5f within 2, worst %d", d.eq, d.w2, d.worst);
+  if (std::getenv("GL_TEST_VERBOSE")) std::printf("%s\n", r.gl.backend()->stats().c_str());
+}
+
 // Pixels sent by a transfer to the frame and to the Z buffer are what the next primitives draw over and depth test against.
 void uploads_to_surfaces(int zpsm_reg, int z_xfer_psm) {
   Rig r;
@@ -878,6 +906,7 @@ int main() {
   texels_from_surfaces();
   frame_and_depth_share_pages();
   texture_is_the_frame_being_drawn();
+  glow_passes_read_what_the_pass_before_wrote();
   sprite_ending_on_a_page_row_leaves_shared_pages();
   uploads_to_surfaces(0xA, 0x3A);
   uploads_to_surfaces(0x2, 0x32);
