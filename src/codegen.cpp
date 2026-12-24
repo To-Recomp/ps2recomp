@@ -1049,6 +1049,7 @@ int main(int argc, char** argv) {
     kernel.run(program);
 #endif
     std::printf("program ended, exit code %d\n", kernel.exit_code());
+    dump_peeks();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "stopped: %s\n", e.what());
     dump_trace();
