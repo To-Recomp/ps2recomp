@@ -83,19 +83,43 @@ void Core::push_flag_slow(u32 kind, u32 a, u32 b) {
   ++fev_n;
 }
 
+namespace {
+// For a byte of a MAC flag word (two of its four lane nibbles: zero 3..0, sign 7..4, ...): bit 0 if the low nibble is not zero, bit 1 if the high one is.
+struct NowTable {
+  u8 t[256];
+  NowTable() {
+    for (u32 x = 0; x < 256; ++x) t[x] = static_cast<u8>(((x & 0xF) ? 1 : 0) | ((x >> 4) ? 2 : 0));
+  }
+};
+const NowTable g_now;
+}  // namespace
+
 void Core::flush_flags() {
   if (q_pend && cycle >= q_ready) settle_q();  // the D/I status bits come with Q
-  while (fev_n && fev[fev_head].ready <= cycle) {
-    const FlagEv& e = fev[fev_head];
+  u32 n = fev_n, head = fev_head;
+  if (!n || fev[head].ready > cycle) return;
+  // The events that are due, in order: the last MAC event sets the MAC flags and the four low status bits, and every one of them sets its
+  // bits in the sticky half of the status (4 lanes of one kind of flag at once: zero, sign, underflow, overflow).
+  u32 last_mac = 0, low = 0, sticky = 0;
+  bool any = false;
+  while (n && fev[head].ready <= cycle) {
+    const FlagEv& e = fev[head];
     if (e.kind == 0) {
-      mac = e.a & 0xFFFF;
-      const u32 now = (e.a & 0xF ? 1u : 0u) | ((e.a >> 4) & 0xF ? 2u : 0u) | ((e.a >> 8) & 0xF ? 4u : 0u) | ((e.a >> 12) & 0xF ? 8u : 0u);
-      status = (status & 0xFF0u) | now | (now << 6);
+      last_mac = e.a & 0xFFFF;
+      low = g_now.t[last_mac & 0xFF] | (g_now.t[last_mac >> 8] << 2);
+      sticky |= low;
+      any = true;
     } else {
       clip = ((clip << 6) | e.a) & 0xFFFFFFu;
     }
-    fev_head = (fev_head + 1) & 15;
-    --fev_n;
+    head = (head + 1) & 15;
+    --n;
+  }
+  fev_head = head;
+  fev_n = n;
+  if (any) {
+    mac = last_mac;
+    status = (status & 0xFF0u) | low | (sticky << 6);
   }
 }
 
