@@ -1581,6 +1581,12 @@ bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
     pd = &relaxed;
   }
   const GsDraw& d = *pd;
+  if (const char* want = debug_on() ? std::getenv("PS2RT_GL_PRINT_DRAW") : nullptr) {
+    if (n_draws_ == std::strtoull(want, nullptr, 0))
+      std::fprintf(stderr, "[gs-gl] draw %llu: type %d n %d iip %d tme %d fge %d abe %d fst %d scissor %d..%d x %d..%d ofs %d,%d fpsm %02x fbp %u fbw %u fbmsk %08x zpsm %02x zbp %u ztst %d zmsk %d ate %d atst %d afail %d aref %u ba %d bb %d bc %d bd %d fix %d tpsm %02x tbp %u tbw %u tw %d th %d tcc %d tfx %d wms %d wmt %d mag %d min %d v0 (%d,%d,z %u) v1 (%d,%d)%s\n",
+                   static_cast<unsigned long long>(n_draws_), d.type, n, d.iip, d.tme, d.fge, d.abe, d.fst, d.sy0, d.sy1, d.sx0, d.sx1, d.ofx, d.ofy, d.fpsm, d.fbp, d.fbw, d.fbmsk, d.zpsm, d.zbp, d.ztst, d.zmsk, d.ate, d.atst, d.afail, d.aref, d.ba, d.bb, d.bc, d.bd, d.fix, d.tpsm, d.tbp, d.tbw, d.tw, d.th, d.tcc, d.tfx, d.wms, d.wmt, d.mag_lin, d.min_lin,
+                   v[0].x, v[0].y, v[0].z, n > 1 ? v[1].x : 0, n > 1 ? v[1].y : 0, n > 2 ? "" : "");
+  }
   ++n_draws_;
   if (d.type < 3 && d.type != 6) return refuse("point or line");
   if (d.date) return refuse("destination alpha test");
