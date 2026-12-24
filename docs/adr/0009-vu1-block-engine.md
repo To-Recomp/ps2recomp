@@ -28,8 +28,8 @@ Measured on the capture of 8000 runs from guest 380 s (`ps2-replay vu1`, 20.2 M 
 ## Verification
 
 - `ps2rt_vu1_engine_tests`: random microprograms (the 70 000 of ADR 0004, now also 2 of every 4 as sequences: loops with a counter and a backward branch with results in flight at the loop head, and three programs one after the other on the same machine with micro memory rewritten between them) run on the frozen reference, the interpreter and the block engine, with and without AVX2 routines: every register, flag, the data memory, the XGKICK packets, the faults, **and the final cycle count** of the interpreter and the block engine must be equal. The test fails if the block engine did not run most pairs or never left a block early.
-- `ps2-replay vu1 FILE --engine fast|interp|ref`: 8000 captured runs, results hash `5424f449bee3552a` on all three, equal to the recorded hashes.
-- Scripted US run, deterministic clock, `--gs gl`: RAM and GS hashes at 100, 200, 300 and 400 s guest time, before and after (see platforms.md M19).
+- `ps2-replay vu1 FILE --engine fast|interp|ref`: 8000 captured runs, results hash `5424f449bee3552a` on all three, equal to the recorded hashes. Cost on that capture (user instructions per VU cycle, `perf stat` minus the replay's own work): interpreter 289 (264 after the flag flush of PR 69), block engine 233 when first merged, 192 with the FMAC constants loaded from memory, 182 with the batched flag flush.
+- Scripted US run, deterministic clock, `--gs gl`: RAM and GS hashes at 100, 200, 300 and 400 s guest time, before and after (the toa-recomp `docs/platforms.md`, section "M19-vu1 findings").
 
 ## Consequences
 
