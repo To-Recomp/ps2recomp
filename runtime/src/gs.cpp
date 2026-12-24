@@ -341,6 +341,53 @@ void Impl::host_write(const u8* data, std::size_t bytes) {
     if (++ix == xw) { ix = 0; ++iy; }
   };
   std::size_t i = 0;
+  // Whole pixels of the usual orientation, in the formats whose pixels are whole bytes of memory (or nibbles): a row of the rectangle is
+  // walked a page at a time with one table row, the pixels copied from the stream as they are.
+  const bool bulk = xorder == 0 && ncarry == 0 &&
+                    (xpsm == gsmem::kCT32 || xpsm == gsmem::kZ32 || xpsm == gsmem::kCT16 || xpsm == gsmem::kCT16S || xpsm == gsmem::kZ16 || xpsm == gsmem::kZ16S || xpsm == gsmem::kT8 || xpsm == gsmem::kT4);
+  if (bulk) {
+    const std::size_t bpp = bits >= 8 ? static_cast<std::size_t>(bits / 8) : 0;  // 0: nibbles
+    const u64 left = xtotal - xdone;
+    const u64 npix = bpp ? std::min<u64>(bytes / bpp, left) : std::min<u64>(static_cast<u64>(bytes) * 2, left);
+    u64 p = 0;  // pixels of this chunk done
+    while (p < npix) {
+      const u32 x = xsax + ix, y = xsay + iy;
+      const u32 run = static_cast<u32>(std::min<u64>(npix - p, xw - ix));
+      const u16* prow = fm.pix + ((y & qmask) << fm.pw_sh);
+      const u64 rowbase = static_cast<u64>(xbp) + static_cast<u64>((y >> fm.ph_sh) * ppr) * 32u;
+      for (u32 k = 0; k < run;) {
+        const u32 xx = x + k;
+        const u32 seg = std::min<u32>(run - k, (pmask + 1) - (xx & pmask));
+        const u64 base = (rowbase + static_cast<u64>(xx >> fm.pw_sh) * 32u) * static_cast<u64>(fm.upb);
+        const u16* pr = prow + (xx & pmask);
+        if (bpp == 4) {
+          const u8* src = data + (p + k) * 4;
+          for (u32 j = 0; j < seg; ++j) std::memcpy(vram + (static_cast<u32>(base + pr[j]) & fm.cap_mask) * 4u, src + j * 4u, 4);
+        } else if (bpp == 2) {
+          const u8* src = data + (p + k) * 2;
+          for (u32 j = 0; j < seg; ++j) std::memcpy(vram + (static_cast<u32>(base + pr[j]) & fm.cap_mask) * 2u, src + j * 2u, 2);
+        } else if (bpp == 1) {
+          const u8* src = data + (p + k);
+          for (u32 j = 0; j < seg; ++j) vram[static_cast<u32>(base + pr[j]) & fm.cap_mask] = src[j];
+        } else {
+          for (u32 j = 0; j < seg; ++j) {
+            const u64 pi = p + k + j;
+            const u32 nib = (data[pi >> 1] >> ((pi & 1) * 4)) & 0xFu;
+            const u32 unit = static_cast<u32>(base + pr[j]) & fm.cap_mask;
+            u8& b = vram[unit >> 1];
+            const int sh = static_cast<int>(unit & 1) * 4;
+            b = static_cast<u8>((b & ~(0xF << sh)) | (nib << sh));
+          }
+        }
+        k += seg;
+      }
+      p += run;
+      xdone += run;
+      ix += run;
+      if (ix == xw) { ix = 0; ++iy; }
+    }
+    i = bpp ? static_cast<std::size_t>(p) * bpp : static_cast<std::size_t>((p + 1) / 2);
+  }
   if (bits == 4) {
     for (; i < bytes && xdone < xtotal; ++i) {
       put(data[i] & 0xF);
