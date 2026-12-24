@@ -11,7 +11,7 @@
 namespace ps2rt::vu1::jit {
 
 enum : int { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
-enum : int { kCcE = 4, kCcNe = 5 };
+enum : int { kCcB = 2, kCcAe = 3, kCcE = 4, kCcNe = 5, kCcL = 12, kCcGe = 13, kCcLe = 14, kCcG = 15 };
 
 struct Mem {
   int base, index, scale;  // index -1: none; scale is the shift (0..3)
@@ -95,6 +95,15 @@ public:
   void mov_mr16(const Mem& m, int r) { gm(false, {0x89}, r, m, true); }
   void mov_mi32(const Mem& m, u32 v) { gm(false, {0xC7}, 0, m); imm32(v); }
   void movzx_rm16(int r, const Mem& m) { gm(false, {0x0F, 0xB7}, r, m); }
+  void movsx_rm16(int r, const Mem& m) { gm(false, {0x0F, 0xBF}, r, m); }
+  void add_rm32(int r, const Mem& m) { gm(false, {0x03}, r, m); }
+  void sub_rm32(int r, const Mem& m) { gm(false, {0x2B}, r, m); }
+  void and_rm32(int r, const Mem& m) { gm(false, {0x23}, r, m); }
+  void or_rm32(int r, const Mem& m) { gm(false, {0x0B}, r, m); }
+  void sub_rm64(int r, const Mem& m) { gm(true, {0x2B}, r, m); }
+  void cmp_ri64_8(int r, u32 v) { gr(true, {0x83}, 7, r); byte(v); }
+  void cmp_rr32(int a, int b2) { gr(false, {0x39}, b2, a); }  // a - b2
+  void movsx_rr16(int dst, int src) { gr(false, {0x0F, 0xBF}, dst, src); }
   void lea(int r, const Mem& m) { gm(true, {0x8D}, r, m); }
   void mov_rr64(int dst, int src) { gr(true, {0x89}, src, dst); }
   void mov_rr32(int dst, int src) { gr(false, {0x89}, src, dst); }
@@ -107,6 +116,7 @@ public:
   void add_rr32(int dst, int src) { gr(false, {0x01}, src, dst); }
   void cmp_rr64(int a, int b2) { gr(true, {0x39}, b2, a); }  // a - b2
   void cmp_mi8(const Mem& m, u32 v) { gm(false, {0x80}, 7, m); byte(v); }
+  void cmp_mi32_8(const Mem& m, u32 v) { gm(false, {0x83}, 7, m); byte(v); }
   void sub_ri64(int r, u32 v) { gr(true, {0x81}, 5, r); imm32(v); }
   void add_ri64(int r, u32 v) { gr(true, {0x81}, 0, r); imm32(v); }
   void push(int r) { if (r >= 8) byte(0x41); byte(0x50 + (r & 7)); }

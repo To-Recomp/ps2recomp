@@ -182,40 +182,40 @@ void pick_lower(u32 raw, Op& o, const LInfo& li, u32 pc) {
     case 0x01: o.lo = &lo_sq; o.lk = kLkSq; return;
     case 0x04: o.lo = o.lit ? &lo_ilw : nullptr; o.lk = kLkIlw; return;  // the result's latency is in the plan
     case 0x05: o.lo = &lo_isw; o.lk = kLkIsw; return;
-    case 0x08: o.imm = static_cast<s32>(((raw >> 10) & 0x7800) | (raw & 0x7FF)); o.lo = o.lit ? &lo_iaddiu : nullptr; return;
-    case 0x09: o.imm = static_cast<s32>(((raw >> 10) & 0x7800) | (raw & 0x7FF)); o.lo = o.lit ? &lo_isubiu : nullptr; return;
+    case 0x08: o.imm = static_cast<s32>(((raw >> 10) & 0x7800) | (raw & 0x7FF)); o.lo = o.lit ? &lo_iaddiu : nullptr; o.lk = kLkIaddiu; return;
+    case 0x09: o.imm = static_cast<s32>(((raw >> 10) & 0x7800) | (raw & 0x7FF)); o.lo = o.lit ? &lo_isubiu : nullptr; o.lk = kLkIsubiu; return;
     case 0x12: o.lo = &lo_fcand; return;
     case 0x13: o.lo = &lo_fcor; return;
     case 0x16: o.imm = static_cast<s32>(((raw >> 10) & 0x800) | (raw & 0x7FF)); o.lo = o.lit ? &lo_fsand : &lo_thunk; return;
     case 0x17: o.imm = static_cast<s32>(((raw >> 10) & 0x800) | (raw & 0x7FF)); o.lo = o.lit ? &lo_fsor : &lo_thunk; return;
     case 0x1A: o.lo = o.lit ? &lo_fmand : &lo_thunk; return;
     case 0x1C: o.lo = o.lit ? &lo_fcget : &lo_thunk; return;
-    case 0x20: o.lo = &lo_b; return;
-    case 0x28: o.lo = &lo_ibeq; return;
-    case 0x29: o.lo = &lo_ibne; return;
-    case 0x2C: o.lo = &lo_ibltz; return;
-    case 0x2D: o.lo = &lo_ibgtz; return;
-    case 0x2E: o.lo = &lo_iblez; return;
-    case 0x2F: o.lo = &lo_ibgez; return;
+    case 0x20: o.lo = &lo_b; o.lk = kLkB; return;
+    case 0x28: o.lo = &lo_ibeq; o.lk = kLkIbeq; return;
+    case 0x29: o.lo = &lo_ibne; o.lk = kLkIbne; return;
+    case 0x2C: o.lo = &lo_ibltz; o.lk = kLkIbltz; return;
+    case 0x2D: o.lo = &lo_ibgtz; o.lk = kLkIbgtz; return;
+    case 0x2E: o.lo = &lo_iblez; o.lk = kLkIblez; return;
+    case 0x2F: o.lo = &lo_ibgez; o.lk = kLkIbgez; return;
     case 0x40: break;
     default: return;
   }
   const unsigned fd = (raw >> 6) & 31, f = raw & 63;
   (void)li;
   switch (f) {
-    case 0x30: o.lo = o.lfd ? &lo_iadd : nullptr; return;
-    case 0x31: o.lo = o.lfd ? &lo_isub : nullptr; return;
-    case 0x32: o.imm = static_cast<s32>(fd << 27) >> 27; o.lo = o.lit ? &lo_iaddi : nullptr; return;
-    case 0x34: o.lo = o.lfd ? &lo_iand : nullptr; return;
-    case 0x35: o.lo = o.lfd ? &lo_ior : nullptr; return;
+    case 0x30: o.lo = o.lfd ? &lo_iadd : nullptr; o.lk = kLkIadd; return;
+    case 0x31: o.lo = o.lfd ? &lo_isub : nullptr; o.lk = kLkIsub; return;
+    case 0x32: o.imm = static_cast<s32>(fd << 27) >> 27; o.lo = o.lit ? &lo_iaddi : nullptr; o.lk = kLkIaddi; return;
+    case 0x34: o.lo = o.lfd ? &lo_iand : nullptr; o.lk = kLkIand; return;
+    case 0x35: o.lo = o.lfd ? &lo_ior : nullptr; o.lk = kLkIor; return;
     default: break;
   }
   switch ((fd << 2) | (f & 3)) {
     case 48: o.lo = o.lft ? &lo_move : nullptr; o.lk = kLkMove; return;
-    case 52: o.lo = &lo_lqi; return;
-    case 54: o.lo = &lo_lqd; return;
-    case 53: o.lo = &lo_sqi; return;
-    case 55: o.lo = &lo_sqd; return;
+    case 52: o.lo = &lo_lqi; o.lk = kLkLqi; return;
+    case 54: o.lo = &lo_lqd; o.lk = kLkLqd; return;
+    case 53: o.lo = &lo_sqi; o.lk = kLkSqi; return;
+    case 55: o.lo = &lo_sqd; o.lk = kLkSqd; return;
     default: return;
   }
 }
@@ -250,6 +250,8 @@ void sync_code(Core& c) {
     const u32 end = std::min<u32>(2048, s + bc.tab[s]->cover);
     if (prefix[end] != prefix[s]) bc.tab[s].reset();
   }
+  for (u32 s = 0; s < 2048; ++s)
+    if (bc.tab[s]) bc.tab[s]->succ[0] = bc.tab[s]->succ[1] = nullptr;  // (a successor may be gone)
 }
 
 struct Plan {
@@ -422,6 +424,28 @@ std::unique_ptr<Block> translate(Core& c, u32 start) {
       if (pcw + 1 > 0x7FF) break;
       examined = pcw + 2;
       if (!analyze(c, pcw + 1, delay) || delay.e || delay.branch) break;
+      // A conditional branch forward does not end the block: it goes on with the pairs after the delay slot, and is left after the delay slot if the
+      // branch is taken (the plan is the one of the pairs that follow when it is not).
+      const u32 lop = pl.op.lraw >> 25;
+      const bool cond = pl.branch && (lop == 0x28 || lop == 0x29 || (lop >= 0x2C && lop <= 0x2F));
+      if (cond && pl.op.imm >= 2 && b->ops.size() + 2 < kMaxPairs) {
+        add(pl, static_cast<u32>(b->ops.size()));
+        add(delay, static_cast<u32>(b->ops.size()));
+        b->ops.back().flags |= kSideEnd;
+        Exit x;
+        x.pairs = static_cast<u32>(b->ops.size());
+        x.total = off;
+        for (const Write& w : b->writes) {
+          if (w.pair >= x.pairs || !(x.total < 4 || w.rel > x.total)) continue;
+          x.writes.push_back(w);
+          if (w.ialu) x.ialu_hi_rel = w.rel;
+          else { x.mask |= 1u << w.reg; x.vf_hi_rel = w.rel; }
+        }
+        b->ops.back().side = static_cast<u16>(b->sides.size());
+        b->sides.push_back(std::move(x));
+        pcw += 2;
+        continue;
+      }
       b->grp = static_cast<int>(b->ops.size());
       b->ctl = pl.e ? kCtlE : kCtlBranch;
       add(pl, static_cast<u32>(b->ops.size()));
@@ -443,6 +467,8 @@ std::unique_ptr<Block> translate(Core& c, u32 start) {
     if (b->total < 4 || w.rel > b->total) {
       b->exit_writes.push_back(w);
       if (!w.ialu) b->exit_mask |= 1u << w.reg;
+      if (w.ialu) b->ialu_hi_rel = w.rel;
+      else b->vf_hi_rel = w.rel;
     }
   for (const Entry& e : b->entries) {
     if (e.ialu) b->ialu_entries = true;
@@ -452,24 +478,17 @@ std::unique_ptr<Block> translate(Core& c, u32 start) {
 }
 
 // Results still in flight at the end of a block that ran through: all later than anything the scoreboard held (see translate), so they replace it.
-void apply_exit(Core& c, const Block& b, u64 E) {
-  for (const Write& w : b.exit_writes) {
-    const u64 t = E + w.rel;
-    if (w.ialu) {
-      c.ialu_ready[w.reg] = t;
-      c.ialu_hi = t;
-    } else {
-      u64* r = c.vf_ready[w.reg];
-      if (w.mask & 8) r[0] = t;
-      if (w.mask & 4) r[1] = t;
-      if (w.mask & 2) r[2] = t;
-      if (w.mask & 1) r[3] = t;
-      c.vf_all[w.reg] = t;
-      c.vf_hi = t;
-    }
-  }
-  c.vf_pend |= b.exit_mask;
+// The lane writes wait for a reader (Core::settle_exit); what a block's entry check looks at first is made now.
+void apply_exit(Core& c, const Block& b, u64 E, int side, u32 total, u32 mask, u32 vf_hi_rel, u32 ialu_hi_rel) {
+  if (c.lazy_blk && total < 4) c.settle_exit();  // (a block of 4 cycles or more outlives what the older block left in flight)
+  c.lazy_blk = &b;
+  c.lazy_side = side;
+  c.lazy_E = E;
+  if (vf_hi_rel) c.vf_hi = E + vf_hi_rel;
+  if (ialu_hi_rel) c.ialu_hi = E + ialu_hi_rel;
+  c.vf_pend |= mask;
 }
+inline void apply_exit(Core& c, const Block& b, u64 E) { apply_exit(c, b, E, -1, b.total, b.exit_mask, b.vf_hi_rel, b.ialu_hi_rel); }
 
 // The writes of the first `pair_limit` pairs, for a block left early: some pair may have written later times already (it waited), so each time
 // is taken at most.
@@ -495,6 +514,7 @@ u32 entry_limit(Core& c, const Block& b) {
   if (c.vf_hi <= E) c.vf_pend = 0;  // nothing is in flight
   const bool vf_risk = (c.vf_pend & b.entry_mask) != 0, ialu_risk = b.ialu_entries && c.ialu_hi > E;
   if (!vf_risk && !ialu_risk) return b.len;
+  c.settle_exit();
   u32 limit = b.len;
   for (const Entry& e : b.entries) {
     if (e.pair >= limit) break;
@@ -531,8 +551,47 @@ void commit_block(Core& c, const Op& o) {
 
 namespace {
 
-// Runs the first `limit` pairs of the block. Returns true when the program ended; `ran` is the number of pairs executed.
-bool exec(Core& c, const Block& b, u32 limit, int& pend, bool& e_next, u32& ran, bool native) {
+// What follows the pairs of a block that ran to its end or was left after pair k-1 (mismatch: that pair waited): the machine's clock and
+// scoreboard, the program counter, the branch delay state. Returns true when the program ended.
+bool finish(Core& c, const Block& b, u64 E, u32 k, bool mismatch, u32 old_pend, int& pend, bool& e_next) {
+  ++c.cycle;
+  if (!mismatch && k < b.len && (b.ops[k - 1].flags & kSideEnd) && c.taken >= 0) {  // after the delay slot of a branch inside the block that was taken
+    const Exit& x = b.sides[b.ops[k - 1].side];
+    if (x.total < 4) c.vf_pend |= old_pend;
+    apply_exit(c, b, E, static_cast<int>(b.ops[k - 1].side), x.total, x.mask, x.vf_hi_rel, x.ialu_hi_rel);
+    c.pc = static_cast<u32>(c.taken) & 0x7FF;
+    pend = -1;
+    e_next = false;
+    return false;
+  }
+  if (mismatch || k != b.len) c.vf_pend |= old_pend;
+  const u32 mat = mismatch ? k - 1 : k;
+  if (k == b.len) {
+    if (mismatch) {
+      c.settle_exit();
+      apply_writes(c, b.exit_writes, E, mat);
+    } else {
+      apply_exit(c, b, E);
+    }
+    c.pc = (b.start + b.len) & 0x7FF;
+    if ((b.ctl == kCtlBranch || (b.ops[b.len - 1].flags & kSideEnd)) && c.taken >= 0) c.pc = static_cast<u32>(c.taken) & 0x7FF;
+    pend = -1;
+    e_next = false;
+    return b.ctl == kCtlE;
+  }
+  c.settle_exit();
+  apply_writes(c, b.writes, E, mat);
+  c.pc = (b.start + k) & 0x7FF;
+  pend = -1;
+  e_next = false;
+  if (k >= 1 && (b.ops[k - 1].flags & kCtlBranch)) pend = c.taken;  // left between a branch and its delay slot
+  else if (k >= 1 && (b.ops[k - 1].flags & kCtlE)) e_next = true;
+  else if (k >= 2 && (b.ops[k - 2].flags & kCtlBranch) && c.taken >= 0) c.pc = static_cast<u32>(c.taken) & 0x7FF;  // after the delay slot of a branch that was taken
+  return false;
+}
+
+// Runs the first `limit` pairs of the block as threaded code. Returns true when the program ended; `ran` is the number of pairs executed.
+bool exec(Core& c, const Block& b, u32 limit, int& pend, bool& e_next, u32& ran) {
   const u64 E = c.cycle;
   const Op* ops = b.ops.data();
   u32 k = 0;
@@ -540,13 +599,6 @@ bool exec(Core& c, const Block& b, u32 limit, int& pend, bool& e_next, u32& ran,
   // a block of 4 cycles or more outlives everything that was in flight when it began (a result is ready 4 cycles after the write)
   const u32 old_pend = c.vf_pend;
   if (b.total >= 4 && limit == b.len) c.vf_pend = 0;
-  if (native && b.fn && limit == b.len) {  // machine code: all the pairs, from the machine as it is at entry
-    const u32 r = b.fn(&c, E);
-    mismatch = (r >> 31) != 0;
-    k = r & 0x7FFFFFFFu;
-    if (!mismatch) c.cycle = E + b.total - 1;  // (the cycle the last pair ran at)
-    limit = 0;
-  }
   for (; k < limit; ++k) {
     const Op& o = ops[k];
     c.cycle = E + o.offu;
@@ -566,32 +618,35 @@ bool exec(Core& c, const Block& b, u32 limit, int& pend, bool& e_next, u32& ran,
       mismatch = true;
       break;
     }
+    if ((o.flags & kSideEnd) && c.taken >= 0) {          // a branch inside the block was taken: leave after its delay slot
+      ++k;
+      break;
+    }
   }
   ran = k;
-  ++c.cycle;
-  if (mismatch || k != b.len) c.vf_pend |= old_pend;
-  const u32 mat = mismatch ? k - 1 : k;
-  if (k == b.len) {
-    if (mismatch) apply_writes(c, b.exit_writes, E, mat);
-    else apply_exit(c, b, E);
-    c.pc = (b.start + b.len) & 0x7FF;
-    if (b.ctl == kCtlBranch && c.taken >= 0) c.pc = static_cast<u32>(c.taken) & 0x7FF;
-    pend = -1;
-    e_next = false;
-    return b.ctl == kCtlE;
-  }
-  apply_writes(c, b.writes, E, mat);
-  c.pc = (b.start + k) & 0x7FF;
-  pend = -1;
-  e_next = false;
-  if (b.grp >= 0 && k == static_cast<u32>(b.grp) + 1) {
-    if (b.ctl == kCtlBranch) pend = c.taken;
-    else e_next = true;
-  }
-  return false;
+  return finish(c, b, E, k, mismatch, old_pend, pend, e_next);
 }
 
 }  // namespace
+
+void Core::settle_exit() {
+  if (!lazy_blk) return;
+  const Block& b = *static_cast<const Block*>(lazy_blk);
+  lazy_blk = nullptr;
+  for (const Write& w : (lazy_side < 0 ? b.exit_writes : b.sides[static_cast<std::size_t>(lazy_side)].writes)) {
+    const u64 t = lazy_E + w.rel;
+    if (w.ialu) {
+      ialu_ready[w.reg] = t;
+    } else {
+      u64* r = vf_ready[w.reg];
+      if (w.mask & 8) r[0] = t;
+      if (w.mask & 4) r[1] = t;
+      if (w.mask & 2) r[2] = t;
+      if (w.mask & 1) r[3] = t;
+      vf_all[w.reg] = t;
+    }
+  }
+}
 
 void Core::run_fast(u32 start) {
   if (!blocks) blocks.reset(new BlockCache);
@@ -602,6 +657,7 @@ void Core::run_fast(u32 start) {
   int pend = -1;
   bool e_next = false;
   u32 n = 0;
+  lazy_blk = nullptr;
   const bool use_jit = engine == Engine::Jit && jit::available() && avx2_active();
   for (;;) {
     if (n >= kMaxInstructions) {
@@ -618,14 +674,37 @@ void Core::run_fast(u32 start) {
       }
       const Block& b = *slot;
       if (b.len && n + b.len <= kMaxInstructions) {
-        const u32 limit = entry_limit(*this, b);
+        const Block* lz = lazy_side < 0 ? static_cast<const Block*>(lazy_blk) : nullptr;
+        u32 limit;
+        if (lz && (lz->succ[0] == &b || lz->succ[1] == &b)) {
+          limit = b.len;
+        } else {
+          limit = entry_limit(*this, b);
+          if (lz && limit == b.len && lz->total >= 4) lz->succ[lz->succ_next++ & 1] = &b;
+        }
         if (limit) {
           u32 ran = 0;
-          const bool done = exec(*this, b, limit, pend, e_next, ran, use_jit);
+          bool done;
+          if (use_jit && b.fn && limit == b.len) {  // the block as machine code: all its pairs from the machine as it is
+            const u64 E = cycle;
+            const u32 old_pend = vf_pend;
+            if (b.total >= 4) vf_pend = 0;  // (a block of 4 cycles or more outlives what was in flight)
+            const u32 r = b.fn(this, E);
+            ++stats.native_blocks;
+            if (r >> 30 == 0) {
+              ran = b.len;
+              cycle = E + b.total - 1;  // (the cycle the last pair ran at)
+            } else {
+              ran = r & 0x3FFFFFFFu;
+              if (r >> 31 == 0) cycle = E + b.ops[ran - 1].off;  // left after a taken branch inside the block (a pair that waited left the cycle it ended at)
+            }
+            done = finish(*this, b, E, ran, (r >> 31) != 0, old_pend, pend, e_next);
+          } else {
+            done = exec(*this, b, limit, pend, e_next, ran);
+          }
           n += ran;
           stats.block_pairs += ran;
           ++stats.blocks;
-          if (use_jit && b.fn && limit == b.len) ++stats.native_blocks;
           if (ran < b.len) ++stats.early_exits;
           if (done) break;
           continue;
@@ -634,9 +713,11 @@ void Core::run_fast(u32 start) {
     }
     ++n;
     ++stats.interp_pairs;
+    settle_exit();
     if (step(pend, e_next)) break;
   }
   tpc = pc;
+  settle_exit();
   finish_pipes();
 }
 
@@ -646,6 +727,7 @@ void Core::run_fast(u32 start) {
 
 namespace ps2rt::vu1 {
 struct Core::BlockCache {};
+void Core::settle_exit() {}
 void Core::run_fast(u32 start) { run_interp(start); }
 }  // namespace ps2rt::vu1
 

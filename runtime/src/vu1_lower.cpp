@@ -87,7 +87,7 @@ void Core::lower(u32 raw) {
     case 0x04: {  // ILW
       Reg128 m; std::memcpy(&m, quad(is, imm11), 16);
       for (int k = 0; k < 4; ++k) if (lane(dest, k)) wi(it, m.w[k]);
-      if (it) { ialu_ready[it] = cycle + 4; ialu_hi = cycle + 4; }
+      if (it) { if (lazy_blk) settle_exit(); ialu_ready[it] = cycle + 4; ialu_hi = cycle + 4; }
       return;
     }
     case 0x05: {  // ISW
@@ -211,7 +211,7 @@ void Core::lower(u32 raw) {
     case 62: {  // ILWR
       Reg128 m; std::memcpy(&m, quad(is, 0), 16);
       for (int k = 0; k < 4; ++k) if (lane(dest, k)) wi(it, m.w[k]);
-      if (it) { ialu_ready[it] = cycle + 4; ialu_hi = cycle + 4; }
+      if (it) { if (lazy_blk) settle_exit(); ialu_ready[it] = cycle + 4; ialu_hi = cycle + 4; }
       return;
     }
     case 63: {  // ISWR

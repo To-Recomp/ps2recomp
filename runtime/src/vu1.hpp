@@ -98,6 +98,7 @@ public:
   }
   void vf_written(unsigned r, unsigned mask) {
     if (!r) return;
+    if (lazy_blk) settle_exit();
     for (int k = 0; k < 4; ++k) if ((mask >> (3 - k)) & 1) vf_ready[r][k] = cycle + 4;
     vf_all[r] = cycle + 4;  // the clock never goes back: this is the newest of the lanes
     vf_hi = cycle + 4;
@@ -179,6 +180,12 @@ public:
   Dec dec[2048];
   void decode(Dec& d, u64 word);
 
+  // The scoreboard writes (vf_ready, vf_all, ialu_ready) of the last block the block engine ran through are not made when it ends but when
+  // something reads them (settle_exit): the interpreter, an entry check that may stall, a block left early. vf_pend, vf_hi and ialu_hi are current.
+  const void* lazy_blk = nullptr;
+  int lazy_side = -1;  // the exit the writes belong to: -1 the end of the block, else the side exit after a branch inside it
+  u64 lazy_E = 0;
+  void settle_exit();
   struct BlockCache;
   std::shared_ptr<BlockCache> blocks;  // the block engine's translations (vu1_block.cpp)
 };

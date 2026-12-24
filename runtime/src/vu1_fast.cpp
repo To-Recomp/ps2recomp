@@ -329,13 +329,14 @@ void fast_clip(Core& c, const Core::Dec& d) {
     c.need_vf(d.ufs, 0xE);
     c.need_vf(d.uft, 0x1);
   }
-  const double w = std::fabs(fpu::in(fpu::as_bits(c.vf[d.uft].f[3])));
-  u32 bits = 0;
-  for (int i = 0; i < 3; ++i) {
-    const double x = fpu::in(fpu::as_bits(c.vf[d.ufs].f[i]));
-    if (x > w) bits |= 1u << (2 * i);
-    if (x < -w) bits |= 2u << (2 * i);
-  }
+  // (the operands as fpu::in reads them are finite floats, so comparing them as floats gives what comparing them as doubles gives)
+  const __m128 x = _mm_castsi128_ps(in_bits(_mm_load_si128(reinterpret_cast<const __m128i*>(c.vf[d.ufs].w))));
+  const __m128i wb = in_bits(_mm_load_si128(reinterpret_cast<const __m128i*>(c.vf[d.uft].w)));
+  const __m128i aw = _mm_and_si128(_mm_shuffle_epi32(wb, _MM_SHUFFLE(3, 3, 3, 3)), set1_32(0x7FFFFFFFu));
+  const __m128 pw = _mm_castsi128_ps(aw), nw = _mm_castsi128_ps(_mm_xor_si128(aw, set1_32(0x80000000u)));
+  static const u32 kSpread[8] = {0, 1, 4, 5, 16, 17, 20, 21};  // bit i to bit 2i
+  const unsigned gt = static_cast<unsigned>(_mm_movemask_ps(_mm_cmpgt_ps(x, pw))) & 7u, lt = static_cast<unsigned>(_mm_movemask_ps(_mm_cmplt_ps(x, nw))) & 7u;
+  const u32 bits = kSpread[gt] | (kSpread[lt] << 1);
   c.uclip = true;
   c.uclipbits = bits;
   c.umac = 0;
