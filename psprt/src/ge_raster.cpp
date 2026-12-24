@@ -6,10 +6,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
+#include <vector>
 
 #include "psprt/cpu.hpp"
 #include "psprt/ge.hpp"
 #include "psprt/profile.hpp"
+#include "ge_pixels.hpp"
 #include "ge_pool.hpp"
 
 namespace psprt {
@@ -50,7 +52,7 @@ inline bool cmp(u32 func, int a, int b) {
   }
 }
 
-inline int mul255(int a, int b) { return (a * b + 127) / 255; }
+using pix::mul255;
 
 // Stencil operations on the alpha channel in the buffer's own precision (as the hardware: PPSSPP's ApplyStencilOp): a 5551 buffer has a single stencil bit
 // (increment sets it, decrement clears it, replace keeps bit 7 of the reference), a 4444 buffer steps by 0x10, a 565 buffer has none.
@@ -332,39 +334,67 @@ u32 Ge::texel_dxt(const TexLevel& L, int x, int y) const {
   return r;
 }
 
-// The texels (tx0 .. tx0 + n - 1, ty) of a level as 8888, for a run that stays inside the image (no wrap or clamp needed); same values as texel().
-void Ge::decode_run(const TexLevel& L, int tx0, int ty, int n, u32* out) const {
-  const Tex& T = tex_;
-  if (T.fmt >= 8) {
-    for (int i = 0; i < n; i++) out[i] = texel(L, tx0 + i, ty);
-    return;
+// The texels of the rows of one level as 8888 (the same values as texel()): n of them from x0 on (a run that stays inside the image: no wrap or clamp
+// needed), or, when xs is given, those at the columns xs[0 .. n - 1] (already wrapped or clamped). Built once per primitive.
+struct Ge::RowDecoder {
+  const Ge& g;
+  const TexLevel& L;
+  const u8* m;
+  u32 bw, cshift, cmask, cstart, cm;
+  int fmt, vrows;
+  bool swz, palette;  // palette: the usual 256 colour table whose index is the entry
+  RowDecoder(const Ge& ge, const TexLevel& level) : g(ge), L(level), m(level.mem), bw(static_cast<u32>(level.bufw)), fmt(ge.tex_.fmt), vrows(level.vrows), swz(ge.tex_.swizzle) {
+    const Tex& T = ge.tex_;
+    cshift = static_cast<u32>(T.clut_shift);
+    cmask = static_cast<u32>(T.clut_mask);
+    cstart = static_cast<u32>(T.clut_start) * 16;
+    cm = T.clut_fmt == 3 ? 0xffu : 0x1ffu;
+    palette = !swz && cshift == 0 && cstart == 0 && (cmask & 0xffu) == 0xffu;
   }
-  if (ty >= L.vrows && L.vrows > 0) ty = L.vrows - 1;
-  const u8* m = L.mem;
-  const u32 bw = static_cast<u32>(L.bufw), uy = static_cast<u32>(ty), x0 = static_cast<u32>(tx0), cnt = static_cast<u32>(n);
-  const bool swz = T.swizzle;
-  const u32 cshift = static_cast<u32>(T.clut_shift), cmask = static_cast<u32>(T.clut_mask), cstart = static_cast<u32>(T.clut_start) * 16, cm = T.clut_fmt == 3 ? 0xffu : 0x1ffu;
-  auto off = [&](u32 bx, u32 rowbytes) -> u32 {
-    if (!swz) return uy * rowbytes + bx;
-    return ((uy >> 3) * (rowbytes >> 4) + (bx >> 4)) * 128 + ((uy & 7) << 4) + (bx & 15);
-  };
-  auto clut = [&](u32 idx) -> u32 { return clut_dec_[(((idx >> cshift) & cmask) + cstart) & cm]; };
-  switch (T.fmt) {
-    case 0: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off((x0 + i) * 2, bw * 2)), 0); break;
-    case 1: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off((x0 + i) * 2, bw * 2)), 1); break;
-    case 2: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off((x0 + i) * 2, bw * 2)), 2); break;
-    case 3: for (u32 i = 0; i < cnt; i++) out[i] = detail::load<u32>(m + off((x0 + i) * 4, bw * 4)); break;
-    case 4:
-      for (u32 i = 0; i < cnt; i++) {
-        const u32 x = x0 + i, b = m[off(x >> 1, bw / 2)];
-        out[i] = clut((x & 1) ? b >> 4 : b & 15);
-      }
-      break;
-    case 5: for (u32 i = 0; i < cnt; i++) out[i] = clut(m[off(x0 + i, bw)]); break;
-    case 6: for (u32 i = 0; i < cnt; i++) out[i] = clut(detail::load<u16>(m + off((x0 + i) * 2, bw * 2))); break;
-    default: for (u32 i = 0; i < cnt; i++) out[i] = clut(detail::load<u32>(m + off((x0 + i) * 4, bw * 4))); break;
+  void row(int ty, int n, u32* out, int x0i, const int* xs) const {
+    if (fmt >= 8) {
+      for (int i = 0; i < n; i++) out[i] = g.texel(L, xs ? xs[i] : x0i + i, ty);
+      return;
+    }
+    if (ty >= vrows && vrows > 0) ty = vrows - 1;
+    if (xs) body(ty, n, out, [xs](u32 i) { return static_cast<u32>(xs[i]); });
+    else body(ty, n, out, [x0 = static_cast<u32>(x0i)](u32 i) { return x0 + i; });
   }
-}
+
+ private:
+  template <class X> void body(int ty, int n, u32* out, X xof) const {
+    const u32 uy = static_cast<u32>(ty), cnt = static_cast<u32>(n);
+    // The byte offset of the pixel column bx (in bytes) of this row.
+    auto off = [&](u32 bx, u32 rowbytes) -> u32 {
+      if (!swz) return uy * rowbytes + bx;
+      return ((uy >> 3) * (rowbytes >> 4) + (bx >> 4)) * 128 + ((uy & 7) << 4) + (bx & 15);
+    };
+    const u32* const cl = g.clut_dec_;
+    auto clut = [&](u32 idx) -> u32 { return cl[(((idx >> cshift) & cmask) + cstart) & cm]; };
+    switch (fmt) {
+      case 0: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off(xof(i) * 2, bw * 2)), 0); break;
+      case 1: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off(xof(i) * 2, bw * 2)), 1); break;
+      case 2: for (u32 i = 0; i < cnt; i++) out[i] = unpack16(detail::load<u16>(m + off(xof(i) * 2, bw * 2)), 2); break;
+      case 3: for (u32 i = 0; i < cnt; i++) out[i] = detail::load<u32>(m + off(xof(i) * 4, bw * 4)); break;
+      case 4:
+        for (u32 i = 0; i < cnt; i++) {
+          const u32 x = xof(i), b = m[off(x >> 1, bw / 2)];
+          out[i] = clut((x & 1) ? b >> 4 : b & 15);
+        }
+        break;
+      case 5:
+        if (palette) {
+          const u8* r = m + uy * bw;
+          for (u32 i = 0; i < cnt; i++) out[i] = cl[r[xof(i)] & cm];
+        } else {
+          for (u32 i = 0; i < cnt; i++) out[i] = clut(m[off(xof(i), bw)]);
+        }
+        break;
+      case 6: for (u32 i = 0; i < cnt; i++) out[i] = clut(detail::load<u16>(m + off(xof(i) * 2, bw * 2))); break;
+      default: for (u32 i = 0; i < cnt; i++) out[i] = clut(detail::load<u32>(m + off(xof(i) * 4, bw * 4))); break;
+    }
+  }
+};
 
 // One mipmap level, nearest texel; u and v are in texels of the base image, ru and rv the scale of this level against it.
 PSPRT_FORCE_INLINE u32 Ge::level_nearest(const TexLevel& L, float ru, float rv, float u, float v) const {
@@ -521,9 +551,9 @@ void Ge::clear_row(const Target& T, int y, int x0, int x1, float z, int r, int g
 // The texture function: the vertex colour (r, g, b, a) combined with the texel into the colour of the fragment.
 PSPRT_FORCE_INLINE void Ge::tex_func(const Target& T, int& r, int& g, int& b, int& a, u32 tx) const {
   const int tr = tx & 255, tg = (tx >> 8) & 255, tb = (tx >> 16) & 255, ta = tx >> 24;
-  int nr, ng, nb, na = T.talpha ? mul255(ta, a) : a;
+  int nr, ng, nb, na;
   switch (T.tfunc) {
-    case 0: nr = mul255(tr, r); ng = mul255(tg, g); nb = mul255(tb, b); break;
+    case 0: nr = mul255(tr, r); ng = mul255(tg, g); nb = mul255(tb, b); na = T.talpha ? mul255(ta, a) : a; break;
     case 1:
       if (T.talpha) {
         nr = mul255(tr, ta) + mul255(r, 255 - ta);
@@ -534,9 +564,9 @@ PSPRT_FORCE_INLINE void Ge::tex_func(const Target& T, int& r, int& g, int& b, in
       }
       na = a;
       break;
-    case 2: nr = mul255(r, 255 - tr) + mul255(T.env[0], tr); ng = mul255(g, 255 - tg) + mul255(T.env[1], tg); nb = mul255(b, 255 - tb) + mul255(T.env[2], tb); break;
+    case 2: nr = mul255(r, 255 - tr) + mul255(T.env[0], tr); ng = mul255(g, 255 - tg) + mul255(T.env[1], tg); nb = mul255(b, 255 - tb) + mul255(T.env[2], tb); na = T.talpha ? mul255(ta, a) : a; break;
     case 3: nr = tr; ng = tg; nb = tb; na = T.talpha ? ta : a; break;
-    default: nr = std::min(r + tr, 255); ng = std::min(g + tg, 255); nb = std::min(b + tb, 255); break;
+    default: nr = std::min(r + tr, 255); ng = std::min(g + tg, 255); nb = std::min(b + tb, 255); na = T.talpha ? mul255(ta, a) : a; break;
   }
   if (T.tdouble) {
     nr = std::min(nr * 2, 255);
@@ -546,14 +576,8 @@ PSPRT_FORCE_INLINE void Ge::tex_func(const Target& T, int& r, int& g, int& b, in
   r = nr; g = ng; b = nb; a = na;
 }
 
-// A colour 0x00bbggrr packed into a 16-bit pixel without its alpha bits, and the alpha bits of a stencil value.
-template <int F> inline u32 pack_rgb(u32 c) {
-  const u32 r = c & 255, g = (c >> 8) & 255, b = (c >> 16) & 255;
-  if (F == 0) return (r >> 3) | (g >> 2) << 5 | (b >> 3) << 11;
-  if (F == 1) return (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10;
-  return (r >> 4) | (g >> 4) << 4 | (b >> 4) << 8;
-}
-template <int F> inline u32 alpha_bits(u32 st) { return F == 1 ? (st >> 7) << 15 : F == 2 ? (st >> 4) << 12 : 0u; }
+using pix::alpha_bits;
+using pix::pack_rgb;
 
 // The blend equation: the fragment (src: r, g, b, a) against the pixel in the buffer (old, as 8888); res receives the result.
 PSPRT_FORCE_INLINE void Ge::blend_px(const Target& T, const int* src, u32 old, int* res) const {
@@ -562,61 +586,115 @@ PSPRT_FORCE_INLINE void Ge::blend_px(const Target& T, const int* src, u32 old, i
   auto factors = [&](u32 kind, const int* fixed, const int* other, int* out) {
     const int sa = src[3], da = dst[3];
     switch (kind) {
-      case 0: for (int ch = 0; ch < 4; ch++) out[ch] = other[ch]; break;
-      case 1: for (int ch = 0; ch < 4; ch++) out[ch] = 255 - other[ch]; break;
-      case 2: for (int ch = 0; ch < 4; ch++) out[ch] = sa; break;
-      case 3: for (int ch = 0; ch < 4; ch++) out[ch] = 255 - sa; break;
-      case 4: for (int ch = 0; ch < 4; ch++) out[ch] = da; break;
-      case 5: for (int ch = 0; ch < 4; ch++) out[ch] = 255 - da; break;
-      case 6: for (int ch = 0; ch < 4; ch++) out[ch] = std::min(2 * sa, 255); break;
-      case 7: for (int ch = 0; ch < 4; ch++) out[ch] = std::max(255 - 2 * sa, 0); break;
-      case 8: for (int ch = 0; ch < 4; ch++) out[ch] = std::min(2 * da, 255); break;
-      case 9: for (int ch = 0; ch < 4; ch++) out[ch] = std::max(255 - 2 * da, 0); break;
-      default: for (int ch = 0; ch < 4; ch++) out[ch] = fixed[ch]; break;
+      case 0: for (int ch = 0; ch < 3; ch++) out[ch] = other[ch]; break;
+      case 1: for (int ch = 0; ch < 3; ch++) out[ch] = 255 - other[ch]; break;
+      case 2: for (int ch = 0; ch < 3; ch++) out[ch] = sa; break;
+      case 3: for (int ch = 0; ch < 3; ch++) out[ch] = 255 - sa; break;
+      case 4: for (int ch = 0; ch < 3; ch++) out[ch] = da; break;
+      case 5: for (int ch = 0; ch < 3; ch++) out[ch] = 255 - da; break;
+      case 6: for (int ch = 0; ch < 3; ch++) out[ch] = std::min(2 * sa, 255); break;
+      case 7: for (int ch = 0; ch < 3; ch++) out[ch] = std::max(255 - 2 * sa, 0); break;
+      case 8: for (int ch = 0; ch < 3; ch++) out[ch] = std::min(2 * da, 255); break;
+      case 9: for (int ch = 0; ch < 3; ch++) out[ch] = std::max(255 - 2 * da, 0); break;
+      default: for (int ch = 0; ch < 3; ch++) out[ch] = fixed[ch]; break;
     }
   };
   int sf[4], df[4];
   factors(T.bsrc, T.fixa, dst, sf);  // the source factor's colour kinds use the destination, and the reverse
   factors(T.bdst, T.fixb, src, df);
+  // Only the colour channels of the result are ever used (the alpha of a pixel is its stencil, written by the stencil operation).
   switch (T.beq) {
-    case 0: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(mul255(src[ch], sf[ch]) + mul255(dst[ch], df[ch]), 0, 255); break;
-    case 1: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(mul255(src[ch], sf[ch]) - mul255(dst[ch], df[ch]), 0, 255); break;
-    case 2: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(mul255(dst[ch], df[ch]) - mul255(src[ch], sf[ch]), 0, 255); break;
-    case 3: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(std::min(src[ch], dst[ch]), 0, 255); break;
-    case 4: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(std::max(src[ch], dst[ch]), 0, 255); break;
-    default: for (int ch = 0; ch < 4; ch++) res[ch] = clampi(std::abs(mul255(src[ch], sf[ch]) - mul255(dst[ch], df[ch])), 0, 255); break;
+    case 0: for (int ch = 0; ch < 3; ch++) res[ch] = clampi(mul255(src[ch], sf[ch]) + mul255(dst[ch], df[ch]), 0, 255); break;
+    case 1: for (int ch = 0; ch < 3; ch++) res[ch] = clampi(mul255(src[ch], sf[ch]) - mul255(dst[ch], df[ch]), 0, 255); break;
+    case 2: for (int ch = 0; ch < 3; ch++) res[ch] = clampi(mul255(dst[ch], df[ch]) - mul255(src[ch], sf[ch]), 0, 255); break;
+    case 3: for (int ch = 0; ch < 3; ch++) res[ch] = clampi(std::min(src[ch], dst[ch]), 0, 255); break;
+    case 4: for (int ch = 0; ch < 3; ch++) res[ch] = clampi(std::max(src[ch], dst[ch]), 0, 255); break;
+    default: for (int ch = 0; ch < 3; ch++) res[ch] = clampi(std::abs(mul255(src[ch], sf[ch]) - mul255(dst[ch], df[ch])), 0, 255); break;
   }
 }
 
 // n pixels of row y from x0 for a fragment that reads nothing of the pixel it replaces but its colour (for blending) and the alpha of the buffer (its
 // stencil): no depth test, no fog or logic op, no secondary colour, and a stencil test that always passes. The colour is the vertex colour (r, g, b, a), or
 // its texture function with the texels; the alpha and colour tests skip the pixel; then blending, the stencil operation of a passed test and the write mask.
-void Ge::composite_simple(const Target& T, int y, int x0, int n, const u32* texels, int r, int g, int b, int a) const {
-  const size_t pos = static_cast<size_t>(y) * static_cast<size_t>(T.fb_stride) + static_cast<size_t>(x0);
+struct Ge::SimplePlan {
   // What happens to the alpha of the buffer: it keeps its value, takes a constant, or is the result of the stencil operation on it.
   enum { kKeep, kConst, kOp } amode = kKeep;
   u32 aconst = 0;
+  bool plain = false;   // the colour is the vertex colour or the texel as it is
+  bool kernel = false;  // the SIMD row kernel draws (the leading part of) the rows
+  bool sgen = false;    // a stencil test that can fail
+  pix::PlainOp op;
+};
+
+void Ge::plan_simple(SimplePlan& P, const Target& T, int r, int g, int b, int a) const {
   if (T.stest) {
     if (T.sop_pass == 1 || T.sop_pass == 2) {
-      amode = kConst;
-      aconst = static_cast<u32>(T.sop_pass == 1 ? 0 : T.sref);
+      P.amode = SimplePlan::kConst;
+      P.aconst = static_cast<u32>(T.sop_pass == 1 ? 0 : T.sref);
     } else if (T.sop_pass >= 3 && T.sop_pass <= 5) {
-      amode = kOp;
+      P.amode = SimplePlan::kOp;
     }
   }
-  const bool plain = !T.tex || (T.tfunc == 3 && !T.tdouble);  // the colour is the vertex colour or the texel as it is
+  P.plain = !T.tex || (T.tfunc == 3 && !T.tdouble);
+  P.sgen = T.stest && T.sfunc != 1;
+  P.kernel = P.plain && !T.blend && !P.sgen && P.amode != SimplePlan::kOp && pix::simd_enabled();
+  if (!P.kernel) return;
+  pix::PlainOp& o = P.op;
+  o.fmt = T.fmt;
+  o.tex = T.tex;
+  o.alpha_from_texel = T.tex && T.talpha;
+  o.flat = static_cast<u32>(r) | static_cast<u32>(g) << 8 | static_cast<u32>(b) << 16;
+  o.a = a;
+  o.atest = T.atest;
+  o.ctest = T.ctest;
+  o.afunc = T.afunc;
+  o.cfunc = T.cfunc;
+  o.cmask = T.cmask;
+  o.cref = T.cref;
+  o.amask = T.amask;
+  o.aref = T.aref;
+  if (T.fmt == 3) {
+    o.keep_alpha = P.amode == SimplePlan::kKeep ? 0xff000000u : 0u;
+    o.alpha_set = P.amode == SimplePlan::kConst ? P.aconst << 24 : 0u;
+    o.wmask = T.wmask;
+  } else {
+    o.keep_alpha = P.amode == SimplePlan::kKeep ? (T.fmt == 1 ? 0x8000u : T.fmt == 2 ? 0xf000u : 0u) : 0u;
+    o.alpha_set = P.amode == SimplePlan::kConst ? (T.fmt == 1 ? pix::alpha_bits<1>(P.aconst) : T.fmt == 2 ? pix::alpha_bits<2>(P.aconst) : 0u) : 0u;
+    o.wmask = T.pm16;
+  }
+}
+
+void Ge::composite_simple(const SimplePlan& P, const Target& T, int y, int x0, int n, const u32* texels, int r, int g, int b, int a, const u32* vcol) const {
+  size_t pos = static_cast<size_t>(y) * static_cast<size_t>(T.fb_stride) + static_cast<size_t>(x0);
+  if (P.kernel && !vcol) {
+    const int done = pix::plain_row(P.op, T.fb + pos * (T.fmt == 3 ? 4u : 2u), texels, n);
+    if (done == n) return;
+    pos += static_cast<size_t>(done);
+    texels += done;
+    n -= done;
+  }
+  const auto amode = P.amode;
+  const u32 aconst = P.aconst;
+  const bool plain = P.plain;
+  const auto kKeep = SimplePlan::kKeep, kConst = SimplePlan::kConst, kOp = SimplePlan::kOp;
   const bool tests = T.atest || T.ctest;
   u32 col[512];  // 0x00bbggrr of every pixel
   u8 alp[512];   // its alpha (for blending)
   u32 keep[512];  // bit 0 set: the pixel is written
   const u32* c = col;
   const u32 flat = static_cast<u32>(r) | static_cast<u32>(g) << 8 | static_cast<u32>(b) << 16;
-  if (!tests && plain && !T.blend) {
+  if (!vcol && !tests && plain && !T.blend) {
     if (T.tex) c = texels;
     else for (int i = 0; i < n; i++) col[i] = flat;
   } else {
     for (int i = 0; i < n; i++) {
       int cr = r, cg = g, cb = b, ca = a;
+      if (vcol) {  // the vertex colour of every pixel
+        cr = static_cast<int>(vcol[i] & 255);
+        cg = static_cast<int>((vcol[i] >> 8) & 255);
+        cb = static_cast<int>((vcol[i] >> 16) & 255);
+        ca = static_cast<int>(vcol[i] >> 24);
+      }
       if (T.tex) tex_func(T, cr, cg, cb, ca, texels[i]);
       u32 write = 1;
       if (T.atest && !cmp(T.afunc, ca & T.amask, T.aref)) write = 0;
@@ -631,9 +709,10 @@ void Ge::composite_simple(const Target& T, int y, int x0, int n, const u32* texe
     }
   }
   const bool all = !tests;
+  const bool sgen = P.sgen;
   if (T.fmt == 3) {
     u8* fp = T.fb + pos * 4;
-    if (T.wmask == 0 && amode != kOp && !T.blend) {
+    if (T.wmask == 0 && amode != kOp && !T.blend && !sgen) {
       const u32 amask = amode == kConst ? 0u : 0xff000000u;  // alpha bits taken from the old pixel
       const u32 aset = aconst << 24;
       if (all) {
@@ -647,6 +726,11 @@ void Ge::composite_simple(const Target& T, int y, int x0, int n, const u32* texe
     for (int i = 0; i < n; i++, fp += 4) {
       if (!all && !keep[i]) continue;
       const u32 old = detail::load<u32>(fp);
+      if (sgen && !cmp(T.sfunc, T.sref & T.smask, static_cast<int>(old >> 24) & T.smask)) {  // failed: the stencil operation of a failed test, alone
+        const u32 ns = static_cast<u32>(stencil_op(T.sop_fail, static_cast<int>(old >> 24), T.sref, T.fmt));
+        detail::store<u32>(fp, (old & T.wmask) | (((old & 0x00ffffffu) | ns << 24) & ~T.wmask));
+        continue;
+      }
       u32 rgb = c[i] & 0x00ffffffu;
       if (T.blend) {
         const int src[4] = {static_cast<int>(c[i] & 255), static_cast<int>((c[i] >> 8) & 255), static_cast<int>((c[i] >> 16) & 255), alp[i]};
@@ -668,6 +752,14 @@ void Ge::composite_simple(const Target& T, int y, int x0, int n, const u32* texe
     for (int i = 0; i < n; i++, fp += 2) {
       if (!all && !keep[i]) continue;
       const u32 o16 = detail::load<u16>(fp);
+      if (sgen) {
+        const int old_stencil = F == 1 ? ((o16 & 0x8000u) ? 255 : 0) : F == 2 ? static_cast<int>(o16 >> 12) * 17 : 0;
+        if (!cmp(T.sfunc, T.sref & T.smask, old_stencil & T.smask)) {
+          const u32 failed = (o16 & ~amask16) | alpha_bits<F>(static_cast<u32>(stencil_op(T.sop_fail, old_stencil, T.sref, F)));
+          detail::store<u16>(fp, static_cast<u16>((o16 & T.pm16) | (failed & ~T.pm16)));
+          continue;
+        }
+      }
       u32 rgb = c[i];
       if (T.blend) {
         const int src[4] = {static_cast<int>(c[i] & 255), static_cast<int>((c[i] >> 8) & 255), static_cast<int>((c[i] >> 16) & 255), alp[i]};
@@ -855,7 +947,58 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
   const int cr = c8(a.c[0]), cg = c8(a.c[1]), cb = c8(a.c[2]), ca = c8(a.c[3]);
   const bool need_z = T.ztest || T.clear_depth;
   std::atomic<u64> inside_total{0};
-  const auto rows = [&](int ya, int yb) {
+  // Without a depth test, fog, logic op or secondary colour the pixels of a row go through the row compositor (as the pixels of a sprite do): the row of the
+  // triangle is one run of pixels (the edge functions are monotonic in x, so the pixels inside are consecutive), the colours and texels of the run are
+  // worked out with the arithmetic of the per-pixel loop below, and the compositor does the rest.
+  const bool span_rows = !T.clear && !T.ztest && !T.fog && !T.logic && !has_sc;
+  SimplePlan plan;
+  if (span_rows) plan_simple(plan, T, cr, cg, cb, ca);
+  static constexpr int kSpan = 256;
+  const auto rows_span = [&](int ya, int yb) {
+    u64 inside = 0;
+    u32 trow[kSpan], crow[kSpan];
+    for (int y = ya; y < yb; y++) {
+      const float py = static_cast<float>(y) + 0.5f;
+      const float r0 = d0x * (py - b.y), r1 = d1x * (py - c.y), r2 = d2x * (py - a.y);
+      auto edges = [&](int x, float& e0, float& e1, float& e2) {
+        const float px = static_cast<float>(x) + 0.5f;
+        e0 = r0 - (px - b.x) * d0y;
+        e1 = r1 - (px - c.x) * d1y;
+        e2 = r2 - (px - a.x) * d2y;
+        return (e0 > 0 || (e0 == 0 && t0)) && (e1 > 0 || (e1 == 0 && t1)) && (e2 > 0 || (e2 == 0 && t2));
+      };
+      float e0, e1, e2;
+      int x = minx;
+      while (x <= maxx && !edges(x, e0, e1, e2)) ++x;
+      for (; x <= maxx && edges(x, e0, e1, e2);) {
+        const int xs = x;
+        int n = 0;
+        for (; x <= maxx && n < kSpan && edges(x, e0, e1, e2); ++x, ++n) {
+          const float l0 = e0 * inv, l1 = e1 * inv, l2 = e2 * inv;
+          if (!flat_colour) {
+            const int r = c8(l0 * a.c[0] + l1 * b.c[0] + l2 * c.c[0]);
+            const int g = c8(l0 * a.c[1] + l1 * b.c[1] + l2 * c.c[1]);
+            const int bl = c8(l0 * a.c[2] + l1 * b.c[2] + l2 * c.c[2]);
+            const int al = c8(l0 * a.c[3] + l1 * b.c[3] + l2 * c.c[3]);
+            crow[n] = static_cast<u32>(r) | static_cast<u32>(g) << 8 | static_cast<u32>(bl) << 16 | static_cast<u32>(al) << 24;
+          }
+          if (T.tex) {
+            const float u = l0 * a.u + l1 * b.u + l2 * c.u, v = l0 * a.v + l1 * b.v + l2 * c.v;
+            if (T.through) {
+              trow[n] = sample(u, v);
+            } else {
+              const float ii = 1.0f / (l0 * a.iw + l1 * b.iw + l2 * c.iw);
+              trow[n] = sample(u * ii * tw, v * ii * th);
+            }
+          }
+        }
+        inside += static_cast<u64>(n);
+        composite_simple(plan, T, y, xs, n, trow, cr, cg, cb, ca, flat_colour ? nullptr : crow);
+      }
+    }
+    inside_total.fetch_add(inside, std::memory_order_relaxed);
+  };
+  const auto rows_pixels = [&](int ya, int yb) {
   u64 inside = 0;
   for (int y = ya; y < yb; y++) {
     const float py = static_cast<float>(y) + 0.5f;
@@ -897,7 +1040,10 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
   }
   inside_total.fetch_add(inside, std::memory_order_relaxed);
   };
-  draw_rows(static_cast<u64>(std::max(maxx - minx + 1, 0)) * static_cast<u64>(std::max(maxy - miny + 1, 0)), !T.tex || !texture_overlaps_target(T), miny, maxy + 1, rows);
+  const u64 box = static_cast<u64>(std::max(maxx - minx + 1, 0)) * static_cast<u64>(std::max(maxy - miny + 1, 0));
+  const bool independent = !T.tex || !texture_overlaps_target(T);
+  if (span_rows) draw_rows(box, independent, miny, maxy + 1, rows_span);
+  else draw_rows(box, independent, miny, maxy + 1, rows_pixels);
   const u64 inside = inside_total.load(std::memory_order_relaxed);
   triangle_pixels += inside;
   if (T.tex) textured_pixels += inside;
@@ -954,18 +1100,42 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
   const auto half_step = [](float f) { return std::fabs(f) < 1e6f && f * 2.0f == std::floor(f * 2.0f); };
   const bool run_ok = T.tex && through && P.l1 < 0 && !P.lin0 && P.l0 == 0 && du == 1.0f && half_step(a.x) && half_step(au) && tex_.fmt < 8;
   static constexpr int kRun = 512;
-  const bool simple = !T.ztest && !T.fog && !T.logic && !has_sc && (!T.stest || T.sfunc == 1);
+  const bool simple = !T.ztest && !T.fog && !T.logic && !has_sc;
   const TexLevel& L0 = tex_.levels[P.l0];
   int tx0 = 0;
   if (run_ok) tx0 = floor_i((au + (static_cast<float>(ix0) + 0.5f - a.x) * du) * P.ru0);
+  // Any other nearest-filtered sprite (scaled, or shifted by a fraction of a texel): the column of the texel of every pixel is the same on every row, so it
+  // is worked out once, with the arithmetic sample() does, instead of at every pixel.
+  std::vector<int> cols;
+  const bool gather = T.tex && !run_ok && P.l1 < 0 && !P.lin0 && ix1 - ix0 > 1;
+  if (gather) {
+    cols.resize(static_cast<size_t>(ix1 - ix0));
+    for (int i = 0; i < ix1 - ix0; i++) {
+      const float u = au + (static_cast<float>(ix0 + i) + 0.5f - a.x) * du;
+      const int x = floor_i((through ? u : (u * 1.0f) * tw) * P.ru0);
+      cols[static_cast<size_t>(i)] = tex_.clamp_u ? clampi(x, 0, L0.w - 1) : (x & (L0.w - 1));
+    }
+  }
+  SimplePlan plan;
+  if (simple) plan_simple(plan, T, r, g, bl, al);
+  const RowDecoder dec(*this, L0);
+  // A sprite that moves one texel per row, on half pixels (like its columns above): every quantity is exact, so row y reads texel row ty0 + (y - iy0).
+  const bool v_step = T.tex && through && P.l1 < 0 && !P.lin0 && P.l0 == 0 && dv == 1.0f && half_step(a.y) && half_step(av);
+  int ty0 = 0;
+  if (v_step) ty0 = floor_i((av + (static_cast<float>(iy0) + 0.5f - a.y) * dv) * P.rv0);
   const auto rows = [&](int ya, int yb) {
   u32 trow[kRun];
   for (int y = ya; y < yb; y++) {
-    const float v = av + (static_cast<float>(y) + 0.5f - a.y) * dv;
-    const float vv = through ? v : (v * 1.0f) * th;
     int ty = 0;
     if (T.tex && P.l1 < 0 && !P.lin0) {
-      const int yy = floor_i(vv * P.rv0);
+      int yy;
+      if (v_step) {
+        yy = ty0 + (y - iy0);
+      } else {
+        const float v = av + (static_cast<float>(y) + 0.5f - a.y) * dv;
+        const float vv = through ? v : (v * 1.0f) * th;
+        yy = floor_i(vv * P.rv0);
+      }
       ty = tex_.clamp_v ? clampi(yy, 0, L0.h - 1) : (yy & (L0.h - 1));
     }
     for (int xs = ix0; xs < ix1; xs += kRun) {
@@ -974,18 +1144,24 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
       if (run_ok) {
         const int t0 = tx0 + (xs - ix0);
         if (t0 >= 0 && t0 + n <= L0.w) {
-          decode_run(L0, t0, ty, n, trow);
+          dec.row(ty, n, trow, t0, nullptr);
           have_run = true;
         }
       }
+      if (!have_run && gather) {
+        dec.row(ty, n, trow, 0, cols.data() + (xs - ix0));
+        have_run = true;
+      }
       if (!have_run && T.tex) {
+        const float v = av + (static_cast<float>(y) + 0.5f - a.y) * dv;
+        const float vv = through ? v : (v * 1.0f) * th;
         for (int i = 0; i < n; i++) {
           const float u = au + (static_cast<float>(xs + i) + 0.5f - a.x) * du;
           trow[i] = sample(through ? u : (u * 1.0f) * tw, vv);
         }
         have_run = true;
       }
-      if (simple) composite_simple(T, y, xs, n, trow, r, g, bl, al);
+      if (simple) composite_simple(plan, T, y, xs, n, trow, r, g, bl, al);
       else
         for (int i = 0; i < n; i++) shade(T, xs + i, y, b.z, r, g, bl, al, T.tex ? trow[i] : 0u, has_sc ? sci : nullptr, fogf);
     }
