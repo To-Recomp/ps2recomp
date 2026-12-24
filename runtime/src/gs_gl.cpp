@@ -468,7 +468,6 @@ public:
     gl_->BindBuffer(UNIFORM_BUFFER, ubo_);
     gl_->BufferData(UNIFORM_BUFFER, sizeof(Params), nullptr, DYNAMIC_DRAW);
     gl_->BindBufferBase(UNIFORM_BUFFER, 0, ubo_);
-    gl_->GenFramebuffers(1, &fbo_);
     if (!build_program(why)) { ctx_->release(); return false; }
     gl_->GenVertexArrays(1, &pvao_);  // no attributes: the quads of the presenting and texture passes come from gl_VertexID
     if (ctx_->can_swap() && !build_present_program(why)) { ctx_->release(); return false; }
@@ -524,6 +523,7 @@ private:
   void destroy(Surf* s);
   void rebuild_aliases();
   void use_fbo(GLuint colour, GLuint depth, bool draw_colour);
+  void drop_fbos();
   void upload_pages(Surf& s, int px0, int py0, int px1, int py1);
   void writeback_range(Surf& s, u64 lo, u64 hi);
   void pack_pages(Surf& s, u64 lo, u64 hi);
@@ -556,7 +556,7 @@ private:
   std::unique_ptr<Funcs> gl_;
   int depth_ = 0;
   std::string desc_;
-  GLuint vao_ = 0, vbo_ = 0, ubo_ = 0, fbo_ = 0, prog_ = 0;
+  GLuint vao_ = 0, vbo_ = 0, ubo_ = 0, prog_ = 0;
   GLuint pvao_ = 0, pprog_ = 0, ptex_ = 0;  // presenting: an empty vertex array, the program and the texture of a CPU-composed picture
   int ptex_w_ = 0, ptex_h_ = 0;
   GLint ploc_[10] = {};  // s0 s1 l0 l1 t0 t1 mode bgc canvas view
@@ -592,8 +592,12 @@ private:
   u64 n_feedback_ = 0;
   // Local memory on the host (see kPackFragment): the texture, what each of its pages holds (0 nothing known, 1 equal to local memory,
   // 2 newer than local memory: some surface's pages were packed into it), the passes and the depth table.
-  GLuint att_c_ = ~0u, att_z_ = ~0u;  // what the framebuffer object has attached (calls that change nothing are not made)
-  int draw_mode_ = -1;                // 1: colour attachment drawn, 0: none
+  struct FboState {
+    GLuint id = 0;
+    int mode = -1;  // 1: colour attachment drawn, 0: none
+  };
+  std::map<std::pair<GLuint, GLuint>, FboState> fbos_;
+  GLuint cur_fbo_ = 0;
   bool fbo_bound_ = false;
   static constexpr GLsizeiptr kVboBytes = 4 << 20;
   GLsizeiptr vbo_off_ = 0;
@@ -682,25 +686,41 @@ void GlBackend::bump(u64 lo, u64 hi) {
 // Surfaces
 
 // The framebuffer object with this colour and depth texture (0: none) attached, drawing to the colour attachment or to nothing.
+// One framebuffer object per (colour, depth) pair that was drawn to: the batches alternate between the frame and the textures made on the
+// GPU, and attaching again each time costs the driver a completeness check. The objects go when a texture does.
 void GlBackend::use_fbo(GLuint colour, GLuint depth, bool draw_colour) {
-  if (!fbo_bound_) {
-    gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
+  const auto key = std::make_pair(colour, depth);
+  auto it = fbos_.find(key);
+  if (it == fbos_.end()) {
+    if (fbos_.size() >= 64) drop_fbos();
+    FboState f;
+    gl_->GenFramebuffers(1, &f.id);
+    gl_->BindFramebuffer(FRAMEBUFFER, f.id);
+    if (depth) gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, depth, 0);
+    if (colour) gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, colour, 0);
+    cur_fbo_ = f.id;
+    fbo_bound_ = true;
+    it = fbos_.emplace(key, f).first;
+  }
+  FboState& f = it->second;
+  if (!fbo_bound_ || cur_fbo_ != f.id) {
+    gl_->BindFramebuffer(FRAMEBUFFER, f.id);
+    cur_fbo_ = f.id;
     fbo_bound_ = true;
   }
-  if (att_z_ != depth) {
-    gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, depth, 0);
-    att_z_ = depth;
-  }
-  if (att_c_ != colour) {
-    gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, colour, 0);
-    att_c_ = colour;
-  }
   const int mode = draw_colour ? 1 : 0;
-  if (draw_mode_ != mode) {
+  if (f.mode != mode) {
     const GLenum att = draw_colour ? COLOR_ATTACHMENT0 : NONE_;
     gl_->DrawBuffers(1, &att);
-    draw_mode_ = mode;
+    f.mode = mode;
   }
+}
+
+void GlBackend::drop_fbos() {
+  for (auto& kv : fbos_) gl_->DeleteFramebuffers(1, &kv.second.id);
+  fbos_.clear();
+  cur_fbo_ = 0;
+  fbo_bound_ = false;
 }
 
 void GlBackend::rebuild_aliases() {
@@ -714,7 +734,7 @@ void GlBackend::rebuild_aliases() {
 void GlBackend::destroy(Surf* s) {
   n_lost_ += static_cast<u64>(s->ndirty);
   gl_->DeleteTextures(1, &s->tex);
-  att_c_ = att_z_ = ~0u;
+  drop_fbos();
   for (auto it = surfs_.begin(); it != surfs_.end(); ++it)
     if (it->get() == s) { surfs_.erase(it); break; }
 }
@@ -887,8 +907,11 @@ void GlBackend::acquire(Surf& s, int px0, int py0, int px1, int py1) {
   if (px1 < px0 || py1 < py0) return;
   std::vector<Surf*>& others = others_;
   others.clear();
+  // Only the surfaces that hold something newer over the pages of this box matter: the memory pages the box spans against those the two share.
+  const u64 first = (static_cast<u64>(s.page0) + static_cast<u64>(py0) * static_cast<u64>(s.ppr) + static_cast<u64>(px0)) * 8192;
+  const u64 last = (static_cast<u64>(s.page0) + static_cast<u64>(py1) * static_cast<u64>(s.ppr) + static_cast<u64>(px1) + 1) * 8192;
   for (Surf* o : s.alias)
-    if (o->ndirty) others.push_back(o);
+    if (o->ndirty && o->lo < last && first < o->hi) others.push_back(o);
   for (Surf* o : others) {
     for (int py = py0; py <= py1; ++py)
       for (int px = px0; px <= px1;) {
@@ -1518,7 +1541,7 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
     for (std::size_t i = 0; i < order.size() / 2; ++i) {
       if (order[i]->second.id == t.id) continue;
       gl_->DeleteTextures(1, &order[i]->second.id);
-      att_c_ = att_z_ = ~0u;
+      drop_fbos();
       texs_.erase(order[i]);
     }
     return t.id;  // t is still valid: it is the newest and was skipped
