@@ -33,6 +33,16 @@
 #endif
 
 namespace ps2rt::vu1 {
+// Constants the AVX2 routines load from memory (the compiler builds a constant it can see from an immediate with three instructions, a load
+// is one). They have external linkage and are not const so that the compiler cannot see their values.
+alignas(16) u32 kExp[4] = {0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u};
+alignas(16) u32 kSgn[4] = {0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u};
+alignas(16) u32 kFmaxBits[4] = {0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu};
+alignas(16) u32 kAbs[4] = {0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu};
+alignas(32) u64 kSgn64[4] = {0x80000000ull, 0x80000000ull, 0x80000000ull, 0x80000000ull};
+}  // namespace ps2rt::vu1
+
+namespace ps2rt::vu1 {
 namespace {
 
 enum class Src { Vec, X, Y, Z, W, Q, I };
@@ -172,12 +182,15 @@ bool cpu_has_avx2() {
 #endif
 }
 
+inline __m128i ld128(u32 (&a)[4]) { return _mm_load_si128(reinterpret_cast<const __m128i*>(a)); }
+
 // in_bits with variable blends (AVX2 build only).
 PS2RT_AVX2_FN inline __m128i in_bits_avx(__m128i b) {
-  const __m128i e = _mm_and_si128(b, set1_32(0x7F800000u));
-  const __m128i sgn = _mm_and_si128(b, set1_32(0x80000000u));
+  const __m128i exp = ld128(kExp);
+  const __m128i e = _mm_and_si128(b, exp);
+  const __m128i sgn = _mm_and_si128(b, ld128(kSgn));
   __m128i r = _mm_blendv_epi8(b, sgn, _mm_cmpeq_epi32(e, _mm_setzero_si128()));
-  return _mm_blendv_epi8(r, _mm_or_si128(sgn, set1_32(0x7F7FFFFFu)), _mm_cmpeq_epi32(e, set1_32(0x7F800000u)));
+  return _mm_blendv_epi8(r, _mm_or_si128(sgn, ld128(kFmaxBits)), _mm_cmpeq_epi32(e, exp));
 }
 
 struct Out4 {
@@ -196,7 +209,7 @@ PS2RT_AVX2_FN inline Out4 out4(__m256d r) {
   const __m256d clamped = _mm256_min_pd(a, _mm256_set1_pd(3.4028234663852886e38));
   __m256i res = _mm256_sub_epi64(_mm256_srli_epi64(_mm256_castpd_si256(clamped), 29), _mm256_set1_epi64x(896ll << 23));
   res = _mm256_andnot_si256(_mm256_castpd_si256(small), res);
-  res = _mm256_or_si256(res, _mm256_and_si256(_mm256_srli_epi64(rb, 32), _mm256_set1_epi64x(0x80000000ll)));
+  res = _mm256_or_si256(res, _mm256_and_si256(_mm256_srli_epi64(rb, 32), _mm256_load_si256(reinterpret_cast<const __m256i*>(kSgn64))));
   const __m256i fwd = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6), rev = _mm256_setr_epi32(6, 4, 2, 0, 6, 4, 2, 0);
   Out4 o;
   o.bits = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(res, fwd));
@@ -209,7 +222,7 @@ PS2RT_AVX2_FN inline Out4 out4(__m256d r) {
 // dest): the four masks, lanes reversed so that x lands in bit 3, packed into bytes and moved to a scalar by one movemask.
 PS2RT_AVX2_FN inline u32 mac_of(__m128i resbits, const Out4& o, u32 dest) {
   const __m128i rr = _mm_shuffle_epi32(resbits, _MM_SHUFFLE(0, 1, 2, 3));
-  const __m128i zero = _mm_cmpeq_epi32(_mm_and_si128(rr, set1_32(0x7FFFFFFFu)), _mm_setzero_si128());
+  const __m128i zero = _mm_cmpeq_epi32(_mm_and_si128(rr, ld128(kAbs)), _mm_setzero_si128());
   const __m128i sign = _mm_srai_epi32(rr, 31);
   const __m128i b = _mm_packs_epi16(_mm_packs_epi32(zero, sign), _mm_packs_epi32(o.ufl, o.ovf));
   return static_cast<u32>(_mm_movemask_epi8(b)) & ((dest & 15) * 0x1111u);
