@@ -457,6 +457,7 @@ public:
     gl_->BindVertexArray(vao_);
     gl_->GenBuffers(1, &vbo_);
     gl_->BindBuffer(ARRAY_BUFFER, vbo_);
+    gl_->BufferData(ARRAY_BUFFER, kVboBytes, nullptr, STREAM_DRAW);
     gl_->EnableVertexAttribArray(0);
     gl_->EnableVertexAttribArray(1);
     gl_->EnableVertexAttribArray(2);
@@ -522,6 +523,7 @@ private:
   }
   void destroy(Surf* s);
   void rebuild_aliases();
+  void use_fbo(GLuint colour, GLuint depth, bool draw_colour);
   void upload_pages(Surf& s, int px0, int py0, int px1, int py1);
   void writeback_range(Surf& s, u64 lo, u64 hi);
   void pack_pages(Surf& s, u64 lo, u64 hi);
@@ -578,6 +580,11 @@ private:
   u64 n_feedback_ = 0;
   // Local memory on the host (see kPackFragment): the texture, what each of its pages holds (0 nothing known, 1 equal to local memory,
   // 2 newer than local memory: some surface's pages were packed into it), the passes and the depth table.
+  GLuint att_c_ = ~0u, att_z_ = ~0u;  // what the framebuffer object has attached (calls that change nothing are not made)
+  int draw_mode_ = -1;                // 1: colour attachment drawn, 0: none
+  bool fbo_bound_ = false;
+  static constexpr GLsizeiptr kVboBytes = 4 << 20;
+  GLsizeiptr vbo_off_ = 0;
   GLuint mem_tex_ = 0, pack_prog_ = 0, unpack_prog_ = 0, z16_tex_ = 0;
   GLint pk_loc_[4] = {}, up_loc_[5] = {};  // u_inv u_src b0 b1; u_fwd u_mem u_z16 s0 s1
   u8 wst_[kPages] = {};
@@ -662,6 +669,28 @@ void GlBackend::bump(u64 lo, u64 hi) {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Surfaces
 
+// The framebuffer object with this colour and depth texture (0: none) attached, drawing to the colour attachment or to nothing.
+void GlBackend::use_fbo(GLuint colour, GLuint depth, bool draw_colour) {
+  if (!fbo_bound_) {
+    gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
+    fbo_bound_ = true;
+  }
+  if (att_z_ != depth) {
+    gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, depth, 0);
+    att_z_ = depth;
+  }
+  if (att_c_ != colour) {
+    gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, colour, 0);
+    att_c_ = colour;
+  }
+  const int mode = draw_colour ? 1 : 0;
+  if (draw_mode_ != mode) {
+    const GLenum att = draw_colour ? COLOR_ATTACHMENT0 : NONE_;
+    gl_->DrawBuffers(1, &att);
+    draw_mode_ = mode;
+  }
+}
+
 void GlBackend::rebuild_aliases() {
   for (auto& a : surfs_) {
     a->alias.clear();
@@ -673,6 +702,7 @@ void GlBackend::rebuild_aliases() {
 void GlBackend::destroy(Surf* s) {
   n_lost_ += static_cast<u64>(s->ndirty);
   gl_->DeleteTextures(1, &s->tex);
+  att_c_ = att_z_ = ~0u;
   for (auto it = surfs_.begin(); it != surfs_.end(); ++it)
     if (it->get() == s) { surfs_.erase(it); break; }
 }
@@ -696,20 +726,13 @@ void GlBackend::upload_pages(Surf& s, int px0, int py0, int px1, int py1) {
   ++(s.depth ? up_depth_n_ : up_colour_n_);
   for (int py = py0; py <= py1; ++py) wload(s.page0 + static_cast<u32>(py * s.ppr + px0), s.page0 + static_cast<u32>(py * s.ppr + px1));
   const gsmem::Fmt& f = gsmem::fmt_of(s.psm);
-  gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
   if (s.depth) {
-    const GLenum none = NONE_;
-    gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0);
-    gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, s.tex, 0);
-    gl_->DrawBuffers(1, &none);
+    use_fbo(0, s.tex, false);
     gl_->Enable(DEPTH_TEST);
     gl_->DepthFunc(ALWAYS);
     gl_->DepthMask(TRUE_);
   } else {
-    const GLenum att = COLOR_ATTACHMENT0;
-    gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, 0, 0);
-    gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, s.tex, 0);
-    gl_->DrawBuffers(1, &att);
+    use_fbo(s.tex, 0, true);
     gl_->Disable(DEPTH_TEST);
     gl_->ColorMask(TRUE_, TRUE_, TRUE_, TRUE_);
   }
@@ -731,10 +754,6 @@ void GlBackend::upload_pages(Surf& s, int px0, int py0, int px1, int py1) {
   gl_->ActiveTexture(TEXTURE0);
   gl_->UseProgram(prog_);
   gl_->BindVertexArray(vao_);
-  if (s.depth) {
-    const GLenum back = COLOR_ATTACHMENT0;
-    gl_->DrawBuffers(1, &back);
-  }
   ++n_unpacks_;
 }
 
@@ -927,9 +946,7 @@ void GlBackend::wsync(u64 lo, u64 hi) {
     while (e + 1 < p1 && wst_[e + 1] == 2) ++e;
     if (!bound) {
       flush_batch();
-      gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
-      gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, 0, 0);
-      gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, mem_tex_, 0);
+      use_fbo(mem_tex_, 0, true);
       gl_->ReadBuffer(COLOR_ATTACHMENT0);
       bound = true;
     }
@@ -954,11 +971,7 @@ void GlBackend::pack_run(Surf& s, u32 mpa, u32 mpb) {
     if (gpu) {
       const bool z16 = s.depth;
       const gsmem::Fmt& f = gsmem::fmt_of(s.psm);
-      gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
-      gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, 0, 0);
-      gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, mem_tex_, 0);
-      const GLenum att = COLOR_ATTACHMENT0;
-      gl_->DrawBuffers(1, &att);
+      use_fbo(mem_tex_, 0, true);
       gl_->Disable(DEPTH_TEST);
       gl_->Disable(BLEND);
       gl_->ColorMask(TRUE_, TRUE_, TRUE_, TRUE_);
@@ -1037,16 +1050,11 @@ void GlBackend::writeback_range(Surf& s, u64 lo, u64 hi) {
 // The pages of the surface (one row of pages, px..e) read back through the CPU: the pixels are unswizzled one by one.
 void GlBackend::cpu_writeback_row(Surf& s, int py, int px, int e) {
   ++n_cpu_wb_;
-  gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
   if (!s.depth) {
-    gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, 0, 0);
-    gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, s.tex, 0);
+    use_fbo(s.tex, 0, true);
     gl_->ReadBuffer(COLOR_ATTACHMENT0);
   } else {
-    const GLenum none = NONE_;
-    gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, 0, 0);
-    gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, s.tex, 0);
-    gl_->DrawBuffers(1, &none);
+    use_fbo(0, s.tex, false);
     gl_->ReadBuffer(NONE_);
   }
   const bool z16 = s.psm == gsmem::kZ16 || s.psm == gsmem::kZ16S;
@@ -1104,10 +1112,6 @@ void GlBackend::cpu_writeback_row(Surf& s, int py, int px, int e) {
       });
     }
   }
-  }
-  if (s.depth) {
-    const GLenum back = COLOR_ATTACHMENT0;
-    gl_->DrawBuffers(1, &back);
   }
 }
 
@@ -1268,11 +1272,7 @@ void GlBackend::decode_pass(GLuint dst, const GsDraw& d) {
     case gsmem::kT4HL: kind = 6; break;
     default: kind = 7; break;
   }
-  gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
-  gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, 0, 0);
-  gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, dst, 0);
-  const GLenum att = COLOR_ATTACHMENT0;
-  gl_->DrawBuffers(1, &att);
+  use_fbo(dst, 0, true);
   gl_->Disable(SCISSOR_TEST);
   gl_->Disable(DEPTH_TEST);
   gl_->Disable(BLEND);
@@ -1490,6 +1490,7 @@ GLuint GlBackend::texture(const GsDraw& d, bool* feedback) {
     for (std::size_t i = 0; i < order.size() / 2; ++i) {
       if (order[i]->second.id == t.id) continue;
       gl_->DeleteTextures(1, &order[i]->second.id);
+      att_c_ = att_z_ = ~0u;
       texs_.erase(order[i]);
     }
     return t.id;  // t is still valid: it is the newest and was skipped
@@ -1734,11 +1735,7 @@ void GlBackend::flush_batch() {
   Surf* c = cur_c_;
   Surf* z = cur_z_;
   ++n_batches_;
-  gl_->BindFramebuffer(FRAMEBUFFER, fbo_);
-  gl_->FramebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, c->tex, 0);
-  gl_->FramebufferTexture2D(FRAMEBUFFER, DEPTH_ATTACHMENT, TEXTURE_2D, z ? z->tex : 0, 0);
-  const GLenum att = COLOR_ATTACHMENT0;
-  gl_->DrawBuffers(1, &att);
+  use_fbo(c->tex, z ? z->tex : 0, true);
   if (debug_on()) {
     const GLenum st = gl_->CheckFramebufferStatus(FRAMEBUFFER);
     if (st != FRAMEBUFFER_COMPLETE) std::fprintf(stderr, "[gs-gl] framebuffer status 0x%x (colour %dx%d psm %02x, depth %s)\n", st, c->w, c->h, c->psm, z ? "yes" : "no");
@@ -1831,9 +1828,17 @@ void GlBackend::flush_batch() {
     gl_->ActiveTexture(TEXTURE0);
     ++n_shader_blends_;
   }
+  // the vertices go to the next part of a ring: a new store for every batch cost the driver a buffer each time; the ring is replaced
+  // (the old one is orphaned, the GPU keeps what it reads) when it is full
+  const GLsizeiptr vbytes = static_cast<GLsizeiptr>(verts_.size() * sizeof(HVtx));
   gl_->BindBuffer(ARRAY_BUFFER, vbo_);
-  gl_->BufferData(ARRAY_BUFFER, static_cast<GLsizeiptr>(verts_.size() * sizeof(HVtx)), verts_.data(), STREAM_DRAW);
-  gl_->DrawArrays(TRIANGLES, 0, static_cast<GLsizei>(verts_.size()));
+  if (vbo_off_ + vbytes > kVboBytes) {
+    gl_->BufferData(ARRAY_BUFFER, kVboBytes, nullptr, STREAM_DRAW);
+    vbo_off_ = 0;
+  }
+  gl_->BufferSubData(ARRAY_BUFFER, vbo_off_, vbytes, verts_.data());
+  gl_->DrawArrays(TRIANGLES, static_cast<GLint>(vbo_off_ / static_cast<GLsizeiptr>(sizeof(HVtx))), static_cast<GLsizei>(verts_.size()));
+  vbo_off_ += vbytes;
   verts_.clear();
   have_cur_ = false;
   if (debug_on()) {
@@ -1894,6 +1899,7 @@ void GlBackend::present_quad(const GsDisplay& d, GLuint tex0, GLuint tex1) {
   const int vx = (dw - vw) / 2, vy = (dh - vh) / 2;
   flush_batch();
   gl_->BindFramebuffer(FRAMEBUFFER, 0);
+  fbo_bound_ = false;
   gl_->Disable(SCISSOR_TEST);
   gl_->Disable(DEPTH_TEST);
   gl_->Disable(BLEND);
