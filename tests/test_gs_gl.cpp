@@ -687,6 +687,27 @@ void uploads_to_surfaces(int zpsm_reg, int z_xfer_psm) {
   CHECK(bad == 0, "uploads to surfaces: %llu bytes of local memory differ (z psm %02x)", static_cast<unsigned long long>(bad), z_xfer_psm);
 }
 
+
+// A sprite that ends exactly on a row boundary touches no pixel of the next row: the title clears 512 x 448 of a 480-row frame whose last
+// page row is the first row of Z pages, and the depth test after it must see the Z it wrote, not the frame's old pages.
+void sprite_ending_on_a_page_row_leaves_shared_pages() {
+  Rig r;
+  if (!r.ok) return;
+  r.frame(0, 8, 0);
+  r.zbuf(112, 0xA, false);
+  r.reg(0x18, 0);
+  r.scissor(0, 511, 0, 479);
+  r.reg(0x4A, 0);
+  r.reg(0x45, 0);
+  r.reg(0x46, 1);
+  r.reg(0x47, 1ull << 16 | 1ull << 17);
+  for (int i = 0; i < 16; ++i) sprite(r, i * 32, 0, i * 32 + 32, 448, 0xFF000000u, 0x3000);
+  r.reg(0x47, 1ull << 16 | 2ull << 17);
+  for (int i = 0; i < 6; ++i) sprite(r, 10 + i * 80, 3 + i * 4, 90 + i * 80, 50, 0xFF000000u | (0x40u * (i + 1)) | (0x30u * i << 8), 0x2000 + i * 0x1000);
+  const Diff d = compare(r, 0, 0, 8, 512, 448);
+  CHECK(d.worst == 0, "clear ending on a row boundary: %.5f equal, worst %d", d.eq, d.worst);
+}
+
 void priv(Rig& r, u32 offset, u64 v) {
   r.sw.priv_write(offset, v);
   r.gl.priv_write(offset, v);
@@ -857,6 +878,7 @@ int main() {
   texels_from_surfaces();
   frame_and_depth_share_pages();
   texture_is_the_frame_being_drawn();
+  sprite_ending_on_a_page_row_leaves_shared_pages();
   uploads_to_surfaces(0xA, 0x3A);
   uploads_to_surfaces(0x2, 0x32);
   present_single_circuit();

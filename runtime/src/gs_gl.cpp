@@ -716,6 +716,7 @@ void GlBackend::upload_pages(Surf& s, int px0, int py0, int px1, int py1) {
   const int x1 = std::min(s.w, (px1 + 1) << s.pw_sh), y1 = std::min(s.h, (py1 + 1) << s.ph_sh);
   const int w = x1 - x0, h = y1 - y0;
   if (w <= 0 || h <= 0) return;
+  if (debug_on() && s.page0 + static_cast<u32>(py0 * s.ppr + px0) <= 119 && s.page0 + static_cast<u32>(py1 * s.ppr + px1) >= 112) std::fprintf(stderr, "[gs-gl] unpack %s bp %u px %d..%d py %d..%d\n", s.depth ? "depth" : "colour", s.bp, px0, px1, py0, py1);
   const bool z16 = s.psm == gsmem::kZ16 || s.psm == gsmem::kZ16S;
   const bool fmt_ok = s.depth ? z16 : (s.psm == gsmem::kCT32 || s.psm == gsmem::kCT24 || s.psm == gsmem::kCT16 || s.psm == gsmem::kCT16S);
   if (!fmt_ok || s.page0 + static_cast<u32>(s.ppr * s.prows) > static_cast<u32>(kPages) || !gpu_memory_) {
@@ -962,6 +963,7 @@ void GlBackend::wsync(u64 lo, u64 hi) {
 // Packs the surface's dirty pages of memory pages mpa..mpb (consecutive, all of them dirty) into the memory texture; what the GPU cannot
 // pack goes to local memory through the CPU.
 void GlBackend::pack_run(Surf& s, u32 mpa, u32 mpb) {
+  if (debug_on() && mpa <= 119 && mpb >= 112) std::fprintf(stderr, "[gs-gl] pack %s bp %u pages %u..%u (%s)\n", s.depth ? "depth" : "colour", s.bp, mpa, mpb, wb_why_);
   flush_batch();
   ++wb_cause_[wb_why_];
   for (u32 m = mpa; m <= mpb;) {
@@ -1018,6 +1020,15 @@ void GlBackend::pack_run(Surf& s, u32 mpa, u32 mpb) {
       u8& b = s.st[q - s.page0];
       if (b & 1) { b &= static_cast<u8>(~1); --s.ndirty; }
     }
+    // The pictures other surfaces hold of these pages (a frame buffer's last rows are the next one's first) are as old as the pages were
+    // when they made them: they must be made again before they are drawn into or packed, or their old rows overwrite the new ones.
+    for (Surf* o : s.alias)
+      for (u32 q = m; q <= e; ++q) {
+        const int pi = surf_page(*o, q);
+        if (pi < 0) continue;
+        u8& b = o->st[static_cast<std::size_t>(pi)];
+        if (!(b & 1) && !(b & 2)) { b |= 2; ++o->nstale; }
+      }
     m = e + 1;
   }
 }
@@ -1587,6 +1598,7 @@ bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
                    static_cast<unsigned long long>(n_draws_), d.type, n, d.iip, d.tme, d.fge, d.abe, d.fst, d.sy0, d.sy1, d.sx0, d.sx1, d.ofx, d.ofy, d.fpsm, d.fbp, d.fbw, d.fbmsk, d.zpsm, d.zbp, d.ztst, d.zmsk, d.ate, d.atst, d.afail, d.aref, d.ba, d.bb, d.bc, d.bd, d.fix, d.tpsm, d.tbp, d.tbw, d.tw, d.th, d.tcc, d.tfx, d.wms, d.wmt, d.mag_lin, d.min_lin,
                    v[0].x, v[0].y, v[0].z, n > 1 ? v[1].x : 0, n > 1 ? v[1].y : 0, n > 2 ? "" : "");
   }
+  if (debug_on() && std::getenv("PS2RT_GL_SPRITES") && d.type == 6 && d.fbp == 3584) std::fprintf(stderr, "[gs-gl] sprite %llu x %lld..%lld y %lld..%lld tme %d abe %d ate %d zmsk %d ztst %d fbmsk %08x zbp %u\n", static_cast<unsigned long long>(n_draws_), static_cast<long long>((v[0].x - d.ofx) >> 4), static_cast<long long>((v[1].x - d.ofx) >> 4), static_cast<long long>((v[0].y - d.ofy) >> 4), static_cast<long long>((v[1].y - d.ofy) >> 4), d.tme, d.abe, d.ate, d.zmsk, d.ztst, d.fbmsk, d.zbp);
   ++n_draws_;
   if (d.type < 3 && d.type != 6) return refuse("point or line");
   if (d.date) return refuse("destination alpha test");
@@ -1683,8 +1695,10 @@ bool GlBackend::draw(const GsDraw& d0, const GsVtx* v, int n) {
     xmin = std::min(vx[0], vx[1]); xmax = std::max(vx[0], vx[1]);
     ymin = std::min(vy[0], vy[1]); ymax = std::max(vy[0], vy[1]);
   }
-  const int ya = std::max(d.sy0, static_cast<int>(std::floor(ymin))), yb = std::min(d.sy1, static_cast<int>(std::ceil(ymax)));
-  const int xa = std::max(d.sx0, static_cast<int>(std::floor(xmin))), xb = std::min(d.sx1, static_cast<int>(std::ceil(xmax)));
+  // The last row and column a pixel centre can lie in: a sprite that ends on a row boundary does not touch the next row, and marking it
+  // would make a frame buffer's page (and the depth pages it shares) newer than they are.
+  const int ya = std::max(d.sy0, static_cast<int>(std::floor(ymin))), yb = std::min(d.sy1, static_cast<int>(std::ceil(ymax - 0.5f)) - 1);
+  const int xa = std::max(d.sx0, static_cast<int>(std::floor(xmin))), xb = std::min(d.sx1, static_cast<int>(std::ceil(xmax - 0.5f)) - 1);
   if (yb >= ya && xb >= xa) {
     Surf* targets[2] = {cur_c_, cur_z_};
     for (Surf* s : targets) {
