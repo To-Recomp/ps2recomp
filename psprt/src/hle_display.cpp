@@ -74,7 +74,7 @@ void sceGeUnsetCallback(Cpu& c) { RETV(M(c).ge->unset_callback(ARG(0)) ? 0 : kEr
 void ctrl_read(Cpu& c) {
   Machine& m = M(c);
   const u32 count = std::max<u32>(1, ARG(1));
-  const u32 buttons = m.pad_buttons.load();
+  const u32 buttons = m.pad_buttons.load() | m.pad_script.load();
   for (u32 i = 0; i < count; ++i) {
     const u32 a = ARG(0) + 16 * i;
     m.wr32g(a, static_cast<u32>(m.now_us()));

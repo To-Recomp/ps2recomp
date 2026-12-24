@@ -284,7 +284,28 @@ static void test_stack_lives_until_delete() {
   CHECK(e.m.blocks.count(block) == 0);
 }
 
+// A window's front end writes the live pad from its own thread all the time; that must not wipe a scripted press (it did: pad_buttons was
+// both, so a press was seen only when the game read the pad before the front end's next poll, and window runs diverged from headless runs).
+static void test_scripted_press_survives_live_pad() {
+  psprt::Options o;
+  o.presses.push_back(psprt::Press{0, 0x2000, 3});  // circle for three frames from frame 0
+  Env e(o);
+  e.m.on_vblank();                    // frame 0: the press starts
+  e.m.pad_buttons = 0;                // the front end polls the keyboard: nothing held
+  CHECK(e.hle("sceCtrl", "sceCtrlReadBufferPositive", {0x08900200, 1}) == 1);
+  CHECK(e.m.rd32g(0x08900204) == 0x2000u);
+  e.m.pad_buttons = 0x40;             // a held key joins the script
+  e.hle("sceCtrl", "sceCtrlReadBufferPositive", {0x08900200, 1});
+  CHECK(e.m.rd32g(0x08900204) == (0x2000u | 0x40u));
+  e.m.frames_shown = 3;               // the script has ended
+  e.m.on_vblank();
+  e.m.pad_buttons = 0;
+  e.hle("sceCtrl", "sceCtrlReadBufferPositive", {0x08900200, 1});
+  CHECK(e.m.rd32g(0x08900204) == 0u);
+}
+
 int main() {
+  test_scripted_press_survives_live_pad();
   test_stack_lives_until_delete();
   test_interrupt_mask_is_per_thread();
   test_preempt_request_survives_disabled_interrupts();

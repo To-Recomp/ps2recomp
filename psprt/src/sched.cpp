@@ -326,7 +326,7 @@ void Machine::on_vblank() {
     u32 buttons = 0;
     for (const Press& p : opt.presses)
       if (frames_shown >= p.frame && frames_shown < p.frame + p.hold) buttons |= p.mask;
-    pad_buttons = buttons;
+    pad_script = buttons;
   }
   for (auto& [id, t] : threads)
     if (t->state == Thread::State::Waiting && t->wait == WaitKind::Vblank) wake(t.get(), 0);
