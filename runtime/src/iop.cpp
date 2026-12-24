@@ -109,7 +109,13 @@ void Iop::add_service(u32 sid, Service service) {
   add_service_locked(sid, std::move(service));
 }
 
+bool Iop::bind_unanswered(u32 sid) const {
+  std::lock_guard<std::mutex> g(mu_);
+  return std::find(missing_.begin(), missing_.end(), sid) != missing_.end();
+}
+
 void Iop::add_service_locked(u32 sid, Service service) {
+  missing_.erase(std::remove(missing_.begin(), missing_.end(), sid), missing_.end());
   for (auto& s : servers_) {
     if (s.sid == sid) {
       s.fn = std::move(service);
@@ -325,7 +331,16 @@ void Iop::rpc_bind(const u8* pkt) {
   }
   if (!s && std::find(missing_.begin(), missing_.end(), sid) == missing_.end()) {
     missing_.push_back(sid);
-    std::fprintf(stderr, "[iop] the program binds SIF RPC server 0x%08x, which is not implemented\n", sid);
+    const auto complain = [sid] { std::fprintf(stderr, "[iop] the program binds SIF RPC server 0x%08x, which is not implemented\n", sid); };
+    if ((sid >> 16) == 0x8000 || !cpu_enabled_) {
+      complain();
+    } else {
+      // A server of the program's own IOP modules registers when its module's thread gets there (CRI's ADX driver: after sceSdInit, a few
+      // hundred binds in): the EE keeps asking until it answers. Only a server still missing after the grace period is reported.
+      schedule(kBindGraceNs, [this, sid, complain] {
+        if (std::find(missing_.begin(), missing_.end(), sid) != missing_.end()) complain();
+      });
+    }
   }
   std::vector<u8> p(48);
   put32(p, 0, rd32(pkt, 16));
@@ -427,6 +442,7 @@ void Iop::ensure_runtime() {
 }
 
 void Iop::register_cpu_server(u32 sid, u32 buf, u32 cbuf) {
+  missing_.erase(std::remove(missing_.begin(), missing_.end(), sid), missing_.end());
   Server* s = find_server(sid);
   if (!s) {
     servers_.push_back({sid, nullptr, buf, cbuf, true});

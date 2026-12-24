@@ -64,6 +64,8 @@ public:
 
   // Servers. A service registered twice replaces the first.
   void add_service(u32 sid, Service service);
+  // True when the program bound `sid` and nothing answered yet (a module's server registers once its thread runs; the program asks again).
+  bool bind_unanswered(u32 sid) const;
   // Runs `fn` after `delay_ns` on the IOP's timeline (with the IOP locked: it must not block, nor call the kernel).
   void schedule(u64 delay_ns, std::function<void()> fn);
   // Sends a command packet (header included, at most 112 bytes of payload) to the EE.
@@ -149,7 +151,7 @@ private:
   Memory& ee_;
   Disc* disc_;
   Kernel* kernel_ = nullptr;
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::vector<u8> ram_;
   u32 heap_next_ = 0;
   u32 regs_[5] = {};      // SIF registers 1..4 (main address, sub address, EE-to-IOP flags, IOP-to-EE flags)
@@ -161,7 +163,8 @@ private:
   std::vector<Event> events_;
   u64 event_seq_ = 0;
   std::vector<Server> servers_;
-  std::vector<u32> missing_;
+  std::vector<u32> missing_;  // servers bound by the program that nothing has registered (yet)
+  static constexpr u64 kBindGraceNs = 10'000'000'000ull;
   std::vector<std::string> modules_;
   std::unique_ptr<IopRuntime> rt_;
   bool cpu_enabled_ = false;
