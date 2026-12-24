@@ -152,36 +152,7 @@ std::uint32_t read_pixel(const std::uint8_t* vram, int psm, std::uint32_t bp, st
 }
 
 void write_pixel(std::uint8_t* vram, int psm, std::uint32_t bp, std::uint32_t bw, std::uint32_t x, std::uint32_t y, std::uint32_t v) {
-  const Fmt& f = fmt_of(psm);
-  std::uint32_t i = index_of(f, bp, bw, x, y);
-  std::uint8_t* p;
-  switch (psm) {
-    case kCT24: case kZ24:
-      p = vram + i * 4;
-      wr32(p, (rd32(p) & 0xFF000000u) | (v & 0xFFFFFFu));
-      break;
-    case kCT16: case kCT16S: case kZ16: case kZ16S: wr16(vram + i * 2, v); break;
-    case kT8: vram[i] = static_cast<std::uint8_t>(v); break;
-    case kT4: {
-      std::uint8_t& b = vram[i >> 1];
-      int sh = static_cast<int>(i & 1) * 4;
-      b = static_cast<std::uint8_t>((b & ~(0xF << sh)) | ((v & 0xF) << sh));
-      break;
-    }
-    case kT8H:
-      p = vram + i * 4;
-      wr32(p, (rd32(p) & 0x00FFFFFFu) | ((v & 0xFFu) << 24));
-      break;
-    case kT4HL:
-      p = vram + i * 4;
-      wr32(p, (rd32(p) & 0xF0FFFFFFu) | ((v & 0xFu) << 24));
-      break;
-    case kT4HH:
-      p = vram + i * 4;
-      wr32(p, (rd32(p) & 0x0FFFFFFFu) | ((v & 0xFu) << 28));
-      break;
-    default: wr32(vram + i * 4, v); break;
-  }
+  write_unit(vram, psm, index_of(fmt_of(psm), bp, bw, x, y), v);
 }
 
 }  // namespace gsmem

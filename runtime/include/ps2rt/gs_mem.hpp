@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace ps2rt {
 namespace gsmem {
@@ -77,6 +78,44 @@ inline void for_each_index(const Fmt& f, std::uint32_t bp, std::uint32_t bw, std
         for (std::uint32_t x = xs; x < xe; ++x) fn(x, y, static_cast<std::uint32_t>(base + row[x - xa]) & f.cap_mask);
       }
     }
+  }
+}
+
+// Stores the raw value in the unit `i` of the format (see index_of): what write_pixel does once the unit is known.
+inline void write_unit(std::uint8_t* vram, int psm, std::uint32_t i, std::uint32_t v) {
+  auto rd32 = [](const std::uint8_t* p) { std::uint32_t r; std::memcpy(&r, p, 4); return r; };
+  auto wr32 = [](std::uint8_t* p, std::uint32_t x) { std::memcpy(p, &x, 4); };
+  std::uint8_t* p;
+  switch (psm) {
+    case kCT24: case kZ24:
+      p = vram + static_cast<std::size_t>(i) * 4;
+      wr32(p, (rd32(p) & 0xFF000000u) | (v & 0xFFFFFFu));
+      break;
+    case kCT16: case kCT16S: case kZ16: case kZ16S: {
+      const std::uint16_t w = static_cast<std::uint16_t>(v);
+      std::memcpy(vram + static_cast<std::size_t>(i) * 2, &w, 2);
+      break;
+    }
+    case kT8: vram[i] = static_cast<std::uint8_t>(v); break;
+    case kT4: {
+      std::uint8_t& b = vram[i >> 1];
+      const int sh = static_cast<int>(i & 1) * 4;
+      b = static_cast<std::uint8_t>((b & ~(0xF << sh)) | ((v & 0xF) << sh));
+      break;
+    }
+    case kT8H:
+      p = vram + static_cast<std::size_t>(i) * 4;
+      wr32(p, (rd32(p) & 0x00FFFFFFu) | ((v & 0xFFu) << 24));
+      break;
+    case kT4HL:
+      p = vram + static_cast<std::size_t>(i) * 4;
+      wr32(p, (rd32(p) & 0xF0FFFFFFu) | ((v & 0xFu) << 24));
+      break;
+    case kT4HH:
+      p = vram + static_cast<std::size_t>(i) * 4;
+      wr32(p, (rd32(p) & 0x0FFFFFFFu) | ((v & 0xFu) << 28));
+      break;
+    default: wr32(vram + static_cast<std::size_t>(i) * 4, v); break;
   }
 }
 

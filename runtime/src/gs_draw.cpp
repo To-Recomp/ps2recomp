@@ -1087,8 +1087,16 @@ void Impl::draw_primitive() {
   else draw_software(d);
 }
 
+// The last row the primitive can change: its vertices inside the scissor (games leave the scissor at its largest, so the scissor alone
+// says nothing of what is drawn).
+int Impl::last_row(const Draw& d, int n) const {
+  int reach = 0;
+  for (int i = vn - n; i < vn; ++i) reach = std::max(reach, static_cast<int>(((static_cast<i64>(vq[i].y) - d.ofy) >> 4) + 1));
+  return std::min(std::min(std::max(d.sy1, 0), 2047), reach);
+}
+
 void Impl::note_buffer(const Draw& d) {
-  const int maxy = std::min(std::max(d.sy1, 0), 2047);
+  const int maxy = last_row(d, d.type == 0 ? 1 : (d.type <= 2 || d.type == 6 ? 2 : 3));
   for (auto& b : buffers)
     if (b.psm == d.fpsm && b.bp == d.fbp && b.bw == d.fbw) { b.maxy = std::max(b.maxy, maxy); return; }
   buffers.push_back({d.fpsm, d.fbp, d.fbw, maxy});
@@ -1119,7 +1127,7 @@ void Impl::dispatch_backend(const Draw& d) {
   // Not drawn by the backend: the software rasterizer draws into local memory, with everything it touches current there.
   ++stat_fallbacks;
   u64 lo, hi;
-  const int maxy = std::min(std::max(d.sy1, 0), 2047);
+  const int maxy = last_row(d, n);
   buffer_range(*d.ffmt, d.fbp, d.fbw, maxy, lo, hi);
   mem_read(lo, hi);
   const bool uses_z = d.ztst >= 2 || !d.zmsk;

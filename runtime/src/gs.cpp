@@ -323,12 +323,22 @@ void Impl::host_write(const u8* data, std::size_t bytes) {
     xr_read = true;
   }
   const int bits = gsmem::psm_bits(xpsm);
+  // the position in the rectangle is kept by counting (a division per pixel was the cost of every texture upload), the unit by the page
+  // table of the format
+  const gsmem::Fmt& fm = gsmem::fmt_of(xpsm);
+  u32 ppr = fm.wide ? ((xbw + 1) >> 1) : xbw;
+  if (ppr == 0) ppr = 1;
+  const u32 pmask = (1u << fm.pw_sh) - 1, qmask = (1u << fm.ph_sh) - 1;
+  u32 ix = static_cast<u32>(xdone % xw), iy = static_cast<u32>(xdone / xw);
   auto put = [&](u32 raw) {
     if (xdone >= xtotal) return;
-    u32 x, y;
-    xfer_pos(xdone, xw, xh, xorder, xsax, xsay, x, y);
-    gsmem::write_pixel(vram, xpsm, xbp, xbw, x, y, raw);
+    const u32 x = xsax + ((xorder & 2) ? xw - 1 - ix : ix);
+    const u32 y = xsay + ((xorder & 1) ? xh - 1 - iy : iy);
+    const u32 page = (y >> fm.ph_sh) * ppr + (x >> fm.pw_sh);
+    const u32 unit = static_cast<u32>((static_cast<u64>(xbp) + static_cast<u64>(page) * 32u) * static_cast<u64>(fm.upb) + fm.pix[((y & qmask) << fm.pw_sh) | (x & pmask)]) & fm.cap_mask;
+    gsmem::write_unit(vram, xpsm, unit, raw);
     ++xdone;
+    if (++ix == xw) { ix = 0; ++iy; }
   };
   std::size_t i = 0;
   if (bits == 4) {

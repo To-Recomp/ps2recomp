@@ -327,6 +327,46 @@ void test_transfers() {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Rasterization
 
+
+// Host to local transfers in every format and direction, delivered in pieces that split pixels (24 bit pixels, nibbles): local memory
+// must come out as a plain pixel-by-pixel write_pixel at the position of each pixel of the rectangle gives it.
+void test_transfer_stream() {
+  for (int psm : kAllPsm)
+    for (u32 dir = 0; dir < 4; ++dir) {
+      const u32 bp = 64, bw = 3, x0 = 5, y0 = 3, w = 70, h = 37;
+      const int bits = psm_bits(psm);
+      const std::size_t nbytes = (static_cast<std::size_t>(w) * h * bits + 7) / 8;
+      std::vector<u8> data(nbytes);
+      u32 s = 777u + static_cast<u32>(psm) * 31u + dir;
+      for (auto& b : data) { s = s * 1664525u + 1013904223u; b = static_cast<u8>(s >> 24); }
+      Rig r;
+      r.ad(0x50, (static_cast<u64>(bp) << 32) | (static_cast<u64>(bw) << 48) | (static_cast<u64>(psm) << 56));
+      r.ad(0x51, (static_cast<u64>(x0) << 32) | (static_cast<u64>(y0) << 48) | (static_cast<u64>(dir) << 59));
+      r.ad(0x52, w | (static_cast<u64>(h) << 32));
+      r.ad(0x53, 0);
+      r.flush();
+      const std::size_t first = ((nbytes / 16) / 3) * 16;
+      r.image(std::vector<u8>(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(first)));
+      r.image(std::vector<u8>(data.begin() + static_cast<std::ptrdiff_t>(first), data.end()));
+      std::vector<u8> ref(4u << 20, 0);
+      std::size_t pos = 0;
+      for (u32 i = 0; i < w * h; ++i) {
+        u32 raw = 0;
+        if (bits == 4) raw = (data[i / 2] >> ((i & 1) * 4)) & 0xF;
+        else {
+          for (int k = 0; k < bits / 8; ++k) raw |= static_cast<u32>(data[pos + static_cast<std::size_t>(k)]) << (8 * k);
+          pos += static_cast<std::size_t>(bits / 8);
+        }
+        const u32 ix = i % w, iy = i / w;
+        write_pixel(ref.data(), psm, bp, bw, x0 + ((dir & 2) ? w - 1 - ix : ix), y0 + ((dir & 1) ? h - 1 - iy : iy), raw);
+      }
+      const u8* mem = r.gs.vram();
+      u64 bad = 0;
+      for (std::size_t i = 0; i < ref.size(); ++i) bad += mem[i] != ref[i];
+      CHECK_EQ(bad, 0);
+    }
+}
+
 void test_flat_triangle() {
   for (int order = 0; order < 2; ++order) {
     Rig r;
@@ -1734,6 +1774,7 @@ int main() {
   test_flush_under_load();
   test_addressing();
   test_transfers();
+  test_transfer_stream();
   test_flat_triangle();
   test_gouraud();
   test_strips();
