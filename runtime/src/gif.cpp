@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -17,6 +18,12 @@ namespace ps2rt {
 using u8 = std::uint8_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
+
+namespace {
+thread_local std::vector<Gif::Event>* tl_events = nullptr;
+}
+
+void Gif::capture_events(std::vector<Event>* into) { tl_events = into; }
 
 struct Gif::Impl {
   struct Path {
@@ -41,7 +48,11 @@ struct Gif::Impl {
   u32 cur_q() const { return pipelined ? q : gs.q(); }
   void reg(u8 r, u64 v) {
     if (!pipelined) { gs.write_reg(r, v); return; }
-    if (r >= 0x60 && r <= 0x62) { gs.write_event(r, v); return; }
+    if (r >= 0x60 && r <= 0x62) {
+      if (tl_events) tl_events->push_back({r, v});
+      else gs.write_event(r, v);
+      return;
+    }
     if (r == 0x01) q = static_cast<u32>(v >> 32);
     Gs::Op op;
     op.kind = Gs::Op::kReg;
@@ -143,6 +154,7 @@ struct Gif::Worker {
   std::deque<std::vector<Gs::Op>> queue;
   std::size_t queued_ops = 0;
   bool busy = false, stop = false;
+  std::uint64_t ops_pushed = 0, small_batches = 0;  // statistics: ops handed over, batches of fewer than 32 ops
   std::uint64_t pushed = 0, finished = 0;  // batches handed over / drawn: flush() waits for the batches handed over before it, not for silence
   std::atomic<bool> idle{true};  // nothing queued and nothing running (read by the producer without the lock)
   std::thread thread;
@@ -200,8 +212,13 @@ Gif::~Gif() {
   delete impl_;
 }
 
+void Gif::apply_event(const Event& e) { gs_->write_event(e.reg, e.value); }
+
+void Gif::set_upstream_wait(std::function<void()> wait) { upstream_wait_ = std::move(wait); }
+
 void Gif::submit(int path, const std::uint8_t* data, std::size_t qwords) {
   if (path < 1 || path > 3) return;
+  if (path == 3 && upstream_wait_) upstream_wait_();
   if (!worker_) {
     for (std::size_t i = 0; i < qwords; ++i) impl_->qword(path - 1, data + i * 16);
     return;
@@ -219,6 +236,8 @@ void Gif::hand_over() {
   std::unique_lock<std::mutex> lk(w.mu);
   w.cv_space.wait(lk, [&] { return w.queued_ops < kMaxQueuedOps; });
   w.queued_ops += pending.size();
+  w.ops_pushed += pending.size();
+  if (pending.size() < 32) ++w.small_batches;
   w.queue.push_back(std::move(pending));
   ++w.pushed;
   w.idle = false;
@@ -230,6 +249,7 @@ void Gif::hand_over() {
 
 void Gif::flush() {
   if (!worker_) return;
+  if (upstream_wait_) upstream_wait_();
   {
     std::lock_guard<std::mutex> g(impl_->smu);
     hand_over();
@@ -240,4 +260,15 @@ void Gif::flush() {
   worker_->cv_idle.wait(lk, [&] { return worker_->finished >= target; });
 }
 
+}  // namespace ps2rt
+
+namespace ps2rt {
+std::string Gif::stats() const {
+  if (!worker_) return std::string();
+  std::lock_guard<std::mutex> g(worker_->mu);
+  char b[160];
+  std::snprintf(b, sizeof b, "GIF: %llu batches handed to the GS thread, %.1f ops each on average, %llu of them under 32 ops", static_cast<unsigned long long>(worker_->pushed),
+                worker_->pushed ? static_cast<double>(worker_->ops_pushed) / static_cast<double>(worker_->pushed) : 0.0, static_cast<unsigned long long>(worker_->small_batches));
+  return b;
+}
 }  // namespace ps2rt

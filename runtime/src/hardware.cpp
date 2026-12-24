@@ -81,6 +81,17 @@ EeHardware::EeHardware(Memory& mem, Kernel& kernel, Iop& iop, Gs& gs, Gif& gif, 
     std::lock_guard<std::mutex> g(mu_);
     return timers_tick(now, raised);
   });
+  // The VU1 thread (Vif1::enable_async) owes the program the GS events of the packets it sent. They are brought in when nothing can
+  // run (the program would otherwise wait for an interrupt that cannot come before the clock has jumped) and, for a program that
+  // spins, every 128th time the kernel looks at time (one slice of recompiled code is 4096 polls, 41 us of guest time).
+  kernel_.add_idle_device([this](u64, std::vector<std::pair<int, u32>>& raised) {
+    if (vif1_.sync() && gs_.take_interrupt()) raised.push_back({0, 0});
+    return ~0ull;
+  });
+  kernel_.add_device([this, n = 0u](u64, std::vector<std::pair<int, u32>>& raised) mutable {
+    if ((++n & 127) == 0 && vif1_.sync() && gs_.take_interrupt()) raised.push_back({0, 0});
+    return ~0ull;
+  });
 }
 
 u32 EeHardware::timer_div(unsigned t) const {
@@ -187,6 +198,7 @@ u64 EeHardware::read(u32 addr, unsigned bytes) {
   if (addr >= kSbus && addr < kSbus + 0x40) return iop_.sbus_read(addr - kSbus);
   if (addr >= kGsPriv && addr < kGsPriv + 0x2000) {
     const u32 off = addr - kGsPriv;
+    if (vif1_.sync()) gs_events();  // the events of what the VU1 thread has sent so far are part of what the program reads
     u64 v = gs_.priv_read(off);
     if (off == 0x1000) v = (v & ~0x2000ull & ~0x8ull) | (kernel_.gs_csr() & (0x2000u | 0x8u)) | 0x2B000000ull;
     return v;

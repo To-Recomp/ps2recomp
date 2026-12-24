@@ -364,6 +364,31 @@ void test_vblank_interrupts() {
   CHECK(g_ticks == 3 && g_handler_cause == 2 && g_handler_arg == 0xBEEF);
 }
 
+// ---- the idle device -------------------------------------------------------------------------------------------------------
+
+// What the machine still owes the program when no thread can run is brought in before the clock jumps: an idle device raises an
+// interrupt the first time the kernel is idle, and the handler wakes the sleeping thread, at the guest time of the idle moment (not
+// at the vertical blank the clock would have jumped to).
+s32 g_idle_main = 0;
+void idle_handler(Cpu& c) { sys(c, I_WAKEUP, static_cast<u32>(g_idle_main)); }
+void test_idle_device() {
+  Env e(60.0);
+  Env::table({{0x100100, idle_handler}});
+  int calls = 0;
+  e.kernel->add_idle_device([&calls](u64, std::vector<std::pair<int, u32>>& raised) {
+    if (++calls == 1) raised.push_back({0, 0});  // INTC cause 0 (GS), once
+    return ~0ull;
+  });
+  e.kernel->run([&e](Cpu& c) {
+    g_idle_main = sys(c, GET_THREAD_ID);
+    sys(c, ADD_INTC, 0, 0x100100, 0, 0);
+    sys(c, ENABLE_INTC, 0);
+    sys(c, SLEEP_THREAD);
+    CHECK(e.clock.now_ns() < 1000000ull);  // woken by the device's interrupt, long before the first vertical blank (16.7 ms)
+  });
+  CHECK(calls >= 1);
+}
+
 // ---- other services -------------------------------------------------------------------------------------------------------
 
 void t_fault(Cpu&) { throw Fault("deliberate"); }
@@ -424,6 +449,45 @@ void test_exit_and_info() {
     note("not reached");
   });
   CHECK(e.kernel->exit_code() == 7 && g_log.empty());
+}
+
+// ---- the baton goes to one thread --------------------------------------------------------------------------------------------
+
+// Threads park on their own condition variables and the baton wakes only its new owner, so a wakeup that is lost, or sent to the wrong
+// thread, hangs this test: two threads hand the baton to each other through two semaphores many times while a dozen others sleep,
+// then Exit ends the run with all of them still parked.
+s32 g_ping, g_pong;
+int g_rounds_done = 0;
+constexpr int kRounds = 4000;
+void t_sleeper(Cpu& c) { sys(c, SLEEP_THREAD); note("sleeper-woke"); }
+void t_pong(Cpu& c) {
+  for (int i = 0; i < kRounds; ++i) {
+    sys(c, WAIT_SEMA, static_cast<u32>(g_ping));
+    ++g_rounds_done;
+    sys(c, SIGNAL_SEMA, static_cast<u32>(g_pong));
+  }
+}
+
+void test_baton_with_many_parked_threads() {
+  Env e;
+  Env::table({{0x100100, t_sleeper}, {0x100200, t_pong}});
+  g_rounds_done = 0;
+  e.kernel->run([](Cpu& c) {
+    g_ping = make_sema(c, 0, 1);
+    g_pong = make_sema(c, 0, 1);
+    for (int i = 0; i < 12; ++i) spawn(c, 0x100100, 2);
+    sys(c, CHANGE_PRIORITY, 0, 5);  // let the sleepers run into their sleep
+    sys(c, CHANGE_PRIORITY, 0, 1);
+    spawn(c, 0x100200, 1);
+    for (int i = 0; i < kRounds; ++i) {
+      sys(c, SIGNAL_SEMA, static_cast<u32>(g_ping));
+      sys(c, WAIT_SEMA, static_cast<u32>(g_pong));
+    }
+    CHECK(g_rounds_done == kRounds);
+    sys(c, EXIT, 0);
+  });
+  CHECK(g_rounds_done == kRounds);
+  CHECK(g_log.empty());  // nobody was woken but the thread that held the baton
 }
 
 void t_user_syscall(Cpu& c) { c.r[2].d[0] = 4242; }
@@ -657,6 +721,8 @@ int main() {
   test_handler_stack_is_not_the_thread_stack();
   test_guest_time_is_reproducible();
   test_count_follows_guest_clock();
+  test_baton_with_many_parked_threads();
+  test_idle_device();
   if (g_failures) {
     std::fprintf(stderr, "%d check(s) failed\n", g_failures);
     return 1;
