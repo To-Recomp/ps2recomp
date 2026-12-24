@@ -49,6 +49,23 @@ void test_top_limit() {
   CHECK(s.find("sceGe_user:sceGeListEnQueue") == std::string::npos);
 }
 
+void test_slowest_frames() {
+  prof::Report r = sample();
+  prof::SlowFrame f;
+  f.frame = 4711;
+  f.compute_ns = 31500000ull;
+  f.stage_ns[prof::kGeTriangle] = 20000000ull;
+  f.stage_ns[prof::kVideo] = 7000000ull;
+  f.stage_ns[prof::kGuest] = 3000000ull;
+  f.stage_ns[prof::kIdle] = 90000000ull;  // the wait for the device is never a cause
+  f.top_hle = "sceMpeg:sceMpegAvcDecode";
+  f.top_hle_ns = 6500000ull;
+  r.slowest.push_back(f);
+  const std::string s = prof::format_report(r);
+  CHECK(s.find("    frame    4711   31.5 ms: ge triangle 20.0 video decode 7.0 guest code 3.0; sceMpeg:sceMpegAvcDecode 6.5\n") != std::string::npos);
+  CHECK(prof::format_report(sample()).find("slowest frames") == std::string::npos);
+}
+
 void test_percentiles() {
   prof::FrameAcc a;
   for (int i = 0; i < 98; ++i) a.add(16000000ull);  // 16 ms: bucket 32 (upper edge 16.5 ms)
@@ -69,6 +86,7 @@ void test_percentiles() {
 int main() {
   test_layout();
   test_top_limit();
+  test_slowest_frames();
   test_percentiles();
   if (g_failures) std::fprintf(stderr, "%d failures\n", g_failures);
   return g_failures ? 1 : 0;

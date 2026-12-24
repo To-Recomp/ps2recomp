@@ -82,6 +82,7 @@ class Ge {
   struct TexLevel {
     int bufw = 0, w = 0, h = 0, vrows = 0;
     const u8* mem = nullptr;
+    u32 bytes = 0;  // how far the level reaches from mem
   };
   struct Tex {
     u32 addr = 0;
@@ -149,6 +150,7 @@ class Ge {
   void shade(const Target& T, int x, int y, float z, int r, int g, int b, int a, u32 tx, const int* sc, int fogf) const;
   void clear_fragment(const Target& T, int x, int y, float z, int r, int g, int b, int a) const;
   void composite_simple(const Target& T, int y, int x0, int n, const u32* texels, int r, int g, int b, int a) const;
+  bool texture_overlaps_target(const Target& T) const;
   void clear_row(const Target& T, int y, int x0, int x1, float z, int r, int g, int b, int a) const;
   void signal_event(bool finish, const List& l, u32 value);
   u32 rel_addr(u32 data) const;

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <mutex>
 
@@ -31,7 +32,13 @@ struct State {
   FrameAcc frames;
   std::mutex ext_mu;
   std::map<std::string, Acc> external;
+  // For the slowest frames: the time of every stage and imported function at the end of the previous frame.
+  u64 prev_stage[kStageCount] = {};
+  std::vector<u64> prev_hle;
+  u64 frame_no = 0;
+  std::vector<SlowFrame> slowest;
 };
+constexpr std::size_t kSlowest = 24;
 
 State& st() {
   static State s;
@@ -92,8 +99,37 @@ void switch_to(Ctx* to) {
 void frame_done() {
   State& s = st();
   const u64 t = now_ns();
-  s.frames.add(t - s.last_frame);
+  {  // the open stage up to now, so that the stage totals cover this frame
+    Ctx& c = *s.cur;
+    s.acc[c.n ? c.stack[c.n - 1] : kGuest].ns += t - s.last;
+    s.last = t;
+  }
+  const u64 wall = t - s.last_frame;
+  s.frames.add(wall);
   s.last_frame = t;
+  ++s.frame_no;
+  const u64 idle = s.acc[kIdle].ns - s.prev_stage[kIdle];
+  const u64 compute = wall > idle ? wall - idle : 0;
+  const bool keep = compute > 10000000ull && (s.slowest.size() < kSlowest || compute > s.slowest.back().compute_ns);
+  if (s.prev_hle.size() < s.acc.size() - kStageCount) s.prev_hle.resize(s.acc.size() - kStageCount, 0);
+  if (keep) {
+    SlowFrame f;
+    f.frame = s.frame_no;
+    f.compute_ns = compute;
+    for (int i = 0; i < kStageCount; ++i) f.stage_ns[i] = s.acc[i].ns - s.prev_stage[i];
+    for (std::size_t i = 0; i < s.hle_names.size(); ++i) {
+      const u64 d = s.acc[kStageCount + i].ns - s.prev_hle[i];
+      if (d > f.top_hle_ns) {
+        f.top_hle_ns = d;
+        f.top_hle = s.hle_names[i];
+      }
+    }
+    s.slowest.push_back(f);
+    std::sort(s.slowest.begin(), s.slowest.end(), [](const SlowFrame& a, const SlowFrame& b) { return a.compute_ns > b.compute_ns; });
+    if (s.slowest.size() > kSlowest) s.slowest.pop_back();
+  }
+  for (int i = 0; i < kStageCount; ++i) s.prev_stage[i] = s.acc[i].ns;
+  for (std::size_t i = 0; i < s.hle_names.size(); ++i) s.prev_hle[i] = s.acc[kStageCount + i].ns;
 }
 
 void add_external(const char* name, u64 ns) {
@@ -150,6 +186,7 @@ Report snapshot() {
   }
   for (std::size_t i = 0; i < s.hle_names.size(); ++i) r.hle.push_back({s.hle_names[i], s.acc[kStageCount + i].calls, s.acc[kStageCount + i].ns});
   r.frame = frame_stats_from(s.frames);
+  r.slowest = s.slowest;
   return r;
 }
 
@@ -199,6 +236,23 @@ std::string format_report(const Report& r, std::size_t top_hle) {
                 r.frame.p50_ms, r.frame.p95_ms, r.frame.p99_ms, r.frame.max_ms, static_cast<unsigned long long>(r.frame.over_16ms),
                 static_cast<unsigned long long>(r.frame.over_33ms));
   out += line;
+  if (!r.slowest.empty()) {
+    out += "  slowest frames (compute time without the wait for the sound device; the stages that took most, the busiest imported function):\n";
+    for (const SlowFrame& f : r.slowest) {
+      std::vector<std::pair<u64, int>> v;
+      for (int i = 0; i < kStageCount; ++i)
+        if (i != kIdle) v.push_back({f.stage_ns[i], i});
+      std::sort(v.begin(), v.end(), std::greater<>());
+      std::snprintf(line, sizeof line, "    frame %7llu %6.1f ms:", static_cast<unsigned long long>(f.frame), static_cast<double>(f.compute_ns) / 1e6);
+      out += line;
+      for (int k = 0; k < 3; ++k) {
+        std::snprintf(line, sizeof line, " %s %.1f", kStageNames[v[k].second], static_cast<double>(v[k].first) / 1e6);
+        out += line;
+      }
+      std::snprintf(line, sizeof line, "; %s %.1f\n", f.top_hle.empty() ? "-" : f.top_hle.c_str(), static_cast<double>(f.top_hle_ns) / 1e6);
+      out += line;
+    }
+  }
   return out;
 }
 
