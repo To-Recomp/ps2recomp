@@ -291,6 +291,41 @@ static void test_analysis_extra_entries() {
   CHECK(a.functions.at(0x100020).end == 0x10002C);
 }
 
+static void test_mwo3_overlay_constructors_past_the_text() {
+  // An overlay image: header, a function, then data, then constructor thunks that the header's constructor list names, behind the
+  // size the header gives for the code (the battle overlay of a Metrowerks game has its 288 thunks there).
+  const std::uint32_t base = 0x400000;
+  std::vector<std::uint32_t> w(0x100, 0);
+  auto at = [](std::uint32_t off) { return off / 4; };
+  std::memcpy(&w[0], "MWo3", 4);
+  w[1] = 1; w[2] = base; w[3] = 0x100;  // code size: the header and the function
+  w[6] = base + 0x300; w[7] = base + 0x30C;  // three constructors
+  w[at(0x80)] = ADDIU_SP_M16; w[at(0x84)] = JR_RA; w[at(0x88)] = ADDIU_SP_P16;
+  w.resize(0x400 / 4, 0);
+  for (std::uint32_t k = 0; k < 3; ++k) {
+    const std::uint32_t thunk = 0x200 + 0x20 * k;  // strings (data) lie between the text and the thunks
+    w[at(thunk)] = ADDIU_SP_M16; w[at(thunk + 4)] = JR_RA; w[at(thunk + 8)] = ADDIU_SP_P16;
+    w[at(0x300) + k] = base + thunk;
+  }
+  const Bytes bytes = words(w);
+  Elf::Mwo3 m;
+  CHECK(Elf::parse_mwo3(bytes, m));
+  CHECK(m.base == base && m.ctors.size() == 3 && m.ctors[0] == base + 0x200);
+  CHECK(m.code_size == 0x260);  // the last thunk starts at 0x240 and a thunk is a stride (0x20) long
+  const Elf e = Elf::from_raw(base, bytes, base + 0x80, m.code_size);
+  AnalysisOptions o;
+  o.whole_code_range = true;
+  o.extra_entries = m.ctors;
+  const Analysis a = analyze(e, o);
+  CHECK(a.functions.count(base + 0x80));
+  for (std::uint32_t k = 0; k < 3; ++k) CHECK(a.functions.count(base + 0x200 + 0x20 * k));
+  // With the size the header gives, the thunks are data: no function there.
+  const Analysis b = analyze(Elf::from_raw(base, bytes, base + 0x80, 0x100), o);
+  CHECK(!b.functions.count(base + 0x200));
+  Elf::Mwo3 none;
+  CHECK(!Elf::parse_mwo3(Bytes(0x100, 0), none));
+}
+
 static void test_sdk_identification() {
   auto at = [](std::uint32_t a) { return (a - 0x100000) / 4; };
   std::vector<std::uint32_t> w(0x100, 0);
@@ -541,6 +576,7 @@ int main() {
   test_analysis_pointer_table_past_reached_code();
   test_analysis_long_leaf_by_constant();
   test_analysis_extra_entries();
+  test_mwo3_overlay_constructors_past_the_text();
   test_sdk_identification();
   test_sdk_rpc_bind();
   test_sdk_rpc_call();

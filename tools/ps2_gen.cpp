@@ -146,9 +146,10 @@ int main(int argc, char** argv) {
       if (!in) throw Error("cannot read overlay " + path);
       const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
       std::uint32_t entry = 0, text = static_cast<std::uint32_t>(bytes.size());
-      if (bytes.size() > 0x80 && std::memcmp(bytes.data(), "MWo3", 4) == 0) {
-        if (!have_base) std::memcpy(&base, bytes.data() + 8, 4);
-        std::memcpy(&text, bytes.data() + 12, 4);  // size of the code, header included; the data follows it
+      Elf::Mwo3 mwo3;
+      if (Elf::parse_mwo3(bytes, mwo3)) {
+        if (!have_base) base = mwo3.base;
+        text = mwo3.code_size;  // size of the code, header included, up to the last constructor thunk; the data follows it
         entry = base + 0x80;
       } else {
         if (!have_base) throw Error("overlay " + name + " has no known load address: use NAME=FILE@ADDRESS");
@@ -160,6 +161,7 @@ int main(int argc, char** argv) {
       }
       AnalysisOptions ao;
       ao.whole_code_range = true;
+      ao.extra_entries = mwo3.ctors;
       const Analysis oa = analyze(image, ao);
       for (const auto& [entry_addr, fn] : oa.functions) {
         for (const std::vector<std::uint32_t>* targets : {&fn.calls, &fn.tail_targets}) {

@@ -39,6 +39,16 @@ public:
   // The first `text_size` bytes are code, the rest is data.
   static Elf from_raw(std::uint32_t vaddr, const std::vector<std::uint8_t>& bytes, std::uint32_t entry, std::uint32_t text_size);
 
+  // The header of a Metrowerks-style overlay ("MWo3": version, load address at offset 8, size of the code at 12, the static constructor
+  // list [start, end) at 24 and 28; the code starts at offset 0x80). `code_size` is where the analysis has to look for code: the
+  // header's size, and further when a constructor points at code behind it (the constructor thunks of the Tales of the Abyss battle
+  // overlay lie after the text, among its data: `ctors` are those entries, seeds for the analysis). False when `bytes` is no such image.
+  struct Mwo3 {
+    std::uint32_t base = 0, code_size = 0;
+    std::vector<std::uint32_t> ctors;
+  };
+  static bool parse_mwo3(const std::vector<std::uint8_t>& bytes, Mwo3& out);
+
   std::uint32_t entry() const { return entry_; }
   std::uint32_t flags() const { return flags_; }  // e_flags; the R5900 sets 0x20924000 (MIPS III, "5900")
   const std::vector<Segment>& segments() const { return segments_; }
