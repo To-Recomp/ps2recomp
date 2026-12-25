@@ -126,21 +126,31 @@ struct SdlFrontend::Impl {
   std::uint16_t pad_down = 0;      // bits set while a controller button holds it
   std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
   bool l2_axis = false, r2_axis = false;
+  std::uint16_t published_buttons = 0xFFFF;                                 // what publish() last wrote
+  std::uint8_t published_axes[4] = {0x80, 0x80, 0x80, 0x80};
   std::atomic<std::uint64_t> presented{0};
   std::shared_ptr<GlShared> gl;  // set in OpenGL mode
   bool gl_host_taken = false;
 
   Impl(Gs& g, PadInput& p, FrontendOptions o) : gs(g), pad(p), options(std::move(o)) {}
 
+  // What the window's own input (keys, controller) changed since the last call is written to the pad; a bit it did not change stays as
+  // it is, so a scripted or --control press survives the window's polling (a window that rewrote the whole word wiped every script).
   void publish() {
     std::uint16_t down = keys_down | pad_down;
     if (l2_axis) down |= 1u << kL2;
     if (r2_axis) down |= 1u << kR2;
-    pad.buttons = static_cast<std::uint16_t>(~down);
-    pad.left_x = lx;
-    pad.left_y = ly;
-    pad.right_x = rx;
-    pad.right_y = ry;
+    const std::uint16_t now = static_cast<std::uint16_t>(~down);
+    const std::uint16_t changed = static_cast<std::uint16_t>(now ^ published_buttons);
+    if (changed) {
+      pad.buttons.fetch_and(static_cast<std::uint16_t>(~changed | now));
+      pad.buttons.fetch_or(static_cast<std::uint16_t>(changed & now));
+      published_buttons = now;
+    }
+    if (lx != published_axes[0]) pad.left_x = published_axes[0] = lx;
+    if (ly != published_axes[1]) pad.left_y = published_axes[1] = ly;
+    if (rx != published_axes[2]) pad.right_x = published_axes[2] = rx;
+    if (ry != published_axes[3]) pad.right_y = published_axes[3] = ry;
   }
 
   void open_first_controller() {

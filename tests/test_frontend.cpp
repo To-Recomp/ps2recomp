@@ -85,12 +85,19 @@ int main() {
       // Nothing pressed: all bits set, sticks centred.
       CHECK(wait_for([&] { return pad.buttons.load() == 0xFFFF; }));
       CHECK(pad.left_x.load() == 0x80 && pad.left_y.load() == 0x80);
+      // A press made by something else (a script, --control) is not wiped by the window's polling, and the window's own changes are merged in.
+      pad.buttons.fetch_and(static_cast<std::uint16_t>(~(1u << kStart)));
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      CHECK(pressed(pad, kStart));
       // Face buttons: A is cross, B circle, X square, Y triangle (the PS2 layout; the game's confirm is cross or circle by region).
       button(SDL_CONTROLLER_BUTTON_A, true);
       CHECK(wait_for([&] { return pressed(pad, kCross); }));
       CHECK(!pressed(pad, kCircle) && !pressed(pad, kSquare) && !pressed(pad, kTriangle));
+      CHECK(pressed(pad, kStart));
       button(SDL_CONTROLLER_BUTTON_A, false);
       CHECK(wait_for([&] { return !pressed(pad, kCross); }));
+      CHECK(pressed(pad, kStart));
+      pad.buttons.fetch_or(static_cast<std::uint16_t>(1u << kStart));
       button(SDL_CONTROLLER_BUTTON_B, true);
       button(SDL_CONTROLLER_BUTTON_X, true);
       button(SDL_CONTROLLER_BUTTON_Y, true);

@@ -450,6 +450,8 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 // printed (a debugging aid for programs that wait forever); --trace records the last calls so that it can print them.
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <chrono>
 #include <map>
 #include <cstdio>
@@ -516,7 +518,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--vu-engine jit|fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--pause-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--vu-engine jit|fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -545,6 +547,7 @@ int main(int argc, char** argv) {
   std::vector<double> hashes;                          // --hash-at SECONDS: print a hash of RAM and the GS memory (reproducibility checks)
   bool wbulk = false;                                   // ... only the writes that are not the program's own stores (DMA, disc reads)
   std::uint32_t wlo = 0, whi = 0;                      // --watch-store LO HI: report every write to these physical addresses (see Memory::watch_lo)
+  double pause_at = 0;                                 // --pause-at SECONDS: hold the program still there until a control `run` lets it go
   double stop_at = 0;                                  // --stop-at SECONDS: end the run there and print the state of the machine
   struct MemDump {  // --dump-mem SECONDS ADDR BYTES FILE, repeatable: a raw copy of guest memory at a moment of the run
     double at;
@@ -615,6 +618,7 @@ int main(int argc, char** argv) {
     else if (a == "--ns-per-poll" && i + 1 < argc) cfg.ns_per_poll = static_cast<std::uint32_t>(std::atoi(argv[++i]));
     else if (a == "--hash-at" && i + 1 < argc) hashes.push_back(parse_time(argv[++i]));
     else if (a == "--stop-at" && i + 1 < argc) stop_at = parse_time(argv[++i]);
+    else if (a == "--pause-at" && i + 1 < argc) pause_at = parse_time(argv[++i]);
     else if (a == "--memcard" && i + 1 < argc) memcard = argv[++i];
     else if (a == "--fullscreen") fullscreen = true;
     else if (a == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
@@ -965,8 +969,26 @@ int main(int argc, char** argv) {
       }
       return -1;
     };
+    // Holding the program still: a timeline event blocks the kernel (nothing of the EE or the IOP runs, the program's time stands) until the
+    // control thread lets it go with `run`. Only the picture, the pad and the control commands go on.
+    std::mutex pause_mu;
+    std::condition_variable pause_cv;
+    bool paused = false;
+    std::uint64_t pause_gen = 0;
+    const auto hold_here = [&](std::uint64_t gen) {
+      std::unique_lock<std::mutex> lk(pause_mu);
+      if (gen != pause_gen) return;  // a later `run` replaced this pause
+      paused = true;
+      pause_cv.notify_all();
+      pause_cv.wait(lk, [&] { return !paused || helpers.finished; });
+    };
+    if (pause_at > 0) {
+      std::lock_guard<std::mutex> lk(pause_mu);
+      const std::uint64_t first = pause_gen;
+      kernel.at(to_ns(pause_at), [&, first] { hold_here(first); });
+    }
     if (!control_path.empty()) {
-      // Commands, one per line, from a file or FIFO: "press BUTTON SECONDS" holds a button for that long (wall clock; the program's time of the press is printed, to turn a route into a --script); "time" prints the program's time; "peek ADDR" prints a word of memory;
+      // Commands, one per line, from a file or FIFO: "press BUTTON SECONDS" holds a button for that long (wall clock; the program's time of the press is printed, to turn a route into a --script); "gpress BUTTON TIME" holds it for TIME of the program's time (seconds or "15f" frames: the same number of frames at any speed); "time" prints the program's time; "peek ADDR" prints a word of memory;
       // "screenshot FILE.png" saves the picture on screen. A driver can look at each picture before choosing its next input.
       std::thread([&, control_path, button_bit] {
         for (;;) {
@@ -976,8 +998,11 @@ int main(int argc, char** argv) {
           while (std::fgets(line, sizeof line, in)) {
             char cmd[32] = {0}, arg[900] = {0};
             double secs = 0;
-            const int n = std::sscanf(line, "%31s %899s %lf", cmd, arg, &secs);
-            if (n >= 2 && std::strcmp(cmd, "press") == 0) {
+            char third[64] = {0};
+            const int n = std::sscanf(line, "%31s %899s %63s", cmd, arg, third);
+            if (n >= 3) secs = std::atof(third);
+            const bool guest_hold = std::strcmp(cmd, "gpress") == 0;
+            if (n >= 2 && (std::strcmp(cmd, "press") == 0 || guest_hold)) {
               const int bit = button_bit(arg);
               if (bit < 0) {
                 std::fprintf(stderr, "control: unknown button %s\n", arg);
@@ -985,9 +1010,37 @@ int main(int argc, char** argv) {
               }
               const double from = static_cast<double>(kernel.now_ns()) * 1e-9;
               iop.pad_input().buttons &= static_cast<std::uint16_t>(~(1u << bit));
+              if (guest_hold) {
+                // `gpress BUTTON TIME`: the button is down now and let go by an event of the program's own timeline TIME later (seconds, or
+                // "15f" video frames, a frame is 1/59.94 s), so the hold is the same number of frames at any speed of the host and, with
+                // `pause-at`/`run`, a route typed by hand replays exactly as a --script.
+                double hold = 0.2;
+                if (n >= 3 && !ps2rt::InputScript::parse_time(third, hold)) hold = 0.2;
+                kernel.at(kernel.now_ns() + static_cast<std::uint64_t>(hold * 1e9), [&iop, bit] { iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit); });
+                std::fprintf(stderr, "control: %s held from %.3f s to %.3f s of the program's time\n", arg, from, from + hold);
+                continue;
+              }
               std::this_thread::sleep_for(std::chrono::duration<double>(n >= 3 ? secs : 0.2));
               iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit);
               std::fprintf(stderr, "control: %s held from %.3f s to %.3f s of the program's time\n", arg, from, static_cast<double>(kernel.now_ns()) * 1e-9);
+            } else if (std::strcmp(cmd, "run") == 0 && n >= 2) {
+              // `run TIME`: let the program run TIME (seconds or "15f" frames of its own time) from where it stands, then hold it still
+              // (see --pause-at); returns when it is held. The pause of the first `run` is the first moment the control thread sees, later
+              // ones are exact, so a hand-driven route is reproducible from its log.
+              double span = 0;
+              if (!ps2rt::InputScript::parse_time(arg, span)) {
+                std::fprintf(stderr, "control: bad time %s\n", arg);
+                continue;
+              }
+              std::unique_lock<std::mutex> lk(pause_mu);
+              const std::uint64_t target = kernel.now_ns() + static_cast<std::uint64_t>(span * 1e9);
+              ++pause_gen;
+              const std::uint64_t gen = pause_gen;
+              kernel.at(target, [&, gen] { hold_here(gen); });
+              paused = false;
+              pause_cv.notify_all();
+              pause_cv.wait(lk, [&] { return paused && pause_gen == gen && !helpers.finished; });
+              std::fprintf(stderr, "control: held at %.3f s of the program's time\n", static_cast<double>(kernel.now_ns()) * 1e-9);
             } else if (n >= 2 && std::strcmp(cmd, "screenshot") == 0) {
               gif.flush();
               ps2rt::Gs::Frame f;
