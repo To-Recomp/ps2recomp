@@ -25,7 +25,7 @@ jobs:
             fma: "-march=x86-64-v3 -mfma"
             clang: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: The CPU has FMA
         if: matrix.fma
         id: cpu
