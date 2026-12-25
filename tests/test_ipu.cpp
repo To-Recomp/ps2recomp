@@ -371,8 +371,8 @@ void test_stall_and_resume() {
 void test_vdec() {
   Rig r;
   Bits w;
-  // macroblock_address_increment: 1, 2, 10 (00001011), 33 (00000011000), escape+5 (00000001000 0010) = 38
-  w.str("1 011 00001011 00000011000 00000001000 0010");
+  // macroblock_address_increment: 1, 2, 10 (00001011), 33 (00000011000), then an escape (00000001000), 5 (0010), a stuffing code (00000001111) and 1
+  w.str("1 011 00001011 00000011000 00000001000 0010 00000001111 1");
   // macroblock_type for I, P, B pictures
   w.str("01");                      // I: intra + quant = 17
   w.str("00011 1 00001");           // P: intra = 1; MC coded = 10; no MC, coded, quant = 18
@@ -390,7 +390,10 @@ void test_vdec() {
   vdec(0, 2, 3);
   vdec(0, 10, 8);
   vdec(0, 33, 11);
-  vdec(0, 38, 15);
+  vdec(0, 35, 11);  // the escape is one answer of its own (33 is added by the caller), not folded into the increment after it
+  vdec(0, 5, 4);
+  vdec(0, 34, 11);  // macroblock_stuffing
+  vdec(0, 1, 1);
   r.ipu.write32(kCtrl, ctrl_word(0, 0, 0, 0, 0, 1));
   vdec(1, 17, 2);
   r.ipu.write32(kCtrl, ctrl_word(0, 0, 0, 0, 0, 2));

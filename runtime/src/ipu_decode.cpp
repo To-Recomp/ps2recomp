@@ -258,7 +258,7 @@ bool Ipu::cmd_fdec(u32 cmd) {
   return true;
 }
 
-// VDEC: skips FB bits and decodes one VLC chosen by bits 27..26: 0 macroblock_address_increment (B-1, escapes add 33), 1
+// VDEC: skips FB bits and decodes one VLC chosen by bits 27..26: 0 macroblock_address_increment (B-1; one code per command: 1..33, 34 for stuffing, 35 for an escape), 1
 // macroblock_type (B-2/B-3/B-4 by PCT), 2 motion_code (B-10, signed), 3 dmvector (B-11). IPU_CMD then reads the value in bits
 // 15..0 (motion codes and dmvectors as 16-bit two's complement) and the number of bits the code used in bits 31..16. An invalid
 // code reads as 0 with length 0 and consumes nothing.
@@ -275,24 +275,17 @@ bool Ipu::cmd_vdec(u32 cmd) {
   s32 value = 0;
   switch ((cmd >> 26) & 3) {
     case 0: {
-      const MbaEntry* lut = mba_lookup();
-      s32 total = 0;
-      for (;;) {
-        const MbaEntry e = lut[peek(11)];
-        if (e.kind == 0) {
-          if (short_of(11)) return fail();
-          ++unit_errors_;
-          total = 0;
-          break;
-        }
-        if (!skip(e.len)) return fail();
-        if (e.kind == 1) {
-          total += e.value;
-          break;
-        }
-        if (e.kind == 2) total += 33;  // escape; stuffing (kind 3) adds nothing
+      // One code per command: an escape reads as 35 and a stuffing code (MPEG-1) as 34, and the library loops (adds 33 for an escape, nothing for
+      // stuffing) until it gets an increment of 1..33. Folding the escape and the increment behind it into one answer made 33 + 1 read as
+      // "stuffing" and 33 + 2 as another "escape", so the library read one code too many and lost the stream on any run of 34 skipped macroblocks.
+      const MbaEntry e = mba_lookup()[peek(11)];
+      if (e.kind == 0) {
+        if (short_of(11)) return fail();
+        ++unit_errors_;
+        break;
       }
-      value = total;
+      if (!skip(e.len)) return fail();
+      value = e.kind == 1 ? e.value : e.kind == 2 ? 35 : 34;
       break;
     }
     case 1: {
