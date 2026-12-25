@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps1rt/machine.hpp"
+#include "ps1rt/watch.hpp"
 
 namespace ps1rt {
 
@@ -44,6 +45,7 @@ void Machine::run_events() {
 }
 
 void Machine::ram_written(u32 addr, u32 len) {
+  if (PS1RT_UNLIKELY(g_watch != nullptr)) g_watch->external_write(cpu, addr, len);
   const u32 lo = addr & 0x1fffff;
   if (lo - cpu.ovl_lo < cpu.ovl_len || cpu.ovl_lo - lo < len) cpu.ovl_dirty = true;
 }

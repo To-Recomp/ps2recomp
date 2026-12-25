@@ -22,6 +22,7 @@
 #endif
 
 #include "ps1rt/dispatch.hpp"
+#include "ps1rt/watch.hpp"
 #include "ps1rt/machine.hpp"
 #include "ps2rt/disc.hpp"
 #include <atomic>
@@ -36,6 +37,7 @@ namespace {
 struct Press { u64 frame; u16 mask; u64 hold; };
 struct Poke { u64 frame; u32 addr, value, bytes; };           // --poke FRAME:ADDR:VALUE[:BYTES]
 struct ShotAt { u64 frame; std::string path; };                // --shot-at FRAME:PATH
+struct WatchSpec { u32 addr, len; bool reads, writes, changes_only; };  // --watch ADDR[:LEN[:MODE]]
 
 struct Options {
   std::string disc, exe, memcard_a, memcard_b, shot, shot_vram, shot_prefix, dump_ram, hash_log, wav, title = "PlayStation";
@@ -47,6 +49,8 @@ struct Options {
   std::vector<Press> presses;
   std::vector<std::pair<u32, u32>> peeks;  // --peek ADDR[:WORDS]
   std::vector<Poke> pokes;
+  std::vector<WatchSpec> watches;
+  u64 watch_from = 0, watch_to = ~0ull, watch_max = 2000;  // --watch-frames FIRST:LAST, --watch-max N
   std::vector<u64> pc_rings;  // --pc-ring FRAME
   struct Hist { u64 first, frames; std::string path; };
   std::vector<Hist> pc_hists;  // --pc-hist FRAME:COUNT:PATH
@@ -183,6 +187,33 @@ bool parse(int argc, char** argv, Options& o) {
       if (c1 == std::string::npos || c2 == std::string::npos) return false;
       o.pc_hists.push_back({std::strtoull(t.substr(0, c1).c_str(), nullptr, 10), std::strtoull(t.substr(c1 + 1, c2 - c1 - 1).c_str(), nullptr, 10), t.substr(c2 + 1)});
     }
+    else if (a == "--watch" && (v = next())) {
+      // ADDR[:LEN[:MODE]]: MODE is any of r (reads), w (writes), c (writes that change the bytes); default w
+      std::vector<std::string> f;
+      for (std::string t = v;;) {
+        const auto c = t.find(':');
+        f.push_back(t.substr(0, c));
+        if (c == std::string::npos) break;
+        t = t.substr(c + 1);
+      }
+      if (f.size() > 3) return false;
+      WatchSpec w{static_cast<u32>(std::strtoul(f[0].c_str(), nullptr, 0)), f.size() > 1 ? static_cast<u32>(std::strtoul(f[1].c_str(), nullptr, 0)) : 4u, false, false, false};
+      const std::string mode = f.size() > 2 ? f[2] : "w";
+      for (const char ch : mode) {
+        if (ch == 'r') w.reads = true;
+        else if (ch == 'w') w.writes = true;
+        else if (ch == 'c') w.writes = w.changes_only = true;
+        else return false;
+      }
+      if (mode.empty() || w.len == 0) return false;
+      o.watches.push_back(w);
+    } else if (a == "--watch-frames" && (v = next())) {
+      const std::string t = v;
+      const auto c = t.find(':');
+      if (c == std::string::npos) return false;
+      o.watch_from = std::strtoull(t.substr(0, c).c_str(), nullptr, 10);
+      o.watch_to = std::strtoull(t.c_str() + c + 1, nullptr, 10);
+    } else if (a == "--watch-max" && (v = next())) o.watch_max = std::strtoull(v, nullptr, 10);
     else if (a == "--poke" && (v = next())) {
       // FRAME:ADDR:VALUE[:BYTES]: write VALUE (1, 2 or 4 bytes, default 4) to main RAM at the start of frame FRAME, a cheat for reaching a state.
       std::vector<std::string> f;
@@ -219,7 +250,7 @@ bool parse(int argc, char** argv, Options& o) {
   }
   if (o.disc.empty()) {
     std::fputs("usage: <game> --disc IMAGE.cue [--exe NAME] [--memcard-a P] [--memcard-b P] [--frames N] [--shot PNG] [--shot-every N:PREFIX] [--swap-disc FRAME:IMAGE] [--next-disc IMAGE]\n"
-               "              [--press FRAME:BUTTONS:HOLD]... [--poke FRAME:ADDR:VALUE[:BYTES]]... [--shot-at FRAME:PNG]... [--dump-ram-at FRAME:PATH]... [--realtime] [--wav OUT.wav] [--no-window] [--scale N] [--fullscreen]\n", stderr);
+               "              [--press FRAME:BUTTONS:HOLD]... [--poke FRAME:ADDR:VALUE[:BYTES]]... [--shot-at FRAME:PNG]... [--dump-ram-at FRAME:PATH]... [--watch ADDR[:LEN[:rwc]]]... [--realtime] [--wav OUT.wav] [--no-window] [--scale N] [--fullscreen]\n", stderr);
     return false;
   }
   return true;
@@ -310,6 +341,28 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
   PcRing ring;
   std::vector<u32> pc_hist;
   if (!o.pc_rings.empty()) g_pc_ring = &ring;
+  // Memory watchpoints (--watch): one line per access on stderr, up to --watch-max, then a count. The generated code reports no pc.
+  Watch watch;
+  u64 watch_hits = 0;
+  auto install_watch = [&] {
+    watch = Watch{};
+    watch_hits = 0;
+    for (const WatchSpec& w : o.watches) watch.add(w.addr, w.len, w.reads, w.writes, w.changes_only);
+    watch.enabled = false;  // switched on by the frame loop inside --watch-frames
+    watch.on_hit = [&](Cpu& cpu, const WatchHit& h) {
+      ++watch_hits;
+      if (watch_hits > o.watch_max) return;
+      std::fprintf(stderr, "[watch f=%llu cyc=%llu] %s%u %08x", static_cast<unsigned long long>(m.gpu.frames()), static_cast<unsigned long long>(cpu.cycles), h.external ? "X" : h.write ? "W" : "R", h.size, h.addr);
+      if (h.external) std::fprintf(stderr, " now %08x", h.value);
+      else if (h.write) std::fprintf(stderr, " %0*x->%0*x%s", static_cast<int>(2 * h.size), h.old_value, static_cast<int>(2 * h.size), h.value, h.old_value == h.value ? " (same)" : "");
+      else std::fprintf(stderr, " =%0*x", static_cast<int>(2 * h.size), h.value);
+      if (h.pc) std::fprintf(stderr, " pc=%08x", h.pc);
+      std::fprintf(stderr, " ra=%08x sp=%08x\n", h.ra, h.sp);
+      if (watch_hits == o.watch_max) std::fprintf(stderr, "[watch] --watch-max reached, later hits are only counted\n");
+    };
+    g_watch = o.watches.empty() ? nullptr : &watch;
+  };
+  install_watch();
   WavFile wav;
   if (!o.wav.empty() && !wav.open(o.wav)) {
     std::fprintf(stderr, "cannot write %s\n", o.wav.c_str());
@@ -374,6 +427,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       ::dup2(cs, 2);
       ::close(cs);
       Options n = o;
+      n.watches.clear(); n.watch_from = 0; n.watch_to = ~0ull; n.watch_max = 2000;
       n.presses.clear(); n.pokes.clear(); n.peeks.clear(); n.pc_rings.clear(); n.pc_hists.clear(); n.shots_at.clear(); n.ram_at.clear();
       n.swaps.clear(); n.shot.clear(); n.shot_vram.clear(); n.dump_ram.clear(); n.hash_log.clear(); n.wav.clear(); n.memcard_a.clear(); n.memcard_b.clear();
       n.shot_every = n.shot_from = n.frames = 0; n.trace = false; n.serve_frame = 0;
@@ -381,6 +435,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       for (std::string& a : args) av.push_back(a.data());
       if (!parse(static_cast<int>(av.size()), av.data(), n)) std::_Exit(2);
       o = n;
+      install_watch();
       if (!o.memcard_a.empty()) m.sio.set_memcard(0, o.memcard_a);
       if (!o.memcard_b.empty()) m.sio.set_memcard(1, o.memcard_b);
       if (!o.wav.empty() && !wav.open(o.wav)) { std::fprintf(stderr, "cannot write %s\n", o.wav.c_str()); std::_Exit(1); }
@@ -445,12 +500,16 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
         std::fprintf(stderr, "  r%-2d %08x %08x %08x %08x %08x %08x %08x %08x\n", k, m.cpu.r[k], m.cpu.r[k + 1], m.cpu.r[k + 2], m.cpu.r[k + 3], m.cpu.r[k + 4], m.cpu.r[k + 5], m.cpu.r[k + 6], m.cpu.r[k + 7]);
       std::fprintf(stderr, "  SR=%08x CAUSE=%08x EPC=%08x I_STAT=%03x I_MASK=%03x\n", m.cpu.cop0[12], m.cpu.cop0[13], m.cpu.cop0[14], m.i_stat, m.i_mask);
     }
+    watch.enabled = f >= o.watch_from && f <= o.watch_to;
     for (const Poke& p : o.pokes) {
       if (p.frame != f) continue;
+      const bool was_enabled = watch.enabled;
+      watch.enabled = false;  // a poke is the script's write, not the game's
       if (p.bytes == 1) wr8(m.cpu, p.addr, static_cast<u8>(p.value));
       else if (p.bytes == 2) wr16(m.cpu, p.addr, static_cast<u16>(p.value));
       else wr32(m.cpu, p.addr, p.value);
       m.ram_written(p.addr, p.bytes);
+      watch.enabled = was_enabled;
     }
     for (const ShotAt& s : o.shots_at)
       if (s.frame == f && !m.gpu.save_png(s.path)) std::fprintf(stderr, "cannot write %s\n", s.path.c_str());
@@ -506,6 +565,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       if (hash_file) std::fclose(hash_file);
       wav.close();
       const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      if (!o.watches.empty()) std::fprintf(stderr, "[watch] %llu hits\n", static_cast<unsigned long long>(watch_hits));
       std::fprintf(stderr, "stopped after %llu frames (%llu cycles, %.2f s, %.2f frames per second)\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(m.cpu.cycles), secs,
                    secs > 0 ? static_cast<double>(f) / secs : 0.0);
       std::exit(0);

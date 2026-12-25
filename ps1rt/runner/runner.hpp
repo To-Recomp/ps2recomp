@@ -25,6 +25,10 @@ namespace ps1rt {
 //                             lines to PATH (interpreted code only; PS1RT_INTERP_RANGE=0xLO-0xHI makes a range of the generated code interpreted)
 //   --shot-at FRAME:PATH      write the picture of frame FRAME as PNG; repeatable
 //   --dump-ram-at FRAME:PATH  write the 2 MiB of main RAM at frame FRAME; repeatable (diff two of them to find what a menu or a flag reads)
+//   --watch ADDR[:LEN[:MODE]]   report every access to LEN bytes (default 4) of main RAM at ADDR on stderr, with frame, cycles, old->new value, ra and sp
+//                             and, in the interpreter, the pc: MODE is any of r (loads), w (stores and DMA/kernel writes, default), c (stores that
+//                             change the bytes); repeatable. Generated code reports no pc: run with --interpret for it (the two engines agree)
+//   --watch-frames FIRST:LAST   only watch in those frames (default all); --watch-max N   print at most N hits (default 2000), then only count
 //   --realtime                pace to 60 frames per second (always on with a window)
 //   --trace                   print the interrupt controller and CPU state once per frame to stderr
 //   --peek ADDR[:WORDS]       print WORDS words of memory at ADDR once per frame (repeatable)

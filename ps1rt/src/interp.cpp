@@ -114,7 +114,7 @@ void Interp::exec(u32 w, u32 pc) {
         case 0x04: wr(rd, b << (a & 31)); return;
         case 0x06: wr(rd, b >> (a & 31)); return;
         case 0x07: wr(rd, ops::sra(b, a)); return;
-        case 0x0c: commit(); do_syscall(c, pc); return;  // the exception handler runs after the pipeline has drained
+        case 0x0c: commit(); if (PS1RT_UNLIKELY(g_watch != nullptr)) g_watch->pc = 0; do_syscall(c, pc); return;  // the exception handler runs after the pipeline has drained
         case 0x0d: commit(); do_break(c, pc, (w >> 6) & 0xfffff); return;
         case 0x10: wr(rd, c.hi); return;
         case 0x11: c.hi = a; return;
@@ -184,6 +184,7 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
       tick(c, block_len(c, pc));
       fresh = false;
     }
+    if (PS1RT_UNLIKELY(g_watch != nullptr)) g_watch->pc = pc;
     if (PS1RT_UNLIKELY(g_pc_ring != nullptr)) g_pc_ring->pcs[g_pc_ring->head++ & 4095] = pc;
     if (PS1RT_UNLIKELY(g_pc_hist != nullptr)) ++(*g_pc_hist)[(pc & 0x1fffffu) >> 2];
     if (PS1RT_UNLIKELY(g_pc_trace != nullptr)) { PcSnapshot s; s.pc = pc; std::memcpy(s.r, c.r, sizeof s.r); g_pc_trace->push_back(s); }
@@ -230,6 +231,7 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
     commit();
     const u32 sw = rd32(c, pc + 4);
     if (is_control(sw)) bad_code(c, pc + 4, "branch in a delay slot");
+    if (PS1RT_UNLIKELY(g_watch != nullptr)) g_watch->pc = pc + 4;
     step_plain(sw, pc + 4);
 
     fresh = true;
@@ -246,6 +248,7 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
         run(target, link, p);
       } else {
         commit_pend();
+        if (PS1RT_UNLIKELY(g_watch != nullptr)) g_watch->pc = 0;
         call(c, target);
       }
       pc = link;
@@ -253,10 +256,12 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
     }
     if (reg_jump && target == ret) {
       commit_pend();
+      if (PS1RT_UNLIKELY(g_watch != nullptr)) g_watch->pc = 0;
       return;
     }
     if (is_bios_entry(target)) {  // a tail jump into a BIOS function: it returns to the caller itself
       commit_pend();
+      if (PS1RT_UNLIKELY(g_watch != nullptr)) g_watch->pc = 0;
       call(c, target);
       return;
     }
