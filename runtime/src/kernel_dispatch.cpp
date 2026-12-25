@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "kernel_impl.hpp"
+#include "ps2rt/guest_log.hpp"
 
 namespace ps2rt {
 
@@ -260,8 +261,8 @@ void Kernel::dispatch(Cpu& c, int nr) {
           if (!ch) break;
           text.push_back(ch);
         }
-        std::fprintf(stderr, "[ee] %s", text.c_str());
-        if (text.empty() || text.back() != '\n') std::fputc('\n', stderr);
+        if (!text.empty() && text.back() == '\n') text.pop_back();
+        guest_log().emit(text, now_ns());
       }
       ret(0);
       return;

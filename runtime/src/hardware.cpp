@@ -7,6 +7,7 @@
 
 #include "ps2rt/gif.hpp"
 #include "ps2rt/gs.hpp"
+#include "ps2rt/guest_log.hpp"
 #include "ps2rt/iop.hpp"
 #include "ps2rt/kernel.hpp"
 #include "ps2rt/vif.hpp"
@@ -285,7 +286,7 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
   if (addr == 0x1000F180) {  // SIO_TXFIFO: the program's text output (printf)
     sio_line_.push_back(static_cast<char>(v));
     if (v == '\n' || sio_line_.size() > 400) {
-      std::fprintf(stderr, "[ee] %s%s", sio_line_.c_str(), v == '\n' ? "" : "\n");
+      guest_log().emit(v == '\n' ? sio_line_.substr(0, sio_line_.size() - 1) : sio_line_, kernel_.now_ns());
       sio_line_.clear();
     }
     return;
