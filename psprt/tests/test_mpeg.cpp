@@ -2,6 +2,7 @@
 // sceMpeg tests on a synthetic PSMF movie (H.264 pictures made of I_PCM macroblocks, fake ATRAC3plus frames): the streaming player fed in
 // ring buffer sized pieces, the pixel format conversion, and the HLE calls driven the way the game drives them (ring buffer with a guest
 // callback, access units, AvcDecode into guest memory).
+#include <cstdlib>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>

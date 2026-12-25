@@ -2,6 +2,7 @@
 // Unit tests of the IPU with synthetic bitstreams only. Bitstreams are assembled bit by bit from the VLC strings of ISO/IEC 13818-2
 // Annex B; expected values are worked out by hand (flat blocks, colour conversion, packing) or from a double-precision reference
 // IDCT (AC coefficients, within +/-1).
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

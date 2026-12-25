@@ -3,6 +3,7 @@
 // spectra, gain control, tonal components) and the frame-level decoder object.
 #include "psprt/atrac3plus.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
