@@ -449,6 +449,7 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 // the program reads at run time. With --timeout the program is stopped after that many seconds and the state of its threads is
 // printed (a debugging aid for programs that wait forever); --trace records the last calls so that it can print them.
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -752,9 +753,11 @@ int main(int argc, char** argv) {
       s.presented = presented ? presented->load(std::memory_order_relaxed) : 0;
       return s;
     };
-    std::function<std::string()> vu_stats, gif_stats;  // set once the VIF and the GIF exist
+    std::function<std::string()> vu_stats, gif_stats, audio_stats;  // set once the VIF and the GIF exist (audio: once there is a window)
     const auto speed_summary = [&]() {
       std::fputs(ps2rt::SpeedMeter::summary(speed_sample()).c_str(), stderr);
+      const std::string audio_line = audio_stats ? audio_stats() : std::string();
+      if (!audio_line.empty()) std::fprintf(stderr, "%s\n", audio_line.c_str());
       const double guest = static_cast<double>(kernel.now_ns()) * 1e-9;
       const std::string vu_line = vu_stats ? vu_stats() : std::string();
       if (!vu_line.empty()) std::fprintf(stderr, "speed: %s\n", vu_line.c_str());
@@ -803,6 +806,7 @@ int main(int argc, char** argv) {
       if (window) {
         presented = &window->presented();
         window->set_audio_source([&spu2](std::int16_t* out, std::size_t frames) { return spu2.pull(out, frames); });
+        audio_stats = [&window] { return window->audio_report(); };
       }
     }
 #endif
@@ -988,7 +992,7 @@ int main(int argc, char** argv) {
       kernel.at(to_ns(pause_at), [&, first] { hold_here(first); });
     }
     if (!control_path.empty()) {
-      // Commands, one per line, from a file or FIFO: "press BUTTON SECONDS" holds a button for that long (wall clock; the program's time of the press is printed, to turn a route into a --script); "gpress BUTTON TIME" holds it for TIME of the program's time (seconds or "15f" frames: the same number of frames at any speed); "time" prints the program's time; "peek ADDR" prints a word of memory;
+      // Commands, one per line, from a file or FIFO: "gstick X Y TIME" and "grstick X Y TIME" hold the left or right stick (-1 to 1) for TIME of the program's time; "press BUTTON SECONDS" holds a button for that long (wall clock; the program's time of the press is printed, to turn a route into a --script); "gpress BUTTON TIME" holds it for TIME of the program's time (seconds or "15f" frames: the same number of frames at any speed); "time" prints the program's time; "peek ADDR" prints a word of memory; "dump ADDR BYTES FILE" writes a range of it to a file;
       // "screenshot FILE.png" saves the picture on screen. A driver can look at each picture before choosing its next input.
       std::thread([&, control_path, button_bit] {
         for (;;) {
@@ -1023,6 +1027,27 @@ int main(int argc, char** argv) {
               std::this_thread::sleep_for(std::chrono::duration<double>(n >= 3 ? secs : 0.2));
               iop.pad_input().buttons |= static_cast<std::uint16_t>(1u << bit);
               std::fprintf(stderr, "control: %s held from %.3f s to %.3f s of the program's time\n", arg, from, static_cast<double>(kernel.now_ns()) * 1e-9);
+            } else if (std::strcmp(cmd, "gstick") == 0 || std::strcmp(cmd, "grstick") == 0) {
+              // `gstick X Y TIME` / `grstick X Y TIME`: the left / right stick held at X, Y (-1 to 1; y is down when positive, as on the pad) for TIME of the
+              // program's time (seconds or "15f" frames), then back to the middle by an event of the program's own timeline, like `gpress`.
+              double x = 0, y = 0, hold = 0.2;
+              char tm[64] = {0};
+              const bool right = cmd[1] == 'r';
+              if (std::sscanf(line, "%*s %lf %lf %63s", &x, &y, tm) < 2 || (tm[0] && !ps2rt::InputScript::parse_time(tm, hold))) {
+                std::fprintf(stderr, "control: usage: %s X Y TIME\n", cmd);
+                continue;
+              }
+              const auto axis = [](double v) { return static_cast<std::uint8_t>(std::lround(128.0 + std::max(-1.0, std::min(1.0, v)) * 127.0)); };
+              const double from = static_cast<double>(kernel.now_ns()) * 1e-9;
+              ps2rt::PadInput& in = iop.pad_input();
+              (right ? in.right_x : in.left_x) = axis(x);
+              (right ? in.right_y : in.left_y) = axis(y);
+              kernel.at(kernel.now_ns() + static_cast<std::uint64_t>(hold * 1e9), [&iop, right] {
+                ps2rt::PadInput& p = iop.pad_input();
+                (right ? p.right_x : p.left_x) = 0x80;
+                (right ? p.right_y : p.left_y) = 0x80;
+              });
+              std::fprintf(stderr, "control: %s %.2f %.2f held from %.3f s to %.3f s of the program's time\n", right ? "rstick" : "stick", x, y, from, from + hold);
             } else if (std::strcmp(cmd, "run") == 0 && n >= 2) {
               // `run TIME`: let the program run TIME (seconds or "15f" frames of its own time) from where it stands, then hold it still
               // (see --pause-at); returns when it is held. The pause of the first `run` is the first moment the control thread sees, later
@@ -1046,6 +1071,26 @@ int main(int argc, char** argv) {
               ps2rt::Gs::Frame f;
               if (gs.read_frame(f) && ps2rt::write_png(arg, f.width, f.height, f.rgba)) std::fprintf(stderr, "screenshot %dx%d written to %s at %.3f s of the program's time\n", f.width, f.height, arg, static_cast<double>(kernel.now_ns()) * 1e-9);
               else std::fprintf(stderr, "no picture to save\n");
+            } else if (std::strcmp(cmd, "dump") == 0) {
+              // `dump ADDR BYTES FILE`: main memory to a file (a held program shows a consistent picture; diff two dumps to find the word a move changed)
+              long addr = 0, bytes = 0;
+              char path[800] = {0};
+              if (std::sscanf(line, "%*s %li %li %799s", &addr, &bytes, path) != 3) {
+                std::fprintf(stderr, "control: usage: dump ADDR BYTES FILE\n");
+                continue;
+              }
+              std::FILE* f = std::fopen(path, "wb");
+              if (!f) {
+                std::fprintf(stderr, "cannot write %s\n", path);
+                continue;
+              }
+              try {
+                std::fwrite(mem->ptr(static_cast<std::uint32_t>(addr), static_cast<std::uint32_t>(bytes)), 1, bytes, f);
+                std::fprintf(stderr, "%lu bytes at 0x%08lx written to %s\n", bytes, addr, path);
+              } catch (const std::exception& e) {
+                std::fprintf(stderr, "cannot read 0x%08lx+%lu: %s\n", addr, bytes, e.what());
+              }
+              std::fclose(f);
             } else if (std::strcmp(cmd, "time") == 0) {
               std::fprintf(stderr, "control: time %.3f s of the program's time\n", static_cast<double>(kernel.now_ns()) * 1e-9);
             } else if (n >= 2 && std::strcmp(cmd, "peek") == 0) {

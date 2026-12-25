@@ -121,6 +121,9 @@ struct SdlFrontend::Impl {
   SDL_AudioDeviceID audio = 0;
   AudioSource source;
   std::mutex source_mu;
+  std::atomic<std::uint64_t> audio_asked{0}, audio_short{0};  // frames the device asked for, frames the source could not give
+  std::chrono::steady_clock::time_point audio_opened;
+  int audio_freq = 48000;
   SDL_GameController* controller = nullptr;
   std::uint16_t keys_down = 0;     // bits set while a key holds the button
   std::uint16_t pad_down = 0;      // bits set while a controller button holds it
@@ -172,6 +175,8 @@ struct SdlFrontend::Impl {
       if (self->source) got = self->source(reinterpret_cast<std::int16_t*>(stream), frames);
     }
     if (got < frames) std::memset(stream + got * 4, 0, (frames - got) * 4);
+    self->audio_asked += frames;
+    self->audio_short += frames - got;
   }
 
   void open_audio() {
@@ -189,6 +194,8 @@ struct SdlFrontend::Impl {
       std::fprintf(stderr, "frontend: no sound device (%s)\n", SDL_GetError());
       return;
     }
+    audio_freq = have.freq;
+    audio_opened = std::chrono::steady_clock::now();
     SDL_PauseAudioDevice(audio, 0);
   }
 
@@ -288,6 +295,18 @@ void SdlFrontend::set_audio_source(AudioSource source) {
 }
 
 const std::atomic<std::uint64_t>& SdlFrontend::presented() const { return impl_->presented; }
+
+std::string SdlFrontend::audio_report() const {
+  const Impl& s = *impl_;
+  if (!s.audio) return std::string();
+  const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - s.audio_opened).count();
+  const double rate = static_cast<double>(s.audio_freq);
+  const char* driver = SDL_GetCurrentAudioDriver();
+  char line[256];
+  std::snprintf(line, sizeof line, "audio: %s, %d Hz; the device asked for %.1f s of sound in %.1f s of run time, %.1f s of it the machine could not supply (silence)", driver ? driver : "?",
+                s.audio_freq, static_cast<double>(s.audio_asked.load()) / rate, wall, static_cast<double>(s.audio_short.load()) / rate);
+  return line;
+}
 
 bool SdlFrontend::run(const std::atomic<bool>& stop) {
   Impl& s = *impl_;
