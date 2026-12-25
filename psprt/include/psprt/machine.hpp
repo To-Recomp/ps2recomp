@@ -260,7 +260,8 @@ public:
   Frame capture_frame() const;  // the framebuffer the display shows, as RGBA
   std::vector<Thread*> vblank_waiters;
   u64 frames_shown = 0;
-  std::atomic<u32> pad_buttons{0};
+  std::atomic<u32> pad_buttons{0};  // the live pad (keyboard, game controller), written by the SDL front end's thread
+  std::atomic<u32> pad_script{0};   // the scripted presses (--press, `press` of --control), written on the machine's thread at every vblank; a game sees both
   std::atomic<u32> pad_lx{128}, pad_ly{128};
   std::function<void()> frame_hook;  // called at the end of every vblank, on the machine's thread (the runner's --control session)
   std::function<void(const Frame&)> present;  // called at vblank when set (the SDL front end)
