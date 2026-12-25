@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <thread>
 
 #include "sdl_frontend.hpp"
@@ -147,6 +148,10 @@ int main() {
       const double rate = static_cast<double>(pulled_frames.load() - f0) / seconds;
       std::printf("audio pulled at %.0f frames per second\n", rate);
       CHECK(rate > 0.9 * 48000 && rate < 1.1 * 48000);
+      // the report the runner prints at the end says the same: sound asked for in about as many seconds as the run took, none of it short
+      const std::string report = fe.audio_report();
+      std::printf("%s\n", report.c_str());
+      CHECK(report.rfind("audio: ", 0) == 0 && report.find("0.0 s of it the machine could not supply") != std::string::npos);
       stop = true;
     });
     fe.run(stop);

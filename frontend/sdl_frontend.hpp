@@ -53,6 +53,11 @@ public:
   // any thread.
   const std::atomic<std::uint64_t>& presented() const;
 
+  // What the sound device did since it was opened, one line: the driver, the rate, how much sound it asked for in how much wall time and
+  // how much of that the machine could not supply (played as silence). A device that takes samples at the rate is "asked for" = "run time".
+  // Empty without a sound device. Read from any thread.
+  std::string audio_report() const;
+
 private:
   struct Impl;
   Impl* impl_;
