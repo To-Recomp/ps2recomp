@@ -1,8 +1,8 @@
 name: CI
 on:
   push:
-    branches: [main]
-  pull_request:
+    tags: ["v*"]
+  workflow_dispatch:
 jobs:
   build:
     name: ${{ matrix.name }}
