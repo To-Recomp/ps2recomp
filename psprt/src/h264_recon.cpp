@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // H.264 pixel kernels: inverse transforms, intra prediction, motion compensation interpolation and the edge filters of the loop filter.
+#include <cstdlib>
 #include <algorithm>
 
 #include "h264_internal.hpp"

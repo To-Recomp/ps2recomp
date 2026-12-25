@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // H.264 in-loop deblocking filter (8.7) applied to a completely decoded frame.
+#include <cstdlib>
 #include <algorithm>
 
 #include "h264_internal.hpp"

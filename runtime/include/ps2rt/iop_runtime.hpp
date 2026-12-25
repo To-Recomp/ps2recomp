@@ -278,6 +278,7 @@ public:
   bool dispatch_disabled_ = false;
   u32 ctype_table_ = 0, loadcore_data_ = 0;
   std::vector<std::string> unimplemented_;
+  std::vector<std::string> called_;  // unimplemented imports that were actually called (each reported once, with the caller)
   void note_unimplemented(const std::string& lib, u32 ordinal);
   void dispatch_irq(unsigned irq);
 

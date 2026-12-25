@@ -431,6 +431,14 @@ void IopRuntime::on_import_trap(u32 slot_index) {
       return;
     }
     note_unimplemented(s.lib, s.ordinal);
+    const char* n = hle_name(s.lib, s.ordinal);
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "%s:%u%s%s", s.lib.c_str(), s.ordinal, n ? " " : "", n ? n : "");
+    if (std::find(called_.begin(), called_.end(), buf) == called_.end()) {
+      called_.push_back(buf);
+      std::fprintf(stderr, "[iopcpu] unimplemented import %s CALLED from 0x%x (0x%x, 0x%x, 0x%x, 0x%x), returns 0\n", buf, cpu_.r[31], cpu_.r[4], cpu_.r[5],
+                   cpu_.r[6], cpu_.r[7]);
+    }
     cpu_.r[2] = 0;
     cpu_.jump(cpu_.r[31]);
     return;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // GPU tests: synthetic GP0/GP1 command streams checked against independently computed expectations. No game data.
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

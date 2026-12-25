@@ -2,6 +2,7 @@
 // H.264 decoder front end: NAL units, parameter sets, slice headers, picture order count, reference picture management and output order.
 #include "psprt/h264.hpp"
 
+#include <cstdlib>
 #include <algorithm>
 #include <climits>
 

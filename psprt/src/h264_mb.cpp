@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // H.264 slice data: macroblock parsing (CAVLC and CABAC), motion vector prediction, direct modes, inter prediction and reconstruction.
+#include <cstdlib>
 #include <algorithm>
 
 #include "h264_internal.hpp"
