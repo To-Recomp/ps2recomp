@@ -460,8 +460,10 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <filesystem>
 #include <fstream>
 #include <memory>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -471,6 +473,7 @@ const char kMainTemplate[] = R"MAIN(// SPDX-License-Identifier: GPL-3.0-or-later
 #include "ps2recomp/elf.hpp"
 #include "ps2rt/gif.hpp"
 #include "ps2rt/gs.hpp"
+#include "ps2rt/guest_log.hpp"
 #include "ps2rt/hardware.hpp"
 #include "ps2rt/input_script.hpp"
 #include "ps2rt/iop.hpp"
@@ -519,7 +522,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO] [--hash-at SECONDS] [--stop-at SECONDS] [--pause-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--vu-engine jit|fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO|FILE] [--log-times] [--hash-at SECONDS] [--stop-at SECONDS] [--pause-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--vu-engine jit|fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -620,6 +623,7 @@ int main(int argc, char** argv) {
     else if (a == "--hash-at" && i + 1 < argc) hashes.push_back(parse_time(argv[++i]));
     else if (a == "--stop-at" && i + 1 < argc) stop_at = parse_time(argv[++i]);
     else if (a == "--pause-at" && i + 1 < argc) pause_at = parse_time(argv[++i]);
+    else if (a == "--log-times") ps2rt::guest_log().show_times(true);
     else if (a == "--memcard" && i + 1 < argc) memcard = argv[++i];
     else if (a == "--fullscreen") fullscreen = true;
     else if (a == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
@@ -991,8 +995,34 @@ int main(int argc, char** argv) {
       const std::uint64_t first = pause_gen;
       kernel.at(to_ns(pause_at), [&, first] { hold_here(first); });
     }
+    // Plays an input script from `base_ns` of the program's time. The pad changes at every start and end of an event; only what the script
+    // changed is written, so --control and a window keep the rest. Events of a script made by `play` are dropped by `clear` (`gen` is the
+    // generation they were made in); the --script of the command line is never cleared.
+    std::atomic<std::uint64_t> play_gen{0};
+    constexpr std::uint64_t kNeverCleared = ~std::uint64_t{0};
+    const auto schedule_script = [&](const std::shared_ptr<ps2rt::InputScript>& sc, std::uint64_t base_ns, std::uint64_t gen) {
+      const auto held = std::make_shared<ps2rt::InputScript::Pad>();
+      for (const double t : sc->times()) {
+        kernel.at(base_ns + to_ns(t), [&, sc, t, held, gen] {
+          if (gen != kNeverCleared && play_gen.load() != gen) return;
+          const ps2rt::InputScript::Pad now = sc->at(t);
+          ps2rt::PadInput& in = iop.pad_input();
+          const std::uint16_t changed = static_cast<std::uint16_t>(now.buttons ^ held->buttons);
+          if (changed) {
+            in.buttons &= static_cast<std::uint16_t>(~changed | now.buttons);
+            in.buttons |= static_cast<std::uint16_t>(changed & now.buttons);
+          }
+          if (now.left_x != held->left_x) in.left_x = now.left_x;
+          if (now.left_y != held->left_y) in.left_y = now.left_y;
+          if (now.right_x != held->right_x) in.right_x = now.right_x;
+          if (now.right_y != held->right_y) in.right_y = now.right_y;
+          *held = now;
+        });
+      }
+    };
+    std::uint64_t log_cursor = 0;  // `waitlog` looks at the lines printed since the last one it took
     if (!control_path.empty()) {
-      // Commands, one per line, from a file or FIFO: "gstick X Y TIME" and "grstick X Y TIME" hold the left or right stick (-1 to 1) for TIME of the program's time; "press BUTTON SECONDS" holds a button for that long (wall clock; the program's time of the press is printed, to turn a route into a --script); "gpress BUTTON TIME" holds it for TIME of the program's time (seconds or "15f" frames: the same number of frames at any speed); "time" prints the program's time; "peek ADDR" prints a word of memory; "dump ADDR BYTES FILE" writes a range of it to a file;
+      // Commands, one per line, from a file or FIFO: "gstick X Y TIME" and "grstick X Y TIME" hold the left or right stick (-1 to 1) for TIME of the program's time; "press BUTTON SECONDS" holds a button for that long (wall clock; the program's time of the press is printed, to turn a route into a --script); "gpress BUTTON TIME" holds it for TIME of the program's time (seconds or "15f" frames: the same number of frames at any speed); "time" prints the program's time; "peek ADDR" prints a word of memory; "dump ADDR BYTES FILE" writes a range of it to a file; "waitlog REGEX TIMEOUT [quit]" waits for a line of the program's own text output (printf) matching REGEX, taken from the lines printed since the last waitlog, for TIMEOUT of the program's time (seconds or "900f"); on a timeout it says so and goes on, with `quit` it ends the run with status 4 (the line is split at spaces after REGEX, so write a space in REGEX as \\s or .); "wait TIME" goes on after TIME of the program's time; "quit [STATUS]" ends the run; "play FILE" starts a --script file now (its times count from this moment of the program's time); "clear" drops what `play` has still to do and lets every button and stick go;
       // "screenshot FILE.png" saves the picture on screen. A driver can look at each picture before choosing its next input.
       std::thread([&, control_path, button_bit] {
         for (;;) {
@@ -1004,6 +1034,7 @@ int main(int argc, char** argv) {
             double secs = 0;
             char third[64] = {0};
             const int n = std::sscanf(line, "%31s %899s %63s", cmd, arg, third);
+            if (n <= 0 || cmd[0] == '#') continue;  // blank lines and comments
             if (n >= 3) secs = std::atof(third);
             const bool guest_hold = std::strcmp(cmd, "gpress") == 0;
             if (n >= 2 && (std::strcmp(cmd, "press") == 0 || guest_hold)) {
@@ -1091,6 +1122,74 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "cannot read 0x%08lx+%lu: %s\n", addr, bytes, e.what());
               }
               std::fclose(f);
+            } else if (n >= 2 && std::strcmp(cmd, "wait") == 0) {
+              // `wait TIME`: this command file goes on after TIME of the program's time (the program may be held by `run` meanwhile: its time stands)
+              double span = 0;
+              if (!ps2rt::InputScript::parse_time(arg, span)) {
+                std::fprintf(stderr, "control: bad time %s\n", arg);
+                continue;
+              }
+              const std::uint64_t until = kernel.now_ns() + static_cast<std::uint64_t>(span * 1e9);
+              while (!helpers.finished && kernel.now_ns() < until) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            } else if (std::strcmp(cmd, "quit") == 0) {
+              // `quit [STATUS]`: ends the run (0 unless told) after the summary lines of --speed
+              const int status = n >= 2 ? std::atoi(arg) : 0;
+              std::fprintf(stderr, "control: quit %d at %.3f s of the program's time\n", status, static_cast<double>(kernel.now_ns()) * 1e-9);
+              speed_summary();
+              std::fflush(stderr);
+              std::_Exit(status);
+            } else if (std::strcmp(cmd, "waitlog") == 0) {
+              char rx[800] = {0}, tmo[64] = {0}, quit[16] = {0};
+              double span = 0;
+              const int got = std::sscanf(line, "%*s %799s %63s %15s", rx, tmo, quit);
+              if (got < 2 || !ps2rt::InputScript::parse_time(tmo, span) || (got == 3 && std::strcmp(quit, "quit") != 0)) {
+                std::fprintf(stderr, "control: usage: waitlog REGEX TIMEOUT [quit]\n");
+                continue;
+              }
+              std::regex re;
+              try {
+                re.assign(rx);
+              } catch (const std::regex_error& e) {
+                std::fprintf(stderr, "control: bad regular expression %s: %s\n", rx, e.what());
+                continue;
+              }
+              const std::uint64_t until = kernel.now_ns() + static_cast<std::uint64_t>(span * 1e9);
+              std::string hit;
+              const bool ok = ps2rt::guest_log().wait(re, log_cursor, [&] { return helpers.finished || kernel.now_ns() >= until; }, hit);
+              if (ok) {
+                std::fprintf(stderr, "control: waitlog %s: matched at %.3f s of the program's time: %s\n", rx, static_cast<double>(kernel.now_ns()) * 1e-9, hit.c_str());
+              } else {
+                // the program ended (its own exit, or a stop on code it cannot run) before the line came, or the time was up
+                if (helpers.finished) std::this_thread::sleep_for(std::chrono::milliseconds(300));  // let the main thread print why
+                std::fprintf(stderr, "control: waitlog %s: %s (now %.3f s of the program's time)\n", rx, helpers.finished ? "the program ended first" : "no match in the time given", static_cast<double>(kernel.now_ns()) * 1e-9);
+                if (got == 3 || helpers.finished) {
+                  std::fflush(stdout);
+                  std::fflush(stderr);
+                  std::_Exit(4);
+                }
+              }
+            } else if (n >= 2 && std::strcmp(cmd, "play") == 0) {
+              std::string path = line;
+              path.erase(0, path.find_first_not_of(" \t") + 4);
+              path.erase(0, path.find_first_not_of(" \t"));
+              while (!path.empty() && (path.back() == '\n' || path.back() == '\r' || path.back() == ' ')) path.pop_back();
+              std::ifstream in(path);
+              std::stringstream text;
+              text << in.rdbuf();
+              auto sc = std::make_shared<ps2rt::InputScript>();
+              std::string err;
+              if (!in || !sc->parse(text.str(), err)) {
+                std::fprintf(stderr, "control: play %s: %s\n", path.c_str(), in ? err.c_str() : "cannot read it");
+                continue;
+              }
+              schedule_script(sc, kernel.now_ns(), play_gen.load());
+              std::fprintf(stderr, "control: play %s from %.3f s of the program's time\n", path.c_str(), static_cast<double>(kernel.now_ns()) * 1e-9);
+            } else if (std::strcmp(cmd, "clear") == 0) {
+              ++play_gen;
+              ps2rt::PadInput& pi = iop.pad_input();
+              pi.buttons = 0xFFFF;
+              pi.left_x = pi.left_y = pi.right_x = pi.right_y = 0x80;
+              std::fprintf(stderr, "control: clear at %.3f s of the program's time\n", static_cast<double>(kernel.now_ns()) * 1e-9);
             } else if (std::strcmp(cmd, "time") == 0) {
               std::fprintf(stderr, "control: time %.3f s of the program's time\n", static_cast<double>(kernel.now_ns()) * 1e-9);
             } else if (n >= 2 && std::strcmp(cmd, "peek") == 0) {
@@ -1103,32 +1202,14 @@ int main(int argc, char** argv) {
             }
           }
           std::fclose(in);
+          if (std::filesystem::is_regular_file(control_path)) return;  // a file is one run of commands; a FIFO is read again for the next writer
         }
       }).detach();
     }
     for (const auto& press : presses) {
       if (!script.add_press(press.button, press.at, press.hold)) throw std::runtime_error("--press: unknown button " + press.button);
     }
-    if (!script.empty()) {
-      // The pad changes at every start and end of an event; only what the script changed is written, so --control and a window keep the rest.
-      const auto held = std::make_shared<ps2rt::InputScript::Pad>();
-      for (const double t : script.times()) {
-        kernel.at(to_ns(t), [&, t, held] {
-          const ps2rt::InputScript::Pad now = script.at(t);
-          ps2rt::PadInput& in = iop.pad_input();
-          const std::uint16_t changed = static_cast<std::uint16_t>(now.buttons ^ held->buttons);
-          if (changed) {
-            in.buttons &= static_cast<std::uint16_t>(~changed | now.buttons);
-            in.buttons |= static_cast<std::uint16_t>(changed & now.buttons);
-          }
-          if (now.left_x != held->left_x) in.left_x = now.left_x;
-          if (now.left_y != held->left_y) in.left_y = now.left_y;
-          if (now.right_x != held->right_x) in.right_x = now.right_x;
-          if (now.right_y != held->right_y) in.right_y = now.right_y;
-          *held = now;
-        });
-      }
-    }
+    if (!script.empty()) schedule_script(std::make_shared<ps2rt::InputScript>(script), 0, kNeverCleared);
     for (const auto& d : vram_dumps) {
       kernel.at(to_ns(d.at), [&, d] {
         gif.flush();
