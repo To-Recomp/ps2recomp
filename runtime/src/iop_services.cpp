@@ -338,34 +338,59 @@ void cd_scmd(Iop&, RpcCall& c) {
   }
 }
 
-void cd_ncmd(Iop& iop, RpcCall& c) {
-  switch (c.fno) {
-    case 1:    // read
-    case 3: {  // dvd read
-      const u32 lbn = arg32(c, 0), n = arg32(c, 4), buf = arg32(c, 8), intr = arg32(c, 16), pos = arg32(c, 20);
-      if (iop.disc() && n && buf) {
-        std::vector<u8> data(static_cast<std::size_t>(n) * 2048);
-        iop.disc()->read(lbn, n, data.data());
-        std::memcpy(iop.ee().wptr(buf, static_cast<std::size_t>(data.size()), "IOP service"), data.data(), data.size());
-        invalidate_overlays(buf, buf + static_cast<u32>(data.size()));
+// The drive's N commands. A read takes what the mechanism takes: a seek that grows with the distance from where the last read ended
+// (none for the next sectors of the same file), then the transfer. The data reaches the buffer when the read completes, not before:
+// the program may still be sending the previous contents of that buffer somewhere (Tales of the Abyss reads the next field's file
+// into the buffer of a sound bank whose upload to the SPU2 is still running, which only works because a seek across the disc takes
+// longer than the upload).
+class CdNcmd {
+public:
+  void operator()(Iop& iop, RpcCall& c) {
+    switch (c.fno) {
+      case 1:    // read
+      case 3: {  // dvd read
+        const u32 lbn = arg32(c, 0), n = arg32(c, 4), buf = arg32(c, 8), intr = arg32(c, 16), pos = arg32(c, 20);
+        if (iop.disc() && n && buf) iop.ee().ptr(buf, static_cast<std::size_t>(n) * 2048);  // a buffer outside plain memory stops the program here
+        c.delay_ns = access_ns(iop, lbn, n);
+        iop.schedule(c.delay_ns, [&iop, lbn, n, buf, intr, pos] {
+          if (iop.disc() && n && buf) {
+            std::vector<u8> data(static_cast<std::size_t>(n) * 2048);
+            iop.disc()->read(lbn, n, data.data());
+            std::memcpy(iop.ee().wptr(buf, static_cast<std::size_t>(data.size()), "IOP service"), data.data(), data.size());
+            invalidate_overlays(buf, buf + static_cast<u32>(data.size()));
+          }
+          if (intr) {  // no unaligned head or tail to patch up: everything went straight to the buffer
+            iop.ee().wr<u32>(intr, 0);
+            iop.ee().wr<u32>(intr + 4, 0);
+          }
+          if (pos) iop.ee().wr<u32>(pos, n);
+        });
+        iop.log("cd read lbn %u x %u -> 0x%08x", lbn, n, buf);
+        break;
       }
-      if (intr) {  // no unaligned head or tail to patch up: everything went straight to the buffer
-        iop.ee().wr<u32>(intr, 0);
-        iop.ee().wr<u32>(intr + 4, 0);
-      }
-      if (pos) iop.ee().wr<u32>(pos, n);
-      c.delay_ns = 300000 + static_cast<u64>(n) * 150000;
-      iop.log("cd read lbn %u x %u -> 0x%08x", lbn, n, buf);
-      break;
+      case 14:  // disk ready
+        out32(c, 0, kCdComplete);
+        break;
+      default:
+        out32(c, 0, 1);
+        break;
     }
-    case 14:  // disk ready
-      out32(c, 0, kCdComplete);
-      break;
-    default:
-      out32(c, 0, 1);
-      break;
   }
-}
+
+private:
+  static constexpr u32 kSequential = 64;                  // sectors from the end of the last read that need no seek
+  static constexpr u64 kSettleNs = 10000000;              // any other seek, plus
+  static constexpr u64 kFullStrokeNs = 150000000;         // the share of this that the distance is of the disc
+  static constexpr u64 kCommandNs = 300000, kSectorNs = 150000;
+  u64 access_ns(Iop& iop, u32 lbn, u32 n) {
+    const u32 total = iop.disc() ? std::max<u32>(iop.disc()->sectors(), 1) : 1;
+    const u32 dist = lbn >= head_ ? lbn - head_ : head_ - lbn;
+    const u64 seek = !iop.disc() || dist <= kSequential ? 0 : kSettleNs + kFullStrokeNs * std::min(dist, total) / total;
+    head_ = lbn + n;
+    return seek + kCommandNs + static_cast<u64>(n) * kSectorNs;
+  }
+  u32 head_ = 0;
+};
 
 void cd_search(Iop& iop, RpcCall& c) {
   if (iop.log_enabled()) {
@@ -659,7 +684,7 @@ void install_default_services(Iop& iop) {
   iop.add_service(0x80000001, FileIo());
   iop.add_service(0x80000592, cd_init);
   iop.add_service(0x80000593, cd_scmd);
-  iop.add_service(0x80000595, cd_ncmd);
+  iop.add_service(0x80000595, CdNcmd());
   iop.add_service(0x80000597, cd_search);
   iop.add_service(0x8000059a, cd_diskready);
   iop.add_service(0x8000059c, cd_diskready);

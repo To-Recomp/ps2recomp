@@ -69,7 +69,7 @@ void Iop::log(const char* fmt, ...) {
   if (!log_) return;
   va_list ap;
   va_start(ap, fmt);
-  std::fputs("[iop] ", stderr);
+  std::fprintf(stderr, "[iop @ %.3f] ", static_cast<double>(now_ns()) / 1e9);
   std::vfprintf(stderr, fmt, ap);
   std::fputc('\n', stderr);
   va_end(ap);
