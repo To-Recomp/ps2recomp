@@ -352,18 +352,20 @@ public:
         const u32 lbn = arg32(c, 0), n = arg32(c, 4), buf = arg32(c, 8), intr = arg32(c, 16), pos = arg32(c, 20);
         if (iop.disc() && n && buf) iop.ee().ptr(buf, static_cast<std::size_t>(n) * 2048);  // a buffer outside plain memory stops the program here
         c.delay_ns = access_ns(iop, lbn, n);
-        iop.schedule(c.delay_ns, [&iop, lbn, n, buf, intr, pos] {
+        // The words the program polls (read position, unaligned head and tail) are the request's from the start: a stream decoder follows
+        // the position word, and answering it late moved scenes of recorded runs (the Tataroo flows stopped at the drawing room door).
+        if (intr) {  // no unaligned head or tail to patch up: everything goes straight to the buffer
+          iop.ee().wr<u32>(intr, 0);
+          iop.ee().wr<u32>(intr + 4, 0);
+        }
+        if (pos) iop.ee().wr<u32>(pos, n);
+        iop.schedule(c.delay_ns, [&iop, lbn, n, buf] {
           if (iop.disc() && n && buf) {
             std::vector<u8> data(static_cast<std::size_t>(n) * 2048);
             iop.disc()->read(lbn, n, data.data());
             std::memcpy(iop.ee().wptr(buf, static_cast<std::size_t>(data.size()), "IOP service"), data.data(), data.size());
             invalidate_overlays(buf, buf + static_cast<u32>(data.size()));
           }
-          if (intr) {  // no unaligned head or tail to patch up: everything went straight to the buffer
-            iop.ee().wr<u32>(intr, 0);
-            iop.ee().wr<u32>(intr + 4, 0);
-          }
-          if (pos) iop.ee().wr<u32>(pos, n);
         });
         iop.log("cd read lbn %u x %u -> 0x%08x", lbn, n, buf);
         break;
