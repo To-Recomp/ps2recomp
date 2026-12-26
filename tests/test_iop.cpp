@@ -480,7 +480,7 @@ void test_cd_read() {
     m.wr<u32>(0x330000 + 20, buf);
     const u32 send = kScratch + 0x3000, recv = kScratch + 0x4000, data = 0x350000, pos = kScratch + 0x6000;
     // A read of `n` sectors at `lbn`: returns the time the completion took, the buffer checked before and after.
-    auto read = [&](u32 lbn, u32 n, bool* before_untouched, bool* pos_before_zero) {
+    auto read = [&](u32 lbn, u32 n, bool* before_untouched, bool* pos_at_call) {
       std::memset(m.ptr(data, 2048), 0xAA, 2048);
       m.wr<u32>(pos, 0);
       const u32 w[8] = {lbn, n, data, 0, 0, pos, 0, 0};
@@ -489,7 +489,7 @@ void test_cd_read() {
       const u64 t0 = iop.now_ns();
       send_cmd(c, 0x8000000A, {0x5, kScratch + 0x1000, 2, 0x330000, 1, 32, recv, 4, 1, sd}, send, buf, 32);
       *before_untouched = m.rd<u8>(data) == 0xAA;
-      *pos_before_zero = m.rd<u32>(pos) == 0;
+      *pos_at_call = m.rd<u32>(pos) == n;  // the read position word is the request's, as the programs of this SDK expect
       for (int i = 0; i < 100 && g_cids.empty(); ++i) {
         sys(c, 24, 100, 0x100200, 0);
         sys(c, 50);
@@ -497,17 +497,17 @@ void test_cd_read() {
       CHECK(g_cids.size() == 1);
       return iop.now_ns() - t0;
     };
-    bool untouched = false, pos_zero = false;
+    bool untouched = false, pos_at_call = false;
     // the file README.TXT at sector 22, from the start of the disc: close enough for no seek
-    const u64 first = read(22, 1, &untouched, &pos_zero);
-    CHECK(untouched && pos_zero);                          // nothing has arrived when the call returns
+    const u64 first = read(22, 1, &untouched, &pos_at_call);
+    CHECK(untouched && pos_at_call);                       // no data has arrived when the call returns
     CHECK(std::memcmp(m.ptr(data, 5), "hello", 5) == 0);  // everything has when it completes
     CHECK(m.rd<u32>(pos) == 1);
     CHECK(first < 30000000);
     // the next sector of the same file: sequential
-    CHECK(read(23, 1, &untouched, &pos_zero) < 30000000);
+    CHECK(read(23, 1, &untouched, &pos_at_call) < 30000000);
     // across the disc: a seek of the order of 100 ms
-    const u64 far = read(5000, 1, &untouched, &pos_zero);
+    const u64 far = read(5000, 1, &untouched, &pos_at_call);
     CHECK(untouched);
     CHECK(far > 100000000);
     CHECK(m.rd<u8>(data) == 0);  // past the end of the image reads as zeros
