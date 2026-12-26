@@ -441,6 +441,80 @@ void test_fileio() {
   std::remove(path);
 }
 
+
+// The drive's N-command read (cdvd 0x80000595, function 1): the data reaches the buffer when the read completes, not when it is
+// requested, and a read far from the last one takes a seek that the next sectors of the same file do not.
+void test_cd_read() {
+  const std::vector<unsigned char> img = make_test_disc();
+  const char* path = "ps2rt_test_cdread.iso";
+  {
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+  }
+  Disc disc;
+  CHECK(disc.open(path));
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, &disc);
+  iop.attach(kernel);
+  FuncEntry t[] = {{0x100100, sif0_handler}, {0x100200, alarm_handler}};
+  register_functions(t, 2);
+  g_cids.clear();
+  kernel.run([&](Cpu& c) {
+    Memory& m = *c.mem;
+    g_main = sys(c, 47);
+    sys(c, 18, 5, 0x100100, 0, 0);
+    sys(c, 22, 5);
+    send_cmd(c, 0x80000002, {kPktBuf});
+    send_cmd(c, 0x80000002, {}, 0, 0, 0, 1);
+    wait_for_packet(c);
+    g_cids.clear();
+    send_cmd(c, 0x80000009, {0x5, kScratch + 0x1000, 1, 0x330000, 0x80000595});
+    wait_for_packet(c);
+    const u32 sd = m.rd<u32>(kScratch + 0x8000 + 36), buf = m.rd<u32>(kScratch + 0x8000 + 40);
+    CHECK(sd != 0);
+    m.wr<u32>(0x330000 + 36, sd);
+    m.wr<u32>(0x330000 + 20, buf);
+    const u32 send = kScratch + 0x3000, recv = kScratch + 0x4000, data = 0x350000, pos = kScratch + 0x6000;
+    // A read of `n` sectors at `lbn`: returns the time the completion took, the buffer checked before and after.
+    auto read = [&](u32 lbn, u32 n, bool* before_untouched, bool* pos_before_zero) {
+      std::memset(m.ptr(data, 2048), 0xAA, 2048);
+      m.wr<u32>(pos, 0);
+      const u32 w[8] = {lbn, n, data, 0, 0, pos, 0, 0};
+      std::memcpy(m.ptr(send, 32), w, 32);
+      g_cids.clear();
+      const u64 t0 = iop.now_ns();
+      send_cmd(c, 0x8000000A, {0x5, kScratch + 0x1000, 2, 0x330000, 1, 32, recv, 4, 1, sd}, send, buf, 32);
+      *before_untouched = m.rd<u8>(data) == 0xAA;
+      *pos_before_zero = m.rd<u32>(pos) == 0;
+      for (int i = 0; i < 100 && g_cids.empty(); ++i) {
+        sys(c, 24, 100, 0x100200, 0);
+        sys(c, 50);
+      }
+      CHECK(g_cids.size() == 1);
+      return iop.now_ns() - t0;
+    };
+    bool untouched = false, pos_zero = false;
+    // the file README.TXT at sector 22, from the start of the disc: close enough for no seek
+    const u64 first = read(22, 1, &untouched, &pos_zero);
+    CHECK(untouched && pos_zero);                          // nothing has arrived when the call returns
+    CHECK(std::memcmp(m.ptr(data, 5), "hello", 5) == 0);  // everything has when it completes
+    CHECK(m.rd<u32>(pos) == 1);
+    CHECK(first < 30000000);
+    // the next sector of the same file: sequential
+    CHECK(read(23, 1, &untouched, &pos_zero) < 30000000);
+    // across the disc: a seek of the order of 100 ms
+    const u64 far = read(5000, 1, &untouched, &pos_zero);
+    CHECK(untouched);
+    CHECK(far > 100000000);
+    CHECK(m.rd<u8>(data) == 0);  // past the end of the image reads as zeros
+  });
+  std::remove(path);
+}
+
 }  // namespace
 
 // Games size their IOP loads against the free IOP memory (a sound engine that wants 512 KiB left after the modules it brought).
@@ -461,6 +535,7 @@ int main() {
   test_disc_raw_cue();
   test_disc_cvm();
   test_fileio();
+  test_cd_read();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
