@@ -26,6 +26,18 @@ jobs:
             clang: true
     steps:
       - uses: actions/checkout@v4
+      # SDL3 (the PS1 and PSP window) is built here and refuses to configure without a window system's headers.
+      - name: SDL3 build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev libxss-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libdbus-1-dev libudev-dev libasound2-dev
+      # The settings overlay of the PS1 and PSP windows (the build also works without it).
+      - uses: actions/checkout@v4
+        with:
+          repository: To-Recomp/overlay
+          path: overlay
       - name: The CPU has FMA
         if: matrix.fma
         id: cpu
@@ -33,7 +45,7 @@ jobs:
           if grep -qw fma /proc/cpuinfo && grep -qw avx2 /proc/cpuinfo; then echo "fma=yes" >> "$GITHUB_OUTPUT"; else echo "::warning::this runner has no AVX2/FMA: the FMA build is skipped"; fi
       - name: Configure
         if: ${{ !matrix.fma || steps.cpu.outputs.fma == 'yes' }}
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS2RT_FETCH_SDL=ON ${{ matrix.clang && '-DCMAKE_CXX_COMPILER=clang++' || '' }} ${{ matrix.fma && format('"-DCMAKE_CXX_FLAGS={0}"', matrix.fma) || '' }}
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DPS2RT_FETCH_SDL=ON -DPS2RT_FETCH_SDL3=ON "-DPS2RT_OVERLAY_DIR=${{ github.workspace }}/overlay" ${{ matrix.clang && '-DCMAKE_CXX_COMPILER=clang++' || '' }} ${{ matrix.fma && format('"-DCMAKE_CXX_FLAGS={0}"', matrix.fma) || '' }}
       - name: Build
         if: ${{ !matrix.fma || steps.cpu.outputs.fma == 'yes' }}
         run: cmake --build build --config Release -j4

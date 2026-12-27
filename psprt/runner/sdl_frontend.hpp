@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Window, keyboard/controller input and sound device of a recompiled PSP game (SDL2, optional). The game runs on its own threads; this class
+// Window, keyboard/controller input and sound device of a recompiled PSP game (SDL3 and OpenGL, optional; sdl3/shell.hpp does the window, the sound device, the bindings of settings.toml and the settings overlay). The game runs on its own threads; this class
 // runs on the main thread: it shows the pictures the game presents at each vertical blank, reports input and plays the mixed audio.
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -13,7 +14,9 @@ namespace psprt {
 
 class SdlFrontend {
 public:
-  SdlFrontend(std::string title, int scale, bool fullscreen);
+  // `scale` 0 and `fullscreen` false = what settings.toml says (the command line wins over it until the player changes that setting in the overlay).
+  // Throws std::runtime_error when there is no window or no OpenGL 3.3.
+  SdlFrontend(std::string title, int scale, bool fullscreen, bool allow_restart);
   ~SdlFrontend();
   SdlFrontend(const SdlFrontend&) = delete;
   SdlFrontend& operator=(const SdlFrontend&) = delete;
@@ -28,10 +31,12 @@ public:
   // Shows pictures and handles input until the window is closed or `stop` returns true. `input` receives the PSP button bits and the left
   // stick (0..255, 128 centred) every iteration. Main thread only.
   void run(const std::function<bool()>& stop, const std::function<void(u32 buttons, u8 lx, u8 ly)>& input);
+  // Restart was confirmed in the overlay: `run` returned for that reason.
+  bool restart_requested() const;
 
 private:
   struct Impl;
-  Impl* impl_;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace psprt

@@ -19,6 +19,7 @@
 #include "psprt/machine.hpp"
 #ifdef PSPRT_SDL
 #include "sdl_frontend.hpp"
+#include "shell.hpp"
 #endif
 
 namespace psprt {
@@ -59,10 +60,11 @@ bool parse_press(const std::string& s, Press& out) {
 
 }  // namespace
 
-int run_game(int argc, char** argv, void (*register_game)(), const char* title) {
+// Everything of a run; `restart` is set when the player confirmed Restart in the overlay (run_game then starts the program again, once every local is gone).
+static int run_once(int argc, char** argv, void (*register_game)(), const char* title, bool& restart) {
   Options o;
   bool window = true, force_window = false, fullscreen = false;
-  int scale = 2;
+  int scale = 0;  // 0: what settings.toml says (video/scale)
   std::string window_title = title ? title : "PlayStation Portable";
   std::string wav_path;
   bool control = false;
@@ -128,7 +130,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
   std::unique_ptr<SdlFrontend> ui;
   if (window && (!o.frames || force_window)) {  // a run with a frame limit is a test run: no window unless --window
     try {
-      ui = std::make_unique<SdlFrontend>(window_title, scale, fullscreen);
+      ui = std::make_unique<SdlFrontend>(window_title, scale, fullscreen, o.frames == 0);
       use_window = true;
       window_paced = true;
     } catch (const std::exception& e) {
@@ -222,6 +224,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       machine.pad_lx = lx;
       machine.pad_ly = ly;
     });
+    restart = ui->restart_requested();
     if (!finished) {  // the window was closed: stop the machine and wait for it
       machine.stop_flag = true;
       game.join();
@@ -240,6 +243,20 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     audio.update();
     wav.close();
   }
+  return status;
+}
+
+int run_game(int argc, char** argv, void (*register_game)(), const char* title) {
+  bool restart = false;
+  const int status = run_once(argc, argv, register_game, title, restart);
+#ifdef PSPRT_SDL
+  if (restart) {
+    std::fflush(stderr);
+    const int again = ps2rt::sdl3::restart_self(argv);
+    std::fprintf(stderr, "restart failed\n");
+    return again < 0 ? 1 : again;
+  }
+#endif
   return status;
 }
 

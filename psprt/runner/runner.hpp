@@ -28,7 +28,7 @@ namespace psprt {
 //   --no-window               headless even when built with SDL2
 //   --window                  a window even with --frames (the run ends when the frame limit is reached or the window is closed)
 //   --title TEXT              window title (default: `title` of run_game)
-//   --scale N                 window size is N times 480x272 (default 2); F11 or --fullscreen: full screen
+//   --scale N                 window size is N times 480x272 (default: `scale` of settings.toml, else 3); F11 or --fullscreen: full screen
 //   --fullscreen
 //   --wav PATH                write everything the game plays (44.1 kHz stereo, virtual time) as a .wav file
 // Returns the process exit status.
