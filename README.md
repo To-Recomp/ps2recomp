@@ -61,6 +61,7 @@ kernel.run([&](ps2rt::Cpu& c) { ps2rt::call(c, entry); });
 | VIF1 / VU1 | `vif1*.cpp`, `vu1*.cpp` | unpack, MPG/MSCAL, XGKICK, the VU1 micro program interpreter with a pre-decoded pair cache and SSE2 FMAC routines ([ADR 0004](docs/adr/0004-vu1-engine-and-translation.md)) |
 | IPU | `ipu*.cpp` | MPEG-1/2 macroblock decoding, CSC, FIFOs, DMA channels 3 and 4 (the channel 4 registers follow the transfer; it stops on STR=0 and resumes mid-tag) |
 | Front-end | `frontend/` | SDL2 window, game controller and keyboard, sound device (optional, `-DPS2RT_FETCH_SDL=ON` downloads SDL2) |
+| PS1 and PSP window | `sdl3/`, `ps1rt/runner/`, `psprt/runner/` | SDL3 and OpenGL 3.3 window, sound device, controllers, `settings.toml` and the [To-Recomp settings overlay](https://github.com/To-Recomp/overlay) (F1 or the pad's Guide button), shared by both runners (optional: `-DPS2RT_FETCH_SDL3=ON` downloads SDL3, `-DPS2RT_OVERLAY_DIR=` the overlay checkout) |
 
 ## Build and test
 
@@ -115,3 +116,11 @@ With SDL2 the game opens a window and reads the keyboard and a game controller (
 - Function ends are the extent of the reached code, not a proven boundary; five `jr` through a register remain unresolved on the reference executable.
 
 License: GPL v3 (`LICENSE`).
+
+## The PS1 and PSP window (SDL3)
+
+The PlayStation and PSP runners (`ps1rt_runner`, `psprt_runner`) open one SDL3 window with an OpenGL 3.3 context (`sdl3/shell.cpp`), found as an installed SDL3, from `-DPS2RT_SDL3_SOURCE_DIR=` (built static inside the build) or with `-DPS2RT_FETCH_SDL3=ON`; without SDL3 they run headless. The PS2 runner still uses SDL2.
+
+Settings come from `<data>/settings.toml`, the file the launcher and the overlay edit (the data folder is `$RECOMPLAUNCHER_DATA`): `[video] fullscreen, scale (1..6), filter ("nearest" or "linear")`, `[audio] volume (0..1), device`, `[overlay] language`, and the controls `[keys]` / `[pad]` (`up down left right south east west north l1 r1 l2 r2 start select`, names joined by `|`: SDL key names, and `A B X Y LB RB LT RT Start Back L3 R3 D-pad Up ... Left Stick Up ...` for the pad; a console ignores the controls it lacks). A missing file or key is the default; `--scale` and `--fullscreen` win over the file until the player changes that setting in the overlay. The file is read again once a second and after each change the overlay makes: the window size, full screen, filter, volume, sound device and bindings apply while the game runs. F11 toggles full screen, F9 swaps the disc (PS1), Escape quits.
+
+The overlay is on when the runner has a manifest (`$TOREC_MANIFEST`: the game's `recomplauncher.json`, whose `config` and `settings` describe the pages) and was built with the overlay (`-DPS2RT_OVERLAY_DIR=<checkout of To-Recomp/overlay>`, found next to this checkout by default; `-DPS2RT_WITH_OVERLAY=OFF` builds without). Its Dear ImGui and nlohmann/json are downloaded, or taken from `FETCHCONTENT_SOURCE_DIR_IMGUI` and `FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON`. While it is open the game keeps running and sees a controller at rest; Restart starts the program again with the same arguments. `PS2RT_WINDOW_SHOT=DIR` writes the window (overlay included) as `DIR/shot-N.ppm` each time a file `DIR/shot` appears (a test aid). `tests/window_overlay.sh` drives the overlay with a controller made through `/dev/uinput`.

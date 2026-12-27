@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "config": [{ "id": "main", "format": "toml", "file": "{data}/settings.toml" }],
+  "settings": [
+    {
+      "id": "fullscreen", "label": "Full screen", "tab": "Display", "group": "Display", "control": "toggle",
+      "choices": [{ "label": "Off", "set": { "video/fullscreen": "false" } }, { "label": "On", "set": { "video/fullscreen": "true" } }],
+      "defaults": { "video/fullscreen": "false" }
+    },
+    {
+      "id": "scale", "label": "Window size", "tab": "Display", "group": "Display",
+      "slider": { "key": "video/scale", "min": 1, "max": 6, "step": 1, "format": "%d" },
+      "defaults": { "video/scale": "3" }
+    },
+    {
+      "id": "volume", "label": "Master volume", "tab": "Audio", "group": "Volume",
+      "slider": { "key": "audio/volume", "min": 0, "max": 1, "step": 0.05, "format": "%.2f", "percent": true },
+      "defaults": { "audio/volume": "1.0" }
+    },
+    {
+      "id": "gamepad", "label": "Gamepad", "tab": "Controls", "group": "Game controls", "icon": "gamepad",
+      "bindings": {
+        "separator": "|", "max": 2,
+        "actions": [{ "label": "South", "key": "pad/south", "pad": true }, { "label": "East", "key": "pad/east", "pad": true }]
+      },
+      "defaults": { "pad/south": "A", "pad/east": "B" }
+    }
+  ]
+}

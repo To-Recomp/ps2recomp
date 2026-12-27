@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "sdl_frontend.hpp"
 
-// The runner has its own main(): SDL must not rename it to SDL_main (Windows), and SDL_Init must be told main ran.
-#define SDL_MAIN_HANDLED
-#include <SDL.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -19,37 +15,21 @@
 
 #include "psprt/machine.hpp"
 #include "psprt/pcm_queue.hpp"
+#include "shell.hpp"
 
 namespace psprt {
 
 namespace {
-// Keyboard: arrows = d-pad, Z = cross, X = circle, A = square, S = triangle, Q/W = L/R, Enter = start, Right Shift = select.
-struct KeyMap { SDL_Scancode key; u32 bit; };
-const KeyMap kKeys[] = {
-    {SDL_SCANCODE_UP, 0x10},     {SDL_SCANCODE_RIGHT, 0x20}, {SDL_SCANCODE_DOWN, 0x40},   {SDL_SCANCODE_LEFT, 0x80},
-    {SDL_SCANCODE_Z, 0x4000},    {SDL_SCANCODE_X, 0x2000},   {SDL_SCANCODE_A, 0x8000},    {SDL_SCANCODE_S, 0x1000},
-    {SDL_SCANCODE_Q, 0x100},     {SDL_SCANCODE_W, 0x200},    {SDL_SCANCODE_RETURN, 0x8},  {SDL_SCANCODE_RSHIFT, 0x1},
+// The PSP button bit of each action (settings.toml's positional names): south is cross, east circle, west square, north triangle. The PSP has no L2, R2.
+constexpr u32 kBit[ps2rt::sdl3::kActionCount] = {
+    /*up*/ 0x10, /*down*/ 0x40, /*left*/ 0x80, /*right*/ 0x20, /*south*/ 0x4000, /*east*/ 0x2000, /*west*/ 0x8000, /*north*/ 0x1000, /*l1*/ 0x100, /*r1*/ 0x200,
+    /*l2*/ 0, /*r2*/ 0, /*start*/ 0x8, /*select*/ 0x1,
 };
-struct PadMap { SDL_GameControllerButton button; u32 bit; };
-const PadMap kPad[] = {
-    {SDL_CONTROLLER_BUTTON_DPAD_UP, 0x10},   {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 0x20}, {SDL_CONTROLLER_BUTTON_DPAD_DOWN, 0x40},
-    {SDL_CONTROLLER_BUTTON_DPAD_LEFT, 0x80}, {SDL_CONTROLLER_BUTTON_A, 0x4000},        {SDL_CONTROLLER_BUTTON_B, 0x2000},
-    {SDL_CONTROLLER_BUTTON_X, 0x8000},       {SDL_CONTROLLER_BUTTON_Y, 0x1000},        {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, 0x100},
-    {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 0x200}, {SDL_CONTROLLER_BUTTON_START, 0x8},  {SDL_CONTROLLER_BUTTON_BACK, 0x1},
-};
-SDL_GameController* open_pad(int index) {
-  SDL_GameController* pad = SDL_GameControllerOpen(index);
-  if (pad) std::fprintf(stderr, "controller: %s\n", SDL_GameControllerName(pad));
-  return pad;
-}
 }  // namespace
 
 struct SdlFrontend::Impl {
-  SDL_Window* window = nullptr;
-  SDL_Renderer* renderer = nullptr;
-  SDL_Texture* texture = nullptr;
-  SDL_GameController* pad = nullptr;
-  SDL_AudioDeviceID audio = 0;
+  std::unique_ptr<ps2rt::sdl3::Shell> shell;
+  bool audio = false;
   std::mutex mu;  // the picture only: the sound device callback never takes it
   std::vector<u32> frame;
   bool fresh = false;
@@ -65,7 +45,7 @@ struct SdlFrontend::Impl {
   u32 min_fill = ~0u;
   u64 fill_sum = 0, fill_samples = 0;
   u64 last_pace_exit_ns = 0, max_compute_ns = 0, slow_frames = 0, very_slow_frames = 0;  // game thread: time from one pace() to the next, minus the wait
-  u64 max_upload_ns = 0, max_present_ns = 0, slow_presents = 0;  // window thread: how long the display server kept it
+  u64 max_present_ns = 0, slow_presents = 0;  // window thread: how long the display server kept it
   // Which video frames (counted from the start) saw a sound underrun, and the first ones that took longer than a video frame to run.
   std::vector<u64> underrun_frames, slow_frame_list;
   std::vector<u64> slow_per_1000;  // how many frames of each block of 1000 video frames ran longer than a video frame
@@ -75,56 +55,47 @@ constexpr int kDeviceSamples = 1024;  // frames per device callback (23 ms)
 
 static u64 now_ns() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 
-SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen) : impl_(new Impl) {
-  SDL_SetMainReady();
-  if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) != 0) {
-    std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
-    delete impl_;
-    throw std::runtime_error("SDL_Init failed");
-  }
+SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen, bool allow_restart) : impl_(new Impl) {
   Impl& s = *impl_;
-  const int w = 480 * scale, h = 272 * scale;
-  s.window = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, SDL_WINDOW_RESIZABLE | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0));
-  if (!s.window) throw std::runtime_error(std::string("SDL_CreateWindow: ") + SDL_GetError());
-  s.renderer = SDL_CreateRenderer(s.window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-  if (!s.renderer) s.renderer = SDL_CreateRenderer(s.window, -1, SDL_RENDERER_SOFTWARE);
-  if (!s.renderer) throw std::runtime_error(std::string("SDL_CreateRenderer: ") + SDL_GetError());
-  SDL_RenderSetLogicalSize(s.renderer, 480, 272);
-  s.texture = SDL_CreateTexture(s.renderer, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, 480, 272);
+  ps2rt::sdl3::ShellOptions o;
+  o.title = std::move(title);
+  o.width = 480;
+  o.height = 272;
+  o.aspect = 480.0 / 272.0;
+  o.cli_scale = scale;
+  o.cli_fullscreen = fullscreen;
+  o.allow_restart = allow_restart;
   s.frame.assign(480 * 272, 0xff000000u);
-  for (int i = 0; i < SDL_NumJoysticks(); ++i)
-    if (SDL_IsGameController(i) && (s.pad = open_pad(i))) break;
-  SDL_AudioSpec want{};
-  want.freq = 44100;
-  want.format = AUDIO_S16SYS;
-  want.channels = 2;
-  want.samples = kDeviceSamples;
-  want.userdata = impl_;
-  want.callback = [](void* user, Uint8* out, int len) {
-    Impl& im = *static_cast<Impl*>(user);
-    const u64 t = now_ns(), last = im.last_callback_ns.exchange(t, std::memory_order_relaxed);
+  Impl* im = impl_.get();
+  s.shell = std::make_unique<ps2rt::sdl3::Shell>(o, [im](std::int16_t* out, std::uint32_t frames) {
+    Impl& s = *im;
+    const u64 t = now_ns(), last = s.last_callback_ns.exchange(t, std::memory_order_relaxed);
     if (last) {
       const u64 gap = t - last;
-      if (gap > im.max_gap_ns.load(std::memory_order_relaxed)) im.max_gap_ns.store(gap, std::memory_order_relaxed);
-      if (im.callback_period_ns && gap > im.callback_period_ns * 3 / 2) im.late_callbacks.fetch_add(1, std::memory_order_relaxed);
+      if (gap > s.max_gap_ns.load(std::memory_order_relaxed)) s.max_gap_ns.store(gap, std::memory_order_relaxed);
+      if (s.callback_period_ns && gap > s.callback_period_ns * 3 / 2) s.late_callbacks.fetch_add(1, std::memory_order_relaxed);
     }
-    im.callbacks.fetch_add(1, std::memory_order_relaxed);
-    im.queue.pull(reinterpret_cast<s16*>(out), static_cast<u32>(len) / 4);
-  };
-  SDL_AudioSpec got{};
-  s.audio = SDL_OpenAudioDevice(nullptr, 0, &want, &got, 0);
+    s.callbacks.fetch_add(1, std::memory_order_relaxed);
+    s.queue.pull(reinterpret_cast<s16*>(out), frames);
+  });
+  s.audio = s.shell->audio_open();
   if (s.audio) {
-    s.callback_period_ns = static_cast<u64>(got.samples) * 1000000000ull / static_cast<u64>(got.freq ? got.freq : 44100);
+    s.callback_period_ns = static_cast<u64>(kDeviceSamples) * 1000000000ull / 44100;
     s.queue.set_prebuffer(s.pacer.target());
-    SDL_PauseAudioDevice(s.audio, 0);
   }
-  else std::fprintf(stderr, "SDL audio: %s (no sound)\n", SDL_GetError());
+  s.shell->set_stats([im](std::vector<ps2rt::sdl3::StatRow>& rows, bool french) {
+    if (!im->audio) return;
+    rows.push_back({french ? "Silences du son" : "Sound underruns", std::to_string(im->queue.underruns()), -1.0f});
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%.0f ms", im->queue.fill() * 1000.0 / 44100);
+    rows.push_back({french ? "Son en attente" : "Sound queued", buf, -1.0f});
+  });
 }
 
 SdlFrontend::~SdlFrontend() {
   Impl& s = *impl_;
+  s.shell.reset();  // the sound device and the window are closed before the figures below are read
   if (s.audio) {
-    SDL_CloseAudioDevice(s.audio);
     std::fprintf(stderr, "sound: %llu underruns, %.0f ms of silence after the start, %.0f ms dropped\n", static_cast<unsigned long long>(s.queue.underruns()),
                  s.queue.silent_frames() * 1000.0 / 44100, s.queue.dropped_frames() * 1000.0 / 44100);
     std::fprintf(stderr, "sound device: %llu callbacks of %.1f ms, %llu late, longest gap %.1f ms; queue %.0f ms on average, %.0f ms at the lowest, target %.0f ms; %llu frames paced by the device, %llu by the clock\n",
@@ -147,22 +118,19 @@ SdlFrontend::~SdlFrontend() {
         if (s.slow_per_1000[k]) std::fprintf(stderr, " %zuk:%llu", k, static_cast<unsigned long long>(s.slow_per_1000[k]));
       std::fputc('\n', stderr);
     }
-    std::fprintf(stderr, "window: longest texture upload %.1f ms, longest present %.1f ms, %llu presents over 100 ms\n", s.max_upload_ns / 1e6, s.max_present_ns / 1e6,
+    std::fprintf(stderr, "window: longest present %.1f ms (with the texture upload), %llu presents over 100 ms\n", s.max_present_ns / 1e6,
                  static_cast<unsigned long long>(s.slow_presents));
   }
-  if (s.pad) SDL_GameControllerClose(s.pad);
-  if (s.texture) SDL_DestroyTexture(s.texture);
-  if (s.renderer) SDL_DestroyRenderer(s.renderer);
-  if (s.window) SDL_DestroyWindow(s.window);
-  SDL_Quit();
-  delete impl_;
 }
+
+bool SdlFrontend::restart_requested() const { return impl_->shell->restart_requested(); }
 
 void SdlFrontend::publish_frame(const Frame& f) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->frame = f.rgba;
   impl_->frame.resize(480 * 272, 0xff000000u);
   impl_->fresh = true;
+  impl_->shell->note_frame();
 }
 
 void SdlFrontend::queue_audio(const s16* stereo, u32 frames) { impl_->queue.push(stereo, frames); }
@@ -253,64 +221,29 @@ void SdlFrontend::pace() {
 
 void SdlFrontend::run(const std::function<bool()>& stop, const std::function<void(u32 buttons, u8 lx, u8 ly)>& input) {
   Impl& s = *impl_;
-  bool quit = false, upload = false;
   std::vector<u32> shown;
-  while (!quit && !stop()) {
-    SDL_Event e;
-    while (SDL_PollEvent(&e)) {
-      if (e.type == SDL_QUIT) quit = true;
-      if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) quit = true;
-      if (e.type == SDL_CONTROLLERDEVICEADDED && !s.pad) s.pad = open_pad(e.cdevice.which);  // a pad plugged in while the game runs
-      if (e.type == SDL_CONTROLLERDEVICEREMOVED && s.pad && e.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(s.pad))) {
-        SDL_GameControllerClose(s.pad);
-        s.pad = nullptr;
-        for (int i = 0; i < SDL_NumJoysticks() && !s.pad; ++i)
-          if (SDL_IsGameController(i)) s.pad = open_pad(i);
-      }
-      if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_F11 && !e.key.repeat) {
-        const Uint32 f = SDL_GetWindowFlags(s.window);
-        SDL_SetWindowFullscreen(s.window, (f & SDL_WINDOW_FULLSCREEN_DESKTOP) ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
-      }
-    }
+  while (stop() == false) {
+    if (!s.shell->poll()) return;
+    const ps2rt::sdl3::Shell::Pad& p = s.shell->pad();
     u32 buttons = 0;
-    const Uint8* keys = SDL_GetKeyboardState(nullptr);
-    for (const KeyMap& k : kKeys)
-      if (keys[k.key]) buttons |= k.bit;
-    int lx = 128, ly = 128;
-    if (s.pad) {
-      for (const PadMap& p : kPad)
-        if (SDL_GameControllerGetButton(s.pad, p.button)) buttons |= p.bit;
-      const int ax = SDL_GameControllerGetAxis(s.pad, SDL_CONTROLLER_AXIS_LEFTX), ay = SDL_GameControllerGetAxis(s.pad, SDL_CONTROLLER_AXIS_LEFTY);
-      lx = std::clamp((ax >> 8) + 128, 0, 255);
-      ly = std::clamp((ay >> 8) + 128, 0, 255);
-    }
-    input(buttons, static_cast<u8>(lx), static_cast<u8>(ly));
+    for (int a = 0; a < ps2rt::sdl3::kActionCount; ++a)
+      if (p.actions & (1u << a)) buttons |= kBit[a];
+    input(buttons, p.lx, p.ly);
+    bool upload = false;
     {
-      {
-        std::lock_guard<std::mutex> lk(s.mu);  // only the swap under the lock: the upload may wait for the display server
-        if (s.fresh) {
-          std::swap(s.frame, shown);
-          s.fresh = false;
-          upload = true;
-        }
-      }
-      if (upload) {
-        const u64 t = now_ns();
-        SDL_UpdateTexture(s.texture, nullptr, shown.data(), 480 * 4);
-        s.max_upload_ns = std::max(s.max_upload_ns, now_ns() - t);
-        if (prof::g_on) prof::add_external("window: texture upload", now_ns() - t);
-        upload = false;
+      std::lock_guard<std::mutex> lk(s.mu);  // only the swap under the lock: the upload may wait for the display server
+      if (s.fresh) {
+        std::swap(s.frame, shown);
+        s.fresh = false;
+        upload = true;
       }
     }
-    SDL_RenderClear(s.renderer);
-    SDL_RenderCopy(s.renderer, s.texture, nullptr, nullptr);
     const u64 t_present = now_ns();
-    SDL_RenderPresent(s.renderer);
+    s.shell->present(upload ? shown.data() : nullptr, 480, 272);  // the upload and the draw; with V-Sync it waits for the display's refresh
     const u64 present_ns = now_ns() - t_present;
     s.max_present_ns = std::max(s.max_present_ns, present_ns);
     if (prof::g_on) prof::add_external("window: render present", present_ns);
     if (present_ns > 100000000ull) ++s.slow_presents;
-    SDL_Delay(4);
   }
 }
 

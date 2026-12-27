@@ -36,7 +36,7 @@ namespace ps1rt {
 //   --hash-log PATH           one line per frame (picture hash, audio hash of 735 frames, cycles, ra) for comparing two runs
 //   --title TEXT              window title (default: `title` of run_game, else "PlayStation")
 //   --wav PATH                headless: write the sound the game makes (44.1 kHz stereo, 735 frames per video frame) as a .wav file
-//   --scale N                 window size is N times 320x240 (default 3); F11 or --fullscreen: full screen
+//   --scale N                 window size is N times 320x240 (default: `scale` of settings.toml, else 3); F11 or --fullscreen: full screen
 //   --serve PATH:FRAME        (POSIX) at the end of frame FRAME stop and listen on the Unix socket PATH. A client sends the arguments of one run
 //                             (one per line, a blank line ends the request; "--stop" ends the server); the server forks and the child, whose output
 //                             is the connection, continues from the machine as it is (a fork is a snapshot of the memory, every device and the native

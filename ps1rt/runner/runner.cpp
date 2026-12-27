@@ -28,6 +28,7 @@
 #include <atomic>
 #ifdef PS1RT_SDL
 #include "sdl_frontend.hpp"
+#include "shell.hpp"
 #endif
 
 namespace ps1rt {
@@ -44,6 +45,7 @@ struct Options {
   u64 frames = 0, shot_every = 0, shot_from = 0, serve_frame = 0;
   std::string serve_path;  // --serve PATH:FRAME
   int scale = 3;
+  bool scale_given = false;
   bool realtime = false, window = true, fullscreen = false, trace = false, interpret = false;
   u32 cpi = 0;
   std::vector<Press> presses;
@@ -173,7 +175,7 @@ bool parse(int argc, char** argv, Options& o) {
       o.serve_frame = std::strtoull(t.c_str() + c + 1, nullptr, 10);
     }
     else if (a == "--wav" && (v = next())) o.wav = v;
-    else if (a == "--scale" && (v = next())) o.scale = std::max(1, std::atoi(v));
+    else if (a == "--scale" && (v = next())) { o.scale = std::max(1, std::atoi(v)); o.scale_given = true; }
     else if (a == "--fullscreen") o.fullscreen = true;
     else if (a == "--trace") o.trace = true;
     else if (a == "--interpret") o.interpret = true;
@@ -329,12 +331,17 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
 
   // Frame-driven work: input script, screenshots, frame limit, real-time pacing.
   u64 last_frame = 0;
-  std::atomic<bool> quit_requested{false};
+  std::atomic<bool> quit_requested{false}, restart_after{false}, frames_stopped{false};
   const auto start = std::chrono::steady_clock::now();
 #ifdef PS1RT_SDL
   std::unique_ptr<SdlFrontend> window;
   if (o.window) {
-    window = std::make_unique<SdlFrontend>(m, o.title, o.scale, o.fullscreen);
+    try {
+      window = std::make_unique<SdlFrontend>(m, o.title, o.scale_given ? o.scale : 0, o.fullscreen, o.frames == 0);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "no window: %s\n", e.what());
+      return 1;
+    }
     o.realtime = true;
   }
 #endif
@@ -531,6 +538,10 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
       std::fprintf(stderr, "window closed after %llu frames (%.2f s, %.2f frames per second)\n", static_cast<unsigned long long>(f), secs, secs > 0 ? static_cast<double>(f) / secs : 0.0);
       std::fflush(stderr);
+      if (restart_after) {  // Restart in the overlay: the card is written, the main thread starts the program again
+        frames_stopped = true;
+        for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+      }
       std::_Exit(0);
     }
     if (hash_file || !o.wav.empty()) {
@@ -582,10 +593,18 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     });
     window->run(game_done);
     // Window closed: the game thread stops between two frames (flushing the memory card); a game stuck inside a frame is cut off after a second.
+    const bool restart = window->restart_requested();
+    restart_after = restart;
     quit_requested = true;
-    for (int i = 0; i < 200 && !game_done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    for (int i = 0; i < 200 && !game_done && !frames_stopped; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     m.sio.flush();
     std::fflush(stderr);
+    if (restart) {
+      window.reset();  // the window and the sound device are gone before the new program opens its own
+      const int status = ps2rt::sdl3::restart_self(argv);
+      std::fprintf(stderr, "restart failed\n");
+      std::_Exit(status < 0 ? 1 : status);
+    }
     std::_Exit(0);
   }
 #endif
