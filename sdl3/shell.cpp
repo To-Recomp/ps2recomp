@@ -259,6 +259,9 @@ struct Shell::Impl
 
   // ---- start and stop ------------------------------------------------------------------------------------------------------------
   Impl(const ShellOptions& o, AudioFill f) : opt(o), fill(std::move(f)) {
+    // SDL drops the controller's events while it does not consider the window focused, and a window started by the launcher may
+    // not be: the game and the Guide button would then not answer. The SFC and GBA players set the same.
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
       std::fprintf(stderr, "SDL: %s\n", SDL_GetError());
       throw std::runtime_error("SDL_Init failed");
