@@ -26,6 +26,13 @@ jobs:
             clang: true
     steps:
       - uses: actions/checkout@v4
+      # SDL3 (the PS1 and PSP window) is built here and refuses to configure without a window system's headers.
+      - name: SDL3 build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev libxss-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libdecor-0-dev libdrm-dev libgbm-dev libegl1-mesa-dev libgl1-mesa-dev libdbus-1-dev libudev-dev libasound2-dev
       # The settings overlay of the PS1 and PSP windows (the build also works without it).
       - uses: actions/checkout@v4
         with:
