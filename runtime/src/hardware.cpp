@@ -111,10 +111,10 @@ u32 EeHardware::timer_count(unsigned t, u64 now_ns) const {
   return static_cast<u32>((tm.base_count + static_cast<u64>(ticks)) & 0xFFFF);
 }
 
-// Brings the timers' compare and overflow flags up to date and, when `raised` is given, raises the interrupts the timers have enabled.
+// Brings the timers' compare and overflow flags up to date and puts the interrupts the timers have enabled into `raised`.
 // The flags are set whether or not their interrupt is enabled (programs poll OVFF to extend the 16-bit counter); only enabled
-// interrupts wake the kernel at their time, the flags of the others are caught up when the program looks at the timer.
-void EeHardware::timers_advance(u64 now, std::vector<std::pair<int, u32>>* raised, u64& next) {
+// interrupts wake the kernel at their time (`next`), the flags of the others are caught up when the program looks at the timer.
+void EeHardware::timers_advance(u64 now, std::vector<std::pair<int, u32>>& raised, u64& next) {
   for (unsigned t = 0; t < 4; ++t) {
     Timer& tm = timers_[t];
     if (!(tm.mode & 0x80)) continue;
@@ -138,16 +138,31 @@ void EeHardware::timers_advance(u64 now, std::vector<std::pair<int, u32>>* raise
       }
       if (k == k_cmp) {
         tm.mode |= 0x400;  // EQUF
-        if (irq_cmp && raised) raised->push_back({0, 9 + t});
+        if (irq_cmp) raised.push_back({0, 9 + t});
       }
       if (k == k_ovf) {
         tm.mode |= 0x800;  // OVFF
-        if (irq_ovf && raised) raised->push_back({0, 9 + t});
+        if (irq_ovf) raised.push_back({0, 9 + t});
       }
       tm.base_ns = due;
       tm.base_count = (k == k_cmp && (tm.mode & 0x40)) ? 0 : static_cast<u32>((tm.base_count + k) & 0xFFFF);
     }
   }
+}
+
+// What happened up to `now` is settled before the program reads or changes a timer: the events whose time has passed set their flags
+// and raise their interrupts (an interrupt is only held by the INTC, so a handler that is late still gets it). A program that re-arms
+// the compare relative to the counter and then clears EQUF (Tales of the Abyss' timer 0 handler does, 4 clocks ahead) re-bases the
+// counter with that write; an event that fell between the last device tick and the write must not vanish with the old base, or the
+// compare only matches again one turn of the counter later (4.2 s with the HBLANK clock) and the program's tick stops that long.
+void EeHardware::timers_catch_up(u64 now) {
+  std::vector<std::pair<int, u32>> raised;
+  u64 unused = ~0ull;
+  {
+    std::lock_guard<std::mutex> g(mu_);
+    timers_advance(now, raised, unused);
+  }
+  for (const auto& r : raised) kernel_.raise_intc(r.second);
 }
 
 // Raises the timers' compare and overflow interrupts and returns the time of the next one. With ZRET the counter restarts at zero on
@@ -166,7 +181,7 @@ u64 EeHardware::timers_tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
       ++i;
     }
   }
-  timers_advance(now, &raised, next);
+  timers_advance(now, raised, next);
   return next;
 }
 
@@ -184,11 +199,11 @@ u64 EeHardware::read(u32 addr, unsigned bytes) {
   }
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
+    const u64 now = kernel_.now_ns();
+    timers_catch_up(now);
     std::lock_guard<std::mutex> g(mu_);
-    u64 unused = ~0ull;
-    timers_advance(kernel_.now_ns(), nullptr, unused);
     switch ((addr >> 4) & 0xF) {
-      case 0: return timer_count(t, kernel_.now_ns());
+      case 0: return timer_count(t, now);
       case 1: return timers_[t].mode;
       case 2: return timers_[t].comp;
       default: return 0;
@@ -248,6 +263,7 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
   if (addr >= kTimers && addr < kTimers + 0x2000 && (addr & 0xF) == 0) {
     const unsigned t = (addr - kTimers) >> 11;
     const u64 now = kernel_.now_ns();
+    timers_catch_up(now);
     std::lock_guard<std::mutex> g(mu_);
     Timer& tm = timers_[t];
     if (log) std::fprintf(stderr, "[hw] timer %u reg 0x%x = 0x%x\n", t, (addr >> 4) & 0xF, v);

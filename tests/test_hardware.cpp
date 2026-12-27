@@ -243,6 +243,67 @@ void test_path3_mask(bool async) {
   });
 }
 
+// A compare match whose time has passed before the program touches the timer is not lost when the program re-bases the counter: Tales of
+// the Abyss' timer 0 handler sets COMPARE = COUNT + 4 (HBLANK clock) and then writes MODE to clear EQUF, and a handler that is late (the host
+// descheduled the thread) writes after the match. The match keeps its interrupt; without it the compare would only match again one
+// turn of the 16-bit counter later (4.2 s with the HBLANK clock) and the program's 4 ms tick stopped that long.
+void test_timer_compare_survives_mode_write() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  static s32 main_id;
+  FuncEntry fns[] = {{0x100210, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}};
+  register_functions(fns, 1);
+  kernel.run([&](Cpu& c) {
+    main_id = sys(c, 47);
+    constexpr u32 kT0Mode = 0x10000010, kT0Comp = 0x10000020;
+    hw.write(kT0Comp, 4, 4);   // 4 HBLANK clocks, 255 us
+    hw.write(kT0Mode, 4, 0x183);  // CUE, compare interrupt, HBLANK clock
+    clock.advance(1000000);    // 1 ms with no device tick: the match has passed
+    hw.write(kT0Mode, 4, 0x183 | 0x400);  // clears EQUF; the counter is re-based at 15
+    sys(c, 24, 200, 0x100210, 0);
+    sys(c, 50);  // the kernel's devices run while the thread sleeps
+    CHECK_EQ((kernel.intc_stat() >> 9) & 1, 1);
+  });
+}
+
+// The same for a read: looking at the counter must not consume a match whose interrupt is enabled.
+void test_timer_compare_survives_count_read() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  static s32 main_id;
+  FuncEntry fns[] = {{0x100220, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}};
+  register_functions(fns, 1);
+  kernel.run([&](Cpu& c) {
+    main_id = sys(c, 47);
+    constexpr u32 kT0Count = 0x10000000, kT0Mode = 0x10000010, kT0Comp = 0x10000020;
+    hw.write(kT0Comp, 4, 0x4000);  // one match, far from the next turn of the counter
+    hw.write(kT0Mode, 4, 0x183);
+    clock.advance(1100000000);  // 0x4000 HBLANK clocks are 1.04 s: the match has passed with no device tick in between
+    (void)hw.read(kT0Count, 4);
+    sys(c, 24, 200, 0x100220, 0);
+    sys(c, 50);
+    CHECK_EQ((kernel.intc_stat() >> 9) & 1, 1);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -252,6 +313,8 @@ int main() {
   test_path3_mask(false);
   test_path3_mask(true);
   test_spr_dma_does_not_wait_for_gs();
+  test_timer_compare_survives_mode_write();
+  test_timer_compare_survives_count_read();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
