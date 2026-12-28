@@ -1731,12 +1731,14 @@ const NameEntry kNames[] = {
 }  // namespace
 
 const HleEntry* hle_find_sif(const std::string& lib, u32 ordinal);  // iopcpu_sif.cpp
+const HleEntry* hle_find_fs(const std::string& lib, u32 ordinal);   // iopcpu_fs.cpp
 
 const HleEntry* hle_find(const std::string& lib, u32 ordinal) {
   for (const HleEntry& e : kTable) {
     if (e.ordinal == ordinal && lib == e.lib) return &e;
   }
-  return hle_find_sif(lib, ordinal);
+  if (const HleEntry* e = hle_find_sif(lib, ordinal)) return e;
+  return hle_find_fs(lib, ordinal);
 }
 
 const char* hle_name(const std::string& lib, u32 ordinal) {
