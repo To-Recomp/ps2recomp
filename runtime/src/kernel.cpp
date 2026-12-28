@@ -407,8 +407,13 @@ void Kernel::run_handler(Cpu& base, const Pending& p) {
   struct Charge {  // the handler's own instructions take guest time too
     Kernel* k;
     Cpu& h;
-    ~Charge() { k->charge(static_cast<u64>((1 << 30) - h.budget)); }
-  } charge{this, h};
+    int* saved;  // device reads spend the budget of what runs: the handler's, not the interrupted thread's (which nothing checks until the handler ends)
+    ~Charge() {
+      running_budget = saved;
+      k->charge(static_cast<u64>((1 << 30) - h.budget));
+    }
+  } charge{this, h, running_budget};
+  running_budget = &h.budget;
   call(h, p.func);
 }
 
