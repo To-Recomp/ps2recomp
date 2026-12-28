@@ -86,7 +86,7 @@ game_run <executable.elf> --iso GAME.ISO [--headless] [--wav FILE] [--memcard FI
          [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO]
          [--hash-at SECONDS] [--stop-at SECONDS] [--realtime] [--gs-sync] [--ns-per-poll NS]
          [--gs software|gl|auto] [--vu-sync] [--vu-engine jit|fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE]
-         [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png]
+         [--dump-mem SECONDS ADDR BYTES FILE] [--dump-iop SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png]
          [--trace] [--trace-depth N] [--trace-first N] [--watch ADDR] [--watch-mem ADDR] [--profile] [--profile-thread N] [--speed]
          [--iop-log] [--iop-cpu-log] [--sys-log] [--hw-log] [--peek ADDR WORDS]
 ```

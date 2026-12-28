@@ -254,7 +254,10 @@ void Iop::handle_command(const u8* pkt, u32 size) {
       }
       break;
     case kCidSetSreg:  // sceSifSetSreg on the EE: register and value follow the header
-      if (size >= 24 && rd32(pkt, 16) < 32) sregs_[rd32(pkt, 16)] = rd32(pkt, 20);
+      if (size >= 24 && rd32(pkt, 16) < 32) {
+        sregs_[rd32(pkt, 16)] = rd32(pkt, 20);
+        log("EE sceSifSetSreg(%u) = 0x%x", rd32(pkt, 16), rd32(pkt, 20));
+      }
       break;
     case kCidResetCmd:
       reset(pkt);
