@@ -686,17 +686,23 @@ bool IopRuntime::is_kernel_library(const std::string& lib) const {
 }
 
 bool IopRuntime::load_module(const u8* elf, std::size_t size, const std::string& label, const std::vector<u8>& args, LoadDone done, std::string& err) {
+  const s32 id = load_module_image(elf, size, err);
+  if (id < 0) return false;
+  return start_module(static_cast<u32>(id), label, args, std::move(done));
+}
+
+s32 IopRuntime::load_module_image(const u8* elf, std::size_t size, std::string& err) {
   IrxInfo info;
-  if (!irx_parse(elf, size, info, err)) return false;
+  if (!irx_parse(elf, size, info, err)) return -1;
   const u32 base = sysmem_alloc(info.mem_size);
   if (!base) {
     err = "out of IOP memory";
-    return false;
+    return -1;
   }
   u8* img = mem(base, info.mem_size);
   if (!img) {
     err = "bad image address";
-    return false;
+    return -1;
   }
   std::string rerr;
   if (!irx_relocate(elf, info, base, img, rerr)) std::fprintf(stderr, "[iopcpu] %s: %s\n", info.name.c_str(), rerr.c_str());
@@ -711,6 +717,16 @@ bool IopRuntime::load_module(const u8* elf, std::size_t size, const std::string&
   m.gp = base + info.gp;
   modules_.push_back(m);
   setup_vblank();
+  return static_cast<s32>(m.id);
+}
+
+bool IopRuntime::start_module(u32 module_id, const std::string& label, const std::vector<u8>& args, LoadDone done) {
+  const ModuleInfo* found = nullptr;
+  for (const ModuleInfo& mi : modules_) {
+    if (mi.id == module_id) found = &mi;
+  }
+  if (!found) return false;
+  const ModuleInfo m = *found;
 
   // argv: the module's path first, then the strings the EE sent
   std::vector<std::string> argv{label};
@@ -742,7 +758,7 @@ bool IopRuntime::load_module(const u8* elf, std::size_t size, const std::string&
 
   Thread t;
   t.id = next_id_++;
-  t.name = "start:" + info.name;
+  t.name = "start:" + m.name;
   t.entry = m.entry;
   t.gp = m.gp;
   t.attr = 0x02000000;

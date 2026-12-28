@@ -99,6 +99,10 @@ public:
   bool load_module(const u8* elf, std::size_t size, const std::string& label, const std::vector<u8>& args, LoadDone done, std::string& err);
   // Modules whose services the native IOP layer already provides: they are not run (loadcore, padman, mcman, ...).
   static bool is_stock_module(const std::string& name);
+  // The two halves of load_module: the image is placed, relocated and linked (the module id, or -1 with `err`), then its start function
+  // runs on a thread of its own; `done` is called when that has returned.
+  s32 load_module_image(const u8* elf, std::size_t size, std::string& err);
+  bool start_module(u32 module_id, const std::string& label, const std::vector<u8>& args, LoadDone done);
 
   // ---- time ----
   // Runs the IOP for `ns` nanoseconds of emulated time (threads, timers, interrupts, SPU2 DMA).
@@ -144,7 +148,7 @@ public:
 
   // ---- kernel state, used by the library implementations (iopcpu_libs.cpp, iopcpu_sif.cpp) ----
   enum class TState { Dormant, Ready, Running, Wait, Suspend, WaitSuspend };
-  enum WaitType : int { kWaitNone = 0, kWaitSleep = 1, kWaitDelay = 2, kWaitSema = 3, kWaitEvf = 4, kWaitMbx = 5, kWaitVblank = 8 };
+  enum WaitType : int { kWaitNone = 0, kWaitSleep = 1, kWaitDelay = 2, kWaitSema = 3, kWaitEvf = 4, kWaitMbx = 5, kWaitVblank = 8, kWaitModule = 9 };
   struct Cont {  // work to resume when a guest function called on behalf of the kernel returns
     enum Kind { RpcLoop, ExecRequest } kind = RpcLoop;
     u32 saved_ra = 0, saved_gp = 0, qd = 0, sd = 0;

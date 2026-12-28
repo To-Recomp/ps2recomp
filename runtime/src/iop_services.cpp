@@ -166,7 +166,7 @@ void loadfile(Iop& iop, RpcCall& c) {
     case 3:    // read one
     case 10:   // search a module by address
     case 255:  // initialisation: the module's version, as four characters (the library compares it with the one it was built for)
-      out32(c, 0, 0x30303033);  // "3000"
+      out32(c, 0, iop.library_version());
       break;
     default:
       out32(c, 0, 0);
@@ -192,7 +192,7 @@ void iopheap(Iop& iop, RpcCall& c) {
       out32(c, 0, iop.free_memory());
       break;
     case 255:
-      out32(c, 0, 0x30303033);  // "3000"
+      out32(c, 0, iop.library_version());
       break;
     default:
       out32(c, 0, 0);
@@ -221,7 +221,7 @@ public:
     }
     if (c.fno == 255) {  // initialisation: the EE table that receives the completion records, then the version as four characters
       reply_base_ = arg32(c, 0);
-      out32(c, 0, 0x30303033);  // "3000"
+      out32(c, 0, iop.library_version());
       return;
     }
     // Every request starts with the semaphore the caller waits on and the address of its result word, and ends with the
