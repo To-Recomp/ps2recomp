@@ -528,6 +528,38 @@ void test_iop_heap() {
   CHECK(iop.alloc(total) == 0);  // more than what is left
 }
 
+// The IOP's library version (the answer of the loadfile/iopheap/fileio initialisation calls) follows the image the program reboots it with.
+void test_library_version() {
+  Env e;
+  CHECK(e.iop->library_version() == 0x30303033);  // "3000" before any reboot
+  e.kernel->run([&e](Cpu& c) {
+    g_main = sys(c, 47);
+    sys(c, 18, 5, 0x100100, 0, 0);
+    sys(c, 22, 5);
+    send_cmd(c, 0x80000002, {kPktBuf});
+    send_cmd(c, 0x80000002, {}, 0, 0, 0, 1);
+    wait_for_packet(c);
+    auto reboot = [&](const std::string& arg) {
+      std::vector<u32> words = {static_cast<u32>(arg.size()), 0};
+      std::string padded = arg;
+      padded.resize((arg.size() + 4) & ~3u);
+      for (std::size_t i = 0; i < padded.size(); i += 4) {
+        u32 w;
+        std::memcpy(&w, padded.data() + i, 4);
+        words.push_back(w);
+      }
+      send_cmd(c, 0x80000003, words);
+    };
+    reboot("rom0:UDNL cdrom0:\\VIRX\\IOPRP255.IMG;1");
+    CHECK(e.iop->library_version() == 0x30353532);  // "2550"
+    reboot("rom0:UDNL cdrom0:\\IOPRP300.IMG;1");
+    CHECK(e.iop->library_version() == 0x30303033);  // "3000"
+    reboot("rom0:UDNL cdrom0:\\IOPRP243.IMG;1");
+    reboot("rom0:UDNL rom0:EELOADCNF");
+    CHECK(e.iop->library_version() == 0x30303033);  // no image: back to the default
+  });
+}
+
 int main() {
   test_iop_heap();
   test_sif_protocol();
@@ -536,6 +568,7 @@ int main() {
   test_disc_cvm();
   test_fileio();
   test_cd_read();
+  test_library_version();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

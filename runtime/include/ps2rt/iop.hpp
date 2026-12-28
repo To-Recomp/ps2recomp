@@ -80,6 +80,9 @@ public:
   Memory& ee() { return ee_; }
   Disc* disc() { return disc_; }
   u8* ram(u32 addr, u32 len);  // host pointer into IOP RAM; nullptr when out of range
+  // The answer of the loadfile, iopheap and fileio initialisation calls: the SDK release the IOP was built with, as four characters ("3000").
+  // A reboot with an image named IOPRPxyz.IMG (Sony names it after the release x.y.z) makes it "xyz0".
+  u32 library_version() const { return library_version_; }
   u32& sreg(unsigned i) { return sregs_[i & 31]; }  // software register of sceSifSetSreg/GetSreg
   u32 alloc(u32 size);         // IOP heap, 0 when exhausted
   u32 free_memory() const;     // bytes left in the IOP heap
@@ -156,6 +159,7 @@ private:
   u32 heap_next_ = 0;
   u32 regs_[5] = {};      // SIF registers 1..4 (main address, sub address, EE-to-IOP flags, IOP-to-EE flags)
   u32 sysregs_[32] = {};  // software registers with bit 31 set in their number
+  u32 library_version_ = 0x30303033;  // "3000"
   u32 sregs_[32] = {};    // sceSifSetSreg/GetSreg: the registers the EE and the IOP's modules share (the EE sets them with a command packet)
   u32 ee_cmdbuf_ = 0;     // where the EE wants IOP command packets
   u32 dma_id_ = 0;
