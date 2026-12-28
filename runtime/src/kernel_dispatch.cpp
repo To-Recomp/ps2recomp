@@ -106,7 +106,14 @@ void Kernel::dispatch(Cpu& c, int nr) {
     case 39: dispatch_disabled_ = true; ret(0); return;
     case 40: dispatch_disabled_ = false; ret(0); return;
     case 41: case 42: ret(change_priority(lk, static_cast<s32>(arg(0)), static_cast<s32>(arg(1)), irq)); return;
-    case 43: case 44: ret(rotate_queue(lk, static_cast<s32>(arg(0)), irq)); return;
+    case 43: case 44: {
+      const s32 r = rotate_queue(lk, static_cast<s32>(arg(0)), irq);
+      ret(r);
+      // A thread that yields while no other thread is ready (an idle loop: `RotateThreadReadyQueue` in a loop) changes nothing: the
+      // rest of its time slice passes at once instead of a million system calls per second of guest time.
+      if (!irq && r == ke::kOk && !dispatch_disabled_ && !pick_ready()) c.budget = 0;
+      return;
+    }
     case 45: case 46: ret(release_wait(lk, static_cast<s32>(arg(0)), irq)); return;
     case 47: ret(self().id); return;  // GetThreadId
     case 48: case 49: ret(refer_thread(static_cast<s32>(arg(0)), arg(1))); return;
