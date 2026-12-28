@@ -749,6 +749,7 @@ int main(int argc, char** argv) {
     // Speed: guest frames and guest seconds per wall second (ps2rt/speed.hpp). The window adds the pictures it shows.
     const auto wall0 = std::chrono::steady_clock::now();
     const std::atomic<std::uint64_t>* presented = nullptr;
+    std::atomic<std::uint64_t> gs_pictures{0};  // without a window: sampled GS updates (see below)
     const auto speed_sample = [&]() {
       ps2rt::SpeedMeter::Sample s;
       s.wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall0).count();
@@ -869,6 +870,21 @@ int main(int argc, char** argv) {
 
     Helpers helpers;
     if (speed_log) {
+      if (!presented) {
+        // No window: a picture is a sample (60 Hz) in which the GS was written since the last one, so a run that stops drawing shows 0.0 pictures per second like a window would.
+        presented = &gs_pictures;
+        helpers.threads.emplace_back([&] {
+          std::uint64_t seen = gs.generation();
+          while (!helpers.finished) {
+            helpers.sleep_unless_finished(1.0 / 60);
+            const std::uint64_t now = gs.generation();
+            if (now != seen) {
+              seen = now;
+              gs_pictures.fetch_add(1, std::memory_order_relaxed);
+            }
+          }
+        });
+      }
       helpers.threads.emplace_back([&] {
         ps2rt::SpeedMeter meter;
         std::map<std::string, double> cpu_before;

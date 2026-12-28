@@ -16,7 +16,7 @@ public:
     double wall_s = 0;       // host seconds since the run began
     double guest_s = 0;      // the machine's clock
     std::uint64_t vblanks = 0;    // guest frames so far
-    std::uint64_t presented = 0;  // pictures shown by the window so far
+    std::uint64_t presented = 0;  // pictures shown by the window so far (headless: samples in which the GS was written)
   };
 
   // Rates between two samples.
