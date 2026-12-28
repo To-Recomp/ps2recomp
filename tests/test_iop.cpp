@@ -10,6 +10,7 @@
 
 #include "ps2rt/disc.hpp"
 #include "ps2rt/iop.hpp"
+#include "ps2rt/iop_runtime.hpp"
 
 using namespace ps2rt;
 
@@ -528,6 +529,78 @@ void test_iop_heap() {
   CHECK(iop.alloc(total) == 0);  // more than what is left
 }
 
+// The IOP's library version (the answer of the loadfile/iopheap/fileio initialisation calls) follows the image the program reboots it with.
+void test_library_version() {
+  Env e;
+  CHECK(e.iop->library_version() == 0x30303033);  // "3000" before any reboot
+  e.kernel->run([&e](Cpu& c) {
+    g_main = sys(c, 47);
+    sys(c, 18, 5, 0x100100, 0, 0);
+    sys(c, 22, 5);
+    send_cmd(c, 0x80000002, {kPktBuf});
+    send_cmd(c, 0x80000002, {}, 0, 0, 0, 1);
+    wait_for_packet(c);
+    auto reboot = [&](const std::string& arg) {
+      std::vector<u32> words = {static_cast<u32>(arg.size()), 0};
+      std::string padded = arg;
+      padded.resize((arg.size() + 4) & ~3u);
+      for (std::size_t i = 0; i < padded.size(); i += 4) {
+        u32 w;
+        std::memcpy(&w, padded.data() + i, 4);
+        words.push_back(w);
+      }
+      send_cmd(c, 0x80000003, words);
+    };
+    reboot("rom0:UDNL cdrom0:\\VIRX\\IOPRP255.IMG;1");
+    CHECK(e.iop->library_version() == 0x30353532);  // "2550"
+    reboot("rom0:UDNL cdrom0:\\IOPRP300.IMG;1");
+    CHECK(e.iop->library_version() == 0x30303033);  // "3000"
+    reboot("rom0:UDNL cdrom0:\\IOPRP243.IMG;1");
+    reboot("rom0:UDNL rom0:EELOADCNF");
+    CHECK(e.iop->library_version() == 0x30303033);  // no image: back to the default
+  });
+}
+
+// The drive's functions as an IOP module's own file system calls them (cdvdman): a file looked up by path, sectors read into IOP memory.
+void test_cdvdman_hle() {
+  const std::vector<unsigned char> img = make_test_disc();
+  const char* path = "ps2rt_test_cdvdman.iso";
+  {
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
+  }
+  Disc d;
+  CHECK(d.open(path));
+  Memory m;
+  Iop iop(m, &d);
+  IopRuntime rt(iop);
+  auto call = [&](const char* lib, u32 ordinal, u32 a0, u32 a1 = 0, u32 a2 = 0, u32 a3 = 0) {
+    const HleEntry* e = hle_find(lib, ordinal);
+    CHECK(e != nullptr);
+    if (!e) return 0u;
+    rt.cpu().r[4] = a0;
+    rt.cpu().r[5] = a1;
+    rt.cpu().r[6] = a2;
+    rt.cpu().r[7] = a3;
+    HleCall c{rt, rt.cpu()};
+    e->fn(c);
+    return c.ret;
+  };
+  const u32 name = 0x1000, file = 0x1100, buf = 0x4000;
+  std::memcpy(rt.mem(name, 16), "\\DATA\\A.BIN;1", 14);
+  CHECK(call("cdvdman", 10, file, name) == 1);                    // sceCdSearchFile
+  CHECK(rt.cpu().load32(file) == 24 && rt.cpu().load32(file + 4) == 10);
+  CHECK(std::memcmp(rt.mem(file + 8, 8), "A.BIN;1", 8) == 0);  // the name as the disc has it, version included
+  std::memcpy(rt.mem(name, 16), "\\NOPE.BIN;1", 12);
+  CHECK(call("cdvdman", 10, file, name) == 0);
+  CHECK(call("cdvdman", 6, 22, 2, buf, 0) == 1);                  // sceCdRead: two sectors of README.TXT
+  CHECK(std::memcmp(rt.mem(buf, 5), "hello", 5) == 0);
+  CHECK(call("cdvdman", 11, 0) == 0);                             // sceCdSync: nothing running
+  CHECK(call("cdvdman", 13, 0) == 2);                             // sceCdDiskReady: SCECdComplete
+  CHECK(call("cdvdman", 6, 22, 0, buf, 0) == 0);                  // no sectors: refused
+  std::remove(path);
+}
+
 int main() {
   test_iop_heap();
   test_sif_protocol();
@@ -536,6 +609,8 @@ int main() {
   test_disc_cvm();
   test_fileio();
   test_cd_read();
+  test_library_version();
+  test_cdvdman_hle();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

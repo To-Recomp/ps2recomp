@@ -166,7 +166,7 @@ void loadfile(Iop& iop, RpcCall& c) {
     case 3:    // read one
     case 10:   // search a module by address
     case 255:  // initialisation: the module's version, as four characters (the library compares it with the one it was built for)
-      out32(c, 0, 0x30303033);  // "3000"
+      out32(c, 0, iop.library_version());
       break;
     default:
       out32(c, 0, 0);
@@ -192,7 +192,7 @@ void iopheap(Iop& iop, RpcCall& c) {
       out32(c, 0, iop.free_memory());
       break;
     case 255:
-      out32(c, 0, 0x30303033);  // "3000"
+      out32(c, 0, iop.library_version());
       break;
     default:
       out32(c, 0, 0);
@@ -221,7 +221,7 @@ public:
     }
     if (c.fno == 255) {  // initialisation: the EE table that receives the completion records, then the version as four characters
       reply_base_ = arg32(c, 0);
-      out32(c, 0, 0x30303033);  // "3000"
+      out32(c, 0, iop.library_version());
       return;
     }
     // Every request starts with the semaphore the caller waits on and the address of its result word, and ends with the
@@ -692,6 +692,13 @@ void install_default_services(Iop& iop) {
   iop.add_service(0x8000059c, cd_diskready);
   iop.add_service(0x80000400, mcserv);
   iop.add_service(0x80000900, mtapman);
+  // mtapman of the SDK 2.4 registers one server per call, 0x80000901 (open), 0x80000902 (close), 0x80000903 (connection), 0x80000904 (change
+  // slot), 0x80000905 (version): the id says what 0x80000900's function number would.
+  iop.add_service(0x80000901, [](Iop& i, RpcCall& c) { c.fno = 1; mtapman(i, c); });
+  iop.add_service(0x80000902, [](Iop& i, RpcCall& c) { c.fno = 2; mtapman(i, c); });
+  iop.add_service(0x80000903, [](Iop& i, RpcCall& c) { c.fno = 3; mtapman(i, c); });
+  iop.add_service(0x80000904, [](Iop& i, RpcCall& c) { c.fno = 4; mtapman(i, c); });
+  iop.add_service(0x80000905, [](Iop& i, RpcCall& c) { c.fno = 5; mtapman(i, c); });
   install_pad_services(iop);
 }
 
