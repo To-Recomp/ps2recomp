@@ -692,6 +692,13 @@ void install_default_services(Iop& iop) {
   iop.add_service(0x8000059c, cd_diskready);
   iop.add_service(0x80000400, mcserv);
   iop.add_service(0x80000900, mtapman);
+  // mtapman of the SDK 2.4 registers one server per call, 0x80000901 (open), 0x80000902 (close), 0x80000903 (connection), 0x80000904 (change
+  // slot), 0x80000905 (version): the id says what 0x80000900's function number would.
+  iop.add_service(0x80000901, [](Iop& i, RpcCall& c) { c.fno = 1; mtapman(i, c); });
+  iop.add_service(0x80000902, [](Iop& i, RpcCall& c) { c.fno = 2; mtapman(i, c); });
+  iop.add_service(0x80000903, [](Iop& i, RpcCall& c) { c.fno = 3; mtapman(i, c); });
+  iop.add_service(0x80000904, [](Iop& i, RpcCall& c) { c.fno = 4; mtapman(i, c); });
+  iop.add_service(0x80000905, [](Iop& i, RpcCall& c) { c.fno = 5; mtapman(i, c); });
   install_pad_services(iop);
 }
 
