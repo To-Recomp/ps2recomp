@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // ps2-gen: turns a PlayStation 2 executable into C++ that runs on the ps2rt library.
-//   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--store-pc] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]...
+//   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--store-pc] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]... [--entry ADDRESS]...
 //   ps2-gen - <out-dir> --iso GAME.ISO --config GAME.cfg
 // reads the executable and the overlays named in the config (lines `exe NAME` and `overlay NAME PATH`, `|` enters a CVM archive,
 // `#` starts a comment) from the player's disc image; the executable is also written to <out-dir>/NAME for the runner.
+// Two more config lines: `patch exe ADDRESS WORD`, and `entry ADDRESS` (same as --entry): a function of the executable that nothing
+// calls and no prologue gives away, such as an interrupt handler registered by address.
 // An overlay is a code image the program loads at run time (see ps2rt::register_overlay). A file that starts with the "MWo3" header
 // (Metrowerks-style overlays: load address at offset 8, code from offset 0x80) needs no address.
 #include <cstdio>
@@ -36,7 +38,7 @@ std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
 int main(int argc, char** argv) {
   try {
     if (argc < 3) {
-      std::fputs("usage: ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--store-pc] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]...\n", stderr);
+      std::fputs("usage: ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--store-pc] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]... [--entry ADDRESS]...\n", stderr);
       return 2;
     }
     GenOptions opt;
@@ -48,6 +50,13 @@ int main(int argc, char** argv) {
       std::uint32_t addr = 0, word = 0;
     };
     std::vector<Patch> patches;
+    std::vector<std::uint32_t> entries;  // function entries the analysis cannot find (handlers registered by address)
+    auto add_entry = [&entries](const std::string& addr) {
+      char* end = nullptr;
+      const unsigned long v = std::strtoul(addr.c_str(), &end, 0);
+      if (addr.empty() || *end != 0 || (v & 3) != 0 || v > 0xffffffffu) throw Error("bad entry address: " + addr);
+      entries.push_back(static_cast<std::uint32_t>(v));
+    };
     auto add_patch = [&patches](const std::string& target, const std::string& addr, const std::string& word) {
       if (target.empty() || addr.empty() || word.empty()) throw Error("a patch needs a target, an address and a word");
       Patch p;
@@ -70,6 +79,7 @@ int main(int argc, char** argv) {
         if (eq == std::string::npos || colon == std::string::npos) throw Error("--patch expects NAME=ADDRESS:WORD: " + arg);
         add_patch(arg.substr(0, eq), arg.substr(eq + 1, colon - eq - 1), arg.substr(colon + 1));
       }
+      else if (a == "--entry" && i + 1 < argc) add_entry(argv[++i]);
       else if (a == "--iso" && i + 1 < argc) iso_path = argv[++i];
       else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
       else {
@@ -103,6 +113,10 @@ int main(int argc, char** argv) {
           std::string target, addr, word;
           ls >> target >> addr >> word;
           add_patch(target, addr, word);
+        } else if (kind == "entry") {
+          std::string addr;
+          ls >> addr;
+          add_entry(addr);
         } else if (kind == "overlay") {
           OverlaySource o;
           ls >> o.name >> o.disc_path;
@@ -130,6 +144,7 @@ int main(int argc, char** argv) {
     std::vector<GenFile> files;
     GenStats st;
     AnalysisOptions exe_options;  // what the overlays call in the executable, which the executable's own code may never call
+    exe_options.extra_entries = entries;
     for (const std::string& arg : overlay_args) {
       const std::size_t eq = arg.find('=');
       if (eq == std::string::npos || eq == 0) throw Error("--overlay expects NAME=FILE[@ADDRESS]: " + arg);

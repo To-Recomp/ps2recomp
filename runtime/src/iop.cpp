@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <cstdarg>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -284,6 +285,12 @@ void Iop::reset(const u8* pkt) {
   const u32 len = std::min<u32>(rd32(pkt, 16), 79);
   std::string arg(reinterpret_cast<const char*>(pkt + 24), len);
   log("IOP reset: \"%s\"", arg.c_str());
+  library_version_ = 0x30303033;
+  if (const std::size_t at = arg.find("IOPRP"); at != std::string::npos && at + 8 <= arg.size() && std::isdigit(static_cast<unsigned char>(arg[at + 5])) &&
+                                                  std::isdigit(static_cast<unsigned char>(arg[at + 6])) && std::isdigit(static_cast<unsigned char>(arg[at + 7]))) {
+    library_version_ = static_cast<u32>(static_cast<unsigned char>(arg[at + 5])) | static_cast<u32>(static_cast<unsigned char>(arg[at + 6])) << 8 |
+                       static_cast<u32>(static_cast<unsigned char>(arg[at + 7])) << 16 | static_cast<u32>('0') << 24;
+  }
   ee_cmdbuf_ = 0;
   out_.clear();
   events_.clear();
