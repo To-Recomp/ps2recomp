@@ -3,6 +3,7 @@
 #include <string>
 
 #include "ps1rt/device.hpp"
+#include "ps1rt/state.hpp"
 
 namespace ps1rt {
 
@@ -19,6 +20,7 @@ public:
   u32 read(u32 offset, unsigned size) override;
   void write(u32 offset, unsigned size, u32 value) override;
   void tick(u64 now) override;
+  void sync(Ar& ar);  // save state: the registers, the memory and the progress of whatever the device is doing
 
   // Input from the front-end. `buttons` is the hardware word, active low (bit 0 select, 1 L3, 2 R3, 3 start, 4 up, 5 right, 6 down, 7 left,
   // 8 L2, 9 R2, 10 L1, 11 R1, 12 triangle, 13 circle, 14 cross, 15 square) with 1 = released; sticks are 0..255 centred on 128.

@@ -46,6 +46,11 @@ struct Cpu {
   u32 ovl_lo = 0, ovl_len = 0;
   bool ovl_dirty = true;
 
+  // Where the program is when service() is called from a block entry (the generated code and the interpreter both say so): the address of the block
+  // whose time was just charged, and a load still in flight into register `pend_reg` (0: none) with its value. A save state resumes there. 0 =
+  // unknown (code generated before the address was reported).
+  u32 pc = 0, pend_reg = 0, pend_val = 0;
+
   static constexpr u32 kSrIsolateCache = 1u << 16;  // SR.IsC: stores go to the (absent) cache, not memory
   u32& sr() { return cop0[12]; }
   u32& cause() { return cop0[13]; }
@@ -119,7 +124,29 @@ PS1RT_STORE(wr32, u32, 4)
 void service(Cpu& c);  // ticks the devices, delivers pending interrupts; defined by the Machine
 inline void tick(Cpu& c, u32 instructions) {
   c.cycles += static_cast<u64>(instructions) * c.cycles_per_instruction;
-  if (c.cycles >= c.next_event) service(c);
+  if (c.cycles >= c.next_event) {
+    c.pc = 0;
+    service(c);
+  }
+}
+// The block at `pc`, nothing in flight / the load of `pend_reg` (value `pend_val`) still to land. Same time, same events; the address is only
+// remembered for the (rare) moments the devices are serviced.
+inline void tick(Cpu& c, u32 instructions, u32 pc) {
+  c.cycles += static_cast<u64>(instructions) * c.cycles_per_instruction;
+  if (c.cycles >= c.next_event) {
+    c.pc = pc;
+    c.pend_reg = 0;
+    service(c);
+  }
+}
+inline void tick(Cpu& c, u32 instructions, u32 pc, u32 pend_reg, u32 pend_val) {
+  c.cycles += static_cast<u64>(instructions) * c.cycles_per_instruction;
+  if (c.cycles >= c.next_event) {
+    c.pc = pc;
+    c.pend_reg = pend_reg;
+    c.pend_val = pend_val;
+    service(c);
+  }
 }
 
 // ---- Calls -------------------------------------------------------------------------------------------------------------------------

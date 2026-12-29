@@ -367,7 +367,12 @@ private:
   }
 
   // The tick of the block that starts at `pc` (nothing when the instruction is in the middle of a block that is already charged).
-  std::string charge(std::uint32_t pc, bool fresh) const { return fresh ? fmt("tick(c, %u); ", block_len(*r_, pc)) : std::string(); }
+  // `y`: the register of a load still in flight (its value is in `ld_`), which a save state must carry across the block entry.
+  std::string tick_text(std::uint32_t pc, unsigned y) const {
+    if (y) return fmt("tick(c, %u, %s, %u, ld_); ", block_len(*r_, pc), addr(pc).c_str(), y);
+    return fmt("tick(c, %u, %s); ", block_len(*r_, pc), addr(pc).c_str());
+  }
+  std::string charge(std::uint32_t pc, bool fresh, unsigned y = 0) const { return fresh ? tick_text(pc, y) : std::string(); }
 
   // The instruction at `pc` as the one executed while the load of `y` is in flight, followed (until the load has retired) by the
   // instructions after it; ends with a jump to the label of the first instruction that runs with nothing pending.
@@ -380,7 +385,7 @@ private:
     if (!i.has_delay_slot()) {
       const Stmt s = plain(i, y);
       // straight-line code always ends (the address only grows): only branches count towards the depth that bounds the copying
-      return charge(pc, fresh) + s.text + " " + continue_to(pc + 4, s.out, depth, false);
+      return charge(pc, fresh, y) + s.text + " " + continue_to(pc + 4, s.out, depth, false);
     }
     const auto sit = r_->insns.find(pc + 4);
     if (sit == r_->insns.end() || !sit->second.valid() || sit->second.has_delay_slot())
@@ -388,7 +393,7 @@ private:
     count(sit->second);
     std::string text;
     const unsigned carry = control(text, i, sit->second, y, depth + 1);
-    text = charge(pc, fresh) + text;
+    text = charge(pc, fresh, y) + text;
     if (!flow_falls_through(i)) return text;
     return text + " " + continue_to(pc + 8, carry, depth + 1, true);
   }
@@ -490,10 +495,10 @@ private:
       if (labels_.count(pc)) {
         if (falls_in && !fresh) body += "  goto " + body_label(pc) + ";\n";  // the block this instruction is in is charged already
         body += label(pc) + ":;\n" + (trace_blocks ? fmt("  trace_block(c, %s);\n", addr(pc).c_str()) : std::string());
-        body += fmt("  tick(c, %u);\n", block_len(r, pc));
+        body += "  " + tick_text(pc, 0) + "\n";
         body += body_label(pc) + ":;\n";
       } else if (fresh) {
-        body += fmt("  tick(c, %u);\n", block_len(r, pc));
+        body += "  " + tick_text(pc, carry) + "\n";
       }
       fresh = false;
       falls_in = false;
@@ -535,7 +540,7 @@ private:
         // A branch that lands on the slot itself needs the slot as an instruction of its own.
         if (flow_falls_through(i)) body += "  " + continue_to(pc + 8, y, 0, true) + "\n";
         const Stmt s = plain(sit->second, 0);
-        body += label(slot_pc) + ":;\n" + fmt("  tick(c, %u); ", block_len(r, slot_pc)) + s.text + " " + continue_to(pc + 8, s.out, 0, false) + "\n";
+        body += label(slot_pc) + ":;\n  " + tick_text(slot_pc, 0) + s.text + " " + continue_to(pc + 8, s.out, 0, false) + "\n";
         continue;
       }
       if (flow_falls_through(i)) {
@@ -545,7 +550,7 @@ private:
       }
     }
     // The function's own text: entry accounting first, then the declaration of the pending-load slot when something used it.
-    std::string head = labels_.count(entry) ? std::string() : fmt("  tick(c, %u);\n", block_len(r, entry));  // a label at the entry accounts for itself
+    std::string head = labels_.count(entry) ? std::string() : "  " + tick_text(entry, 0) + "\n";  // a label at the entry accounts for itself
     if (body.find("ld_") != std::string::npos) head += "  u32 ld_ = 0;\n  (void)ld_;\n";
     return "void " + func_name(entry) + "(Cpu& c) {\n" + head + body + "}\n";
   }

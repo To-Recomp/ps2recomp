@@ -41,6 +41,10 @@ namespace ps1rt {
 //                             (one per line, a blank line ends the request; "--stop" ends the server); the server forks and the child, whose output
 //                             is the connection, continues from the machine as it is (a fork is a snapshot of the memory, every device and the native
 //                             stack of generated code). Frame numbers stay absolute; --memcard-a/-b swap the card at the start of the child's run.
+//   --data DIR                the data folder (default $RECOMPLAUNCHER_DATA): save states live in DIR/states/
+//   --save-state FRAME:SLOT   at the end of frame FRAME write the machine to save state slot SLOT (1..4); repeatable
+//   --load-state SLOT         start from save state SLOT instead of booting (a new process continues exactly where the state was taken)
+//   --resolution N            internal render scale 1..4 for pictures, shots and hashes of a headless run (a window follows [video] resolution of settings.toml)
 //   --fullscreen
 //   --cpi N                   cycles charged per instruction (default 3)
 //   --no-window               headless even when built with SDL2 (a window is the default when it is)

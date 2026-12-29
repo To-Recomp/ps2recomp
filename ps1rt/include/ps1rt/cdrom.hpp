@@ -3,6 +3,7 @@
 #include <string>
 
 #include "ps1rt/device.hpp"
+#include "ps1rt/state.hpp"
 
 namespace ps1rt {
 
@@ -20,6 +21,7 @@ public:
   u32 read(u32 offset, unsigned size) override;
   void write(u32 offset, unsigned size, u32 value) override;
   void tick(u64 now) override;
+  void sync(Ar& ar);  // save state: the registers, the memory and the progress of whatever the device is doing
 
   // Opens `path` (.cue or a single .bin/.iso). False with a message in `error` when it cannot be read.
   bool open(const std::string& path, std::string* error = nullptr);

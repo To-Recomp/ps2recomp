@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -36,6 +37,8 @@ struct SdlFrontend::Impl {
   PcmQueue queue;
   AudioPacer pacer;
   u64 seen_underruns = 0;
+  s32 fast_l = 0, fast_r = 0;  // fast-forward: the frames of the group being averaged
+  int fast_n = 0;
   // Device callback timing (written by the callback, read at exit and by the pacer).
   std::atomic<u64> last_callback_ns{0}, callbacks{0}, max_gap_ns{0}, late_callbacks{0};
   u64 callback_period_ns = 0;
@@ -65,6 +68,8 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen, bool all
   o.cli_scale = scale;
   o.cli_fullscreen = fullscreen;
   o.allow_restart = allow_restart;
+  o.can_speed = true;
+  o.can_pause = true;
   s.frame.assign(480 * 272, 0xff000000u);
   Impl* im = impl_.get();
   s.shell = std::make_unique<ps2rt::sdl3::Shell>(o, [im](std::int16_t* out, std::uint32_t frames) {
@@ -76,6 +81,10 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen, bool all
       if (s.callback_period_ns && gap > s.callback_period_ns * 3 / 2) s.late_callbacks.fetch_add(1, std::memory_order_relaxed);
     }
     s.callbacks.fetch_add(1, std::memory_order_relaxed);
+    if (s.shell->paused()) {  // the game stands still: silence, and what is queued waits for it (it would be counted as dropouts otherwise)
+      std::memset(out, 0, frames * 4u);
+      return;
+    }
     s.queue.pull(reinterpret_cast<s16*>(out), frames);
   });
   s.audio = s.shell->audio_open();
@@ -133,7 +142,33 @@ void SdlFrontend::publish_frame(const Frame& f) {
   impl_->shell->note_frame();
 }
 
-void SdlFrontend::queue_audio(const s16* stereo, u32 frames) { impl_->queue.push(stereo, frames); }
+int SdlFrontend::speed() const { return impl_->shell->speed(); }
+bool SdlFrontend::paused() const { return impl_->shell->paused(); }
+
+// Fast-forward plays the sound `speed` times as fast, at the pitch that goes with it: each output frame is the average of `speed` frames of the game's, so the
+// queue fills at the rate the device empties it and the device clock keeps pacing the game (no backlog, nothing dropped).
+void SdlFrontend::queue_audio(const s16* stereo, u32 frames) {
+  Impl& s = *impl_;
+  const int n = impl_->shell->speed();
+  if (n <= 1) {
+    s.fast_n = 0;
+    s.queue.push(stereo, frames);
+    return;
+  }
+  std::vector<s16> out;
+  out.reserve(frames / static_cast<u32>(n) * 2 + 2);
+  for (u32 i = 0; i < frames; ++i) {
+    s.fast_l += stereo[i * 2];
+    s.fast_r += stereo[i * 2 + 1];
+    if (++s.fast_n == n) {
+      out.push_back(static_cast<s16>(s.fast_l / n));
+      out.push_back(static_cast<s16>(s.fast_r / n));
+      s.fast_l = s.fast_r = 0;
+      s.fast_n = 0;
+    }
+  }
+  if (!out.empty()) s.queue.push(out.data(), static_cast<u32>(out.size() / 2));
+}
 
 // Waits `us` microseconds. On Windows with 4 or more hardware threads (PSPRT_SPIN_WAIT=1 forces it elsewhere, 0 turns it off) the last PSPRT_SPIN_US microseconds
 // of the wait (default 1500) keep the core busy instead of sleeping, the rest sleeps. The busy part matters: a core that idles for half of every video
@@ -187,6 +222,13 @@ void SdlFrontend::pace() {
     }
     if (compute > 33366000ull) ++s.very_slow_frames;
   }
+  // Paused (the overlay is open): the game thread waits here, between two frames; the pace starts over when it goes on.
+  if (s.shell->paused()) {
+    while (s.shell->paused()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    s.next_frame = {};
+    s.last_pace_exit_ns = 0;
+    return;
+  }
   struct Stamp { Impl& s; ~Stamp() { s.last_pace_exit_ns = now_ns(); } } stamp{s};
   // The device sets the speed once it plays and keeps calling back; otherwise the wall clock does.
   const bool device = s.audio && s.queue.started() && last && now - last < 250000000ull;
@@ -213,7 +255,7 @@ void SdlFrontend::pace() {
   ++s.wall_frames;
   auto t = clk::now();
   if (s.next_frame.time_since_epoch().count() == 0 || t - s.next_frame > std::chrono::milliseconds(100)) s.next_frame = t;  // do not run fast to catch up
-  s.next_frame += kFrame;
+  s.next_frame += kFrame / std::max(1, s.shell->speed());
   prof::Scope stage(prof::kIdle);
   const auto left = std::chrono::duration_cast<std::chrono::microseconds>(s.next_frame - clk::now()).count();
   if (left > 0) wait_hot(static_cast<u32>(left));

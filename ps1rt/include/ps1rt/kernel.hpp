@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "ps1rt/state.hpp"
 #include "ps1rt/types.hpp"
 
 namespace ps1rt {
@@ -46,6 +47,8 @@ public:
   void set_wait_limit(u64 cycles);
   // Region letter of the version string the ROM window carries ("System ROM Version 4.5 05/25/00 A" at 0xbfc7ff32): 'J', 'A' or 'E'.
   void set_rom_region(char region);
+  // Save state: the kernel's own variables (the rest of the BIOS state lives in main RAM).
+  void sync(Ar& ar);
 
 private:
   struct Impl;

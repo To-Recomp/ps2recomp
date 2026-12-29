@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "ps1rt/device.hpp"
+#include "ps1rt/state.hpp"
 
 namespace ps1rt {
 
@@ -18,6 +19,7 @@ public:
 
   void dma_write(const u32* words, u32 count);  // channel 0: command and compressed data
   void dma_read(u32* out, u32 count);           // channel 1: decoded pixels
+  void sync(Ar& ar);                            // save state
 
 private:
   struct Impl;

@@ -5,6 +5,11 @@
 
 namespace ps1rt {
 
+void Dma::sync(Ar& ar) {
+  ar.tag(0x444d4131);
+  ar(madr_)(bcr_)(chcr_)(dpcr_)(dicr_);
+}
+
 u32 Dma::read(u32 off, unsigned size) {
   u32 v = 0;
   if (off < 0x70) {

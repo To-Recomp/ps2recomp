@@ -14,6 +14,11 @@ u32 divisor(unsigned i, u32 mode, u32 scanline) {
 }
 }  // namespace
 
+void Timers::sync(Ar& ar) {
+  ar.tag(0x54494d31);
+  ar(t_)(last_);
+}
+
 u32 Timers::current(unsigned i) const { return t_[i].value; }
 
 u32 Timers::read(u32 off, unsigned size) {

@@ -12,6 +12,7 @@
 #include "ps1rt/mdec.hpp"
 #include "ps1rt/sio.hpp"
 #include "ps1rt/spu.hpp"
+#include "ps1rt/state.hpp"
 
 namespace ps1rt {
 
@@ -26,6 +27,7 @@ public:
   explicit Dma(Machine& m) : m_(m) {}
   u32 read(u32 offset, unsigned size) override;
   void write(u32 offset, unsigned size, u32 value) override;
+  void sync(Ar& ar);
 
 private:
   void run(unsigned ch);
@@ -42,6 +44,7 @@ public:
   u32 read(u32 offset, unsigned size) override;
   void write(u32 offset, unsigned size, u32 value) override;
   void tick(u64 now) override;
+  void sync(Ar& ar);
 
 private:
   struct Counter { u32 value = 0, mode = 0, target = 0; u64 base = 0; bool fired = false; };
@@ -89,6 +92,23 @@ public:
 
   // A DMA (or the CPU through a kernel call) wrote [addr, addr+len) of main RAM.
   void ram_written(u32 addr, u32 len);
+
+  // ---- save states --------------------------------------------------------------------------------------------------------------
+  // The generated code keeps its call stack on the host's stack, which a file cannot hold. What a state holds instead is the machine at a block entry:
+  // registers, RAM and every device. Loading it continues from that block in the interpreter (which agrees with the generated code instruction for
+  // instruction and cycle for cycle, ADR 0006); every call the interpreted code makes into generated code runs as generated code again.
+  int hle_depth = 0;  // BIOS functions, syscalls and interrupt handlers being served: a state cannot be taken while it is not 0
+  // True when the machine can be saved here: the program was reported at a block entry, outside the HLE kernel.
+  bool state_safe() const { return hle_depth == 0 && cpu.pc != 0 && !delivering; }
+  // Appends the whole machine (never the memory cards' contents) to `out`; false unless state_safe().
+  bool save_state(std::vector<u8>& out);
+  // Replaces the machine with a state written by save_state(). The caller then continues with resume(). False when the data does not line up (the
+  // caller checks the state's header and checksum first: a state that gets past those loads).
+  bool load_state(const u8* data, std::size_t size);
+  // Continues from the block entry a state holds: never returns until the program ends (the host's stack above it is whatever called this).
+  void resume();
+  // The registers, memory and devices as one byte stream (used by save_state / load_state; `ar` loads or saves).
+  void sync(Ar& ar);
 
 private:
   u8 io_regs_[0x100] = {};  // 0x1f801000..0x1f8010ff storage for the registers no device owns

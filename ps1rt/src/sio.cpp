@@ -415,6 +415,14 @@ struct Sio::Impl {
   }
 };
 
+void Sio::sync(Ar& ar) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> lk(s.mu);
+  ar.tag(0x53494f31);
+  // The memory cards' contents are not part of a state: loading one must never take back what the player saved since.
+  ar(s.pad)(s.card[0].flag)(s.card[1].flag)(s.txn)(s.mode)(s.ctrl)(s.baud)(s.rx)(s.busy)(s.queued)(s.ack_pending)(s.queued_tx)(s.rx_byte)(s.rx_at)(s.ack_at)(s.ack_end)(s.irq);
+}
+
 Sio::Sio(Machine& machine) : impl_(new Impl(machine)) {}
 Sio::~Sio() {
   flush();

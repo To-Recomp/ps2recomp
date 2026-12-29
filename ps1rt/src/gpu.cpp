@@ -35,7 +35,10 @@ struct Vtx {
 }  // namespace
 
 struct Gpu::Impl {
-  explicit Impl(Machine& machine) : m(machine), vram(kVramW * kVramH, 0) { reset(); }
+  explicit Impl(Machine& machine) : m(machine), vram(kVramW * kVramH, 0) {
+    tgt.px = vram.data();
+    reset();
+  }
 
   Machine& m;
   std::vector<u16> vram;
@@ -70,6 +73,18 @@ struct Gpu::Impl {
   bool rd_active = false;
   int rx0 = 0, ry0 = 0, rw = 0, rh = 0;
   u32 r_pos = 0, r_total = 0;
+
+  // Internal resolution. VRAM above stays the game's 1024x512 (everything the program can read or time depends on it only); with `sc` > 1 every drawing
+  // command is also rasterized into `hv`, a copy of VRAM with sc times the pixels in each direction, by the same code with the coordinates multiplied
+  // (textures are still read from the 1x VRAM), and the display shows that copy. Uploads, fills and copies reach both.
+  int sc = 1;
+  std::vector<u16> hv;
+  struct Target {
+    u16* px = nullptr;
+    int stride = kVramW, scale = 1;
+  } tgt;
+  int cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;  // the clip box of the current target (the drawing area, scaled)
+  int lim_w = 1023, lim_h = 511;           // the largest polygon the hardware draws, scaled
 
   // Timing.
   u64 origin = 0;       // CPU cycle of scanline 0 of the current frame
@@ -211,10 +226,67 @@ struct Gpu::Impl {
     h = static_cast<int>((((wh >> 16) & 0x1ff) - 1) & 0x1ff) + 1;
   }
 
+  // ---- internal resolution ----------------------------------------------------------------------------------------------------
+  void to_1x() {
+    tgt = {vram.data(), kVramW, 1};
+    cx1 = da_x1;
+    cy1 = da_y1;
+    cx2 = da_x2;
+    cy2 = da_y2;
+    lim_w = 1023;
+    lim_h = 511;
+  }
+  void to_hi() {
+    tgt = {hv.data(), kVramW * sc, sc};
+    cx1 = da_x1 * sc;
+    cy1 = da_y1 * sc;
+    cx2 = (da_x2 + 1) * sc - 1;
+    cy2 = (da_y2 + 1) * sc - 1;
+    lim_w = 1023 * sc;
+    lim_h = 511 * sc;
+  }
+  Vtx scaled(Vtx v) const {
+    v.x *= sc;
+    v.y *= sc;
+    return v;
+  }
+  // The hi-res copy of the whole VRAM from the 1x one (a scale change, a loaded state): every pixel repeated sc x sc times.
+  void rebuild_hv() {
+    if (sc <= 1) {
+      hv.clear();
+      hv.shrink_to_fit();
+      return;
+    }
+    hv.assign(static_cast<size_t>(kVramW) * sc * kVramH * sc, 0);
+    for (int y = 0; y < kVramH; ++y) {
+      u16* row0 = &hv[static_cast<size_t>(y) * sc * kVramW * sc];
+      for (int x = 0; x < kVramW; ++x)
+        for (int k = 0; k < sc; ++k) row0[x * sc + k] = vram[y * kVramW + x];
+      for (int k = 1; k < sc; ++k) std::memcpy(row0 + static_cast<size_t>(k) * kVramW * sc, row0, sizeof(u16) * kVramW * sc);
+    }
+  }
+  void set_scale(int n) {
+    n = std::clamp(n, 1, 4);
+    if (n == sc) return;
+    sc = n;
+    rebuild_hv();
+    to_1x();
+  }
+
   void write_masked(int x, int y, u16 v) {
     u16& d = vram[(y & 511) * kVramW + (x & 1023)];
-    if (check_mask && (d & 0x8000)) return;
+    if (check_mask && (d & 0x8000)) {
+      return;
+    }
     d = v | (set_mask ? 0x8000 : 0);
+    if (sc > 1) {  // the same pixel, sc x sc times, each by its own mask bit
+      const int hw = kVramW * sc;
+      for (int j = 0; j < sc; ++j)
+        for (int i = 0; i < sc; ++i) {
+          u16& h = hv[static_cast<size_t>(((y & 511) * sc + j)) * hw + (x & 1023) * sc + i];
+          h = v | (set_mask ? 0x8000 : 0);
+        }
+    }
   }
 
   void cpu_to_vram_word(u32 w) {
@@ -233,6 +305,15 @@ struct Gpu::Impl {
       u16* row = &vram[((y + j) & 511) * kVramW];
       for (int i = 0; i < w; ++i) row[(x + i) & 1023] = px;
     }
+    if (sc > 1) {
+      const int hw = kVramW * sc;
+      for (int j = 0; j < h; ++j)
+        for (int b = 0; b < sc; ++b) {
+          u16* row = &hv[static_cast<size_t>(((y + j) & 511) * sc + b) * hw];
+          for (int i = 0; i < w; ++i)
+            for (int a = 0; a < sc; ++a) row[((x + i) & 1023) * sc + a] = px;
+        }
+    }
   }
 
   void vram_to_vram() {
@@ -242,8 +323,28 @@ struct Gpu::Impl {
     std::vector<u16> tmp(static_cast<size_t>(w) * h);
     for (int j = 0; j < h; ++j)
       for (int i = 0; i < w; ++i) tmp[static_cast<size_t>(j) * w + i] = vram[((sy + j) & 511) * kVramW + ((sx + i) & 1023)];
+    // The hi-res copy moves its own pixels (what was drawn there at sc times the detail), not the 1x ones repeated.
+    std::vector<u16> htmp;
+    const int hw = kVramW * sc, W = w * sc, H = h * sc;
+    if (sc > 1) {
+      htmp.resize(static_cast<size_t>(W) * H);
+      for (int j = 0; j < h; ++j)
+        for (int b = 0; b < sc; ++b)
+          for (int i = 0; i < w; ++i)
+            for (int a = 0; a < sc; ++a)
+              htmp[static_cast<size_t>(j * sc + b) * W + (i * sc + a)] = hv[static_cast<size_t>(((sy + j) & 511) * sc + b) * hw + (((sx + i) & 1023) * sc + a)];
+    }
     for (int j = 0; j < h; ++j)
-      for (int i = 0; i < w; ++i) write_masked(dx + i, dy + j, tmp[static_cast<size_t>(j) * w + i]);
+      for (int i = 0; i < w; ++i) {
+        u16& d = vram[((dy + j) & 511) * kVramW + ((dx + i) & 1023)];
+        const bool skip = check_mask && (d & 0x8000);
+        write_masked(dx + i, dy + j, tmp[static_cast<size_t>(j) * w + i]);
+        if (sc > 1 && !skip)
+          for (int b = 0; b < sc; ++b)
+            for (int a = 0; a < sc; ++a)
+              hv[static_cast<size_t>(((dy + j) & 511) * sc + b) * hw + (((dx + i) & 1023) * sc + a)] =
+                  htmp[static_cast<size_t>(j * sc + b) * W + (i * sc + a)] | (set_mask ? 0x8000 : 0);
+      }
   }
 
   // ---- rasterizer -----------------------------------------------------------------------------------------------------------------
@@ -271,10 +372,10 @@ struct Gpu::Impl {
 
   // Final pixel write. r,g,b are 8-bit; `texel_semi` says whether semi-transparency applies to this pixel.
   inline void put(int x, int y, int r, int g, int b, bool semi_px, bool dith) {
-    u16& d = vram[y * kVramW + x];
+    u16& d = tgt.px[static_cast<size_t>(y) * tgt.stride + x];
     if (check_mask && (d & 0x8000)) return;
     if (dith) {
-      const int dv = kDither[y & 3][x & 3];
+      const int dv = kDither[(y / tgt.scale) & 3][(x / tgt.scale) & 3];
       r = clamp255(r + dv);
       g = clamp255(g + dv);
       b = clamp255(b + dv);
@@ -312,9 +413,9 @@ struct Gpu::Impl {
   void triangle(Vtx a, Vtx b, Vtx c, bool gouraud) {
     const int minx0 = std::min({a.x, b.x, c.x}), maxx0 = std::max({a.x, b.x, c.x});
     const int miny0 = std::min({a.y, b.y, c.y}), maxy0 = std::max({a.y, b.y, c.y});
-    if (maxx0 - minx0 > 1023 || maxy0 - miny0 > 511) return;  // the hardware drops oversized polygons
-    const int minx = std::max(minx0, da_x1), maxx = std::min(maxx0, da_x2);
-    const int miny = std::max(miny0, da_y1), maxy = std::min(maxy0, da_y2);
+    if (maxx0 - minx0 > lim_w || maxy0 - miny0 > lim_h) return;  // the hardware drops oversized polygons
+    const int minx = std::max(minx0, cx1), maxx = std::min(maxx0, cx2);
+    const int miny = std::max(miny0, cy1), maxy = std::min(maxy0, cy2);
     if (minx > maxx || miny > maxy) return;
     s64 area = static_cast<s64>(b.x - a.x) * (c.y - a.y) - static_cast<s64>(b.y - a.y) * (c.x - a.x);
     if (area == 0) return;
@@ -365,31 +466,64 @@ struct Gpu::Impl {
   void line(const Vtx& a, const Vtx& b, bool gouraud) {
     const int dx = b.x - a.x, dy = b.y - a.y;
     if (std::abs(dx) > 1023 || std::abs(dy) > 511) return;
+    const int S = tgt.scale;
     const int n = std::max(std::abs(dx), std::abs(dy));
     for (int i = 0; i <= n; ++i) {
       const int x = n ? a.x + static_cast<int>(divround(static_cast<s64>(dx) * i, n)) : a.x;
       const int y = n ? a.y + static_cast<int>(divround(static_cast<s64>(dy) * i, n)) : a.y;
-      if (x < da_x1 || x > da_x2 || y < da_y1 || y > da_y2) continue;
+      if (x < da_x1 || x > da_x2 || y < da_y1 || y > da_y2) continue;  // the 1x drawing area decides, whatever the target
       int r = a.r, g = a.g, bl = a.b;
       if (gouraud && n) {
         r += static_cast<int>(divround(static_cast<s64>(b.r - a.r) * i, n));
         g += static_cast<int>(divround(static_cast<s64>(b.g - a.g) * i, n));
         bl += static_cast<int>(divround(static_cast<s64>(b.b - a.b) * i, n));
       }
-      put(x, y, r, g, bl, p_semi, p_dith && gouraud);
+      for (int jb = 0; jb < S; ++jb)
+        for (int ia = 0; ia < S; ++ia) put(x * S + ia, y * S + jb, r, g, bl, p_semi, p_dith && gouraud);
     }
   }
 
+  // On the hi-res target each texel and each pixel of the 1x rectangle becomes a block of sc x sc.
   void rectangle(int x0, int y0, int w, int h, int u0, int v0, int r, int g, int b) {
-    for (int j = 0; j < h; ++j) {
-      const int y = y0 + j;
-      if (y < da_y1 || y > da_y2) continue;
-      const int v = (yflip ? v0 - j : v0 + j) & 0xff;
-      for (int i = 0; i < w; ++i) {
-        const int x = x0 + i;
-        if (x < da_x1 || x > da_x2) continue;
-        shade(x, y, r, g, b, (xflip ? u0 - i : u0 + i) & 0xff, v);
+    const int S = tgt.scale;
+    for (int j = 0; j < h * S; ++j) {
+      const int y = y0 * S + j;
+      if (y < cy1 || y > cy2) continue;
+      const int v = (yflip ? v0 - j / S : v0 + j / S) & 0xff;
+      for (int i = 0; i < w * S; ++i) {
+        const int x = x0 * S + i;
+        if (x < cx1 || x > cx2) continue;
+        shade(x, y, r, g, b, (xflip ? u0 - i / S : u0 + i / S) & 0xff, v);
       }
+    }
+  }
+
+  // The same primitive on the 1x VRAM and, with an internal resolution, on its hi-res copy.
+  void draw_triangle(const Vtx& a, const Vtx& b, const Vtx& c, bool gouraud) {
+    to_1x();
+    triangle(a, b, c, gouraud);
+    if (sc > 1) {
+      to_hi();
+      triangle(scaled(a), scaled(b), scaled(c), gouraud);
+      to_1x();
+    }
+  }
+  void draw_line(const Vtx& a, const Vtx& b, bool gouraud) {
+    to_1x();
+    line(a, b, gouraud);
+    if (sc > 1) {
+      to_hi();
+      line(a, b, gouraud);
+      to_1x();
+    }
+  }
+  void draw_rectangle(int x0, int y0, int w, int h, int u0, int v0, int r, int g, int b) {
+    to_1x();
+    rectangle(x0, y0, w, h, u0, v0, r, g, b);
+    if (sc > 1) {
+      to_hi();
+      rectangle(x0, y0, w, h, u0, v0, r, g, b);
+      to_1x();
     }
   }
 
@@ -475,7 +609,7 @@ struct Gpu::Impl {
       p_tex = false;
       p_semi = c & 2;
       p_dith = dither;
-      line(pl_prev, v, shaded);
+      draw_line(pl_prev, v, shaded);
     }
     pl_prev = v;
     ++pl_n;
@@ -503,7 +637,7 @@ struct Gpu::Impl {
       p_tex = false;
       p_semi = c & 2;
       p_dith = dither;
-      return line(a, b, shaded);
+      return draw_line(a, b, shaded);
     }
     if (c >= 0x60 && c <= 0x7f) return draw_rect(c);
     if (c >= 0x80 && c <= 0x9f) return vram_to_vram();
@@ -584,8 +718,8 @@ struct Gpu::Impl {
     p_raw = c & 1;
     p_semi = c & 2;
     p_dith = dither && (gouraud || (textured && !p_raw));
-    triangle(v[0], v[1], v[2], gouraud);
-    if (quad) triangle(v[1], v[2], v[3], gouraud);
+    draw_triangle(v[0], v[1], v[2], gouraud);
+    if (quad) draw_triangle(v[1], v[2], v[3], gouraud);
   }
 
   void draw_rect(u32 c) {
@@ -612,7 +746,7 @@ struct Gpu::Impl {
     p_raw = c & 1;
     p_semi = c & 2;
     p_dith = false;  // sprites and rectangles are never dithered
-    rectangle(p.x, p.y, w, h, u0, v0, p.r, p.g, p.b);
+    draw_rectangle(p.x, p.y, w, h, u0, v0, p.r, p.g, p.b);
   }
 
   // ---- display --------------------------------------------------------------------------------------------------------------------
@@ -635,6 +769,20 @@ struct Gpu::Impl {
 };
 
 Gpu::Gpu(Machine& machine) : impl_(new Impl(machine)) {}
+
+void Gpu::sync(Ar& ar) {
+  Impl& g = *impl_;
+  ar.tag(0x47505531);
+  ar(g.vram)(g.tpx)(g.tpy)(g.semi)(g.depth)(g.dither)(g.draw_display)(g.tex_disable)(g.xflip)(g.yflip)(g.twin_raw)(g.tw_mx)(g.tw_my)(g.tw_ox)(g.tw_oy);
+  ar(g.da_tl_raw)(g.da_br_raw)(g.off_raw)(g.da_x1)(g.da_y1)(g.da_x2)(g.da_y2)(g.off_x)(g.off_y)(g.set_mask)(g.check_mask)(g.clut_x)(g.clut_y);
+  ar(g.disp_x)(g.disp_y)(g.hr1)(g.hr2)(g.vr1)(g.vr2)(g.dmode)(g.dma_dir)(g.disp_off)(g.irq_flag)(g.allow_tex_disable)(g.latch);
+  ar(g.st)(g.buf)(g.have)(g.need)(g.pl_prev)(g.pl_n)(g.pl_color)(g.pl_got_color)(g.tx0)(g.ty0)(g.tw)(g.th)(g.t_pos)(g.t_total);
+  ar(g.rd_active)(g.rx0)(g.ry0)(g.rw)(g.rh)(g.r_pos)(g.r_total)(g.origin)(g.vb_raised)(g.frames)(g.field);
+  if (!ar.saving()) g.rebuild_hv();  // the hi-res copy is not part of a state: it is made again from VRAM
+}
+
+void Gpu::set_scale(int scale) { impl_->set_scale(scale); }
+int Gpu::scale() const { return impl_->sc; }
 Gpu::~Gpu() { delete impl_; }
 
 u32 Gpu::read(u32 offset, unsigned size) {
@@ -667,6 +815,18 @@ bool Gpu::display(std::vector<u32>& rgba, int& width, int& height) const {
   height = g.display_height();
   rgba.resize(static_cast<size_t>(width) * height);
   const bool bpp24 = (g.dmode >> 4) & 1;
+  if (g.sc > 1 && !bpp24) {  // the hi-res copy of the same area
+    const int S = g.sc, hw = kVramW * S;
+    width *= S;
+    height *= S;
+    rgba.resize(static_cast<size_t>(width) * height);
+    for (int y = 0; y < height; ++y) {
+      const u16* row = &g.hv[static_cast<size_t>(((g.disp_y + y / S) & 511) * S + y % S) * hw];
+      u32* out = &rgba[static_cast<size_t>(y) * width];
+      for (int x = 0; x < width; ++x) out[x] = Impl::rgb555(row[(((g.disp_x + x / S) & 1023) * S) + x % S]);
+    }
+    return true;
+  }
   for (int y = 0; y < height; ++y) {
     const u16* row = &g.vram[((g.disp_y + y) & 511) * kVramW];
     u32* out = &rgba[static_cast<size_t>(y) * width];
@@ -677,6 +837,15 @@ bool Gpu::display(std::vector<u32>& rgba, int& width, int& height) const {
       auto byte_at = [&](int i) { return static_cast<u32>((row[(g.disp_x + (i >> 1)) & 1023] >> ((i & 1) * 8)) & 0xff); };
       for (int x = 0; x < width; ++x) out[x] = 0xff000000u | byte_at(3 * x + 2) << 16 | byte_at(3 * x + 1) << 8 | byte_at(3 * x);
     }
+  }
+  if (g.sc > 1) {  // 24-bit pictures (movies) are decoded at 1x: shown at the same size as everything else
+    const int S = g.sc, W = width * S, H = height * S;
+    std::vector<u32> big(static_cast<size_t>(W) * H);
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) big[static_cast<size_t>(y) * W + x] = rgba[static_cast<size_t>(y / S) * width + x / S];
+    rgba.swap(big);
+    width = W;
+    height = H;
   }
   return true;
 }

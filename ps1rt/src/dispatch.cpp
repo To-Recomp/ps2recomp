@@ -152,6 +152,13 @@ void register_overlay(const OverlayDesc& d) {
   }
 }
 
+void reset_overlay_state(Cpu& c) {
+  g_watched = {};
+  g_member.clear();
+  g_active.clear();
+  c.ovl_dirty = true;
+}
+
 bool overlay_in_ram(Cpu& c, const char* name) {
   if (c.ovl_dirty) identify(c);
   for (const std::size_t i : g_active)

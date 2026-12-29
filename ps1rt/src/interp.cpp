@@ -64,7 +64,8 @@ public:
   explicit Interp(Cpu& cpu) : c(cpu) {}
 
   // Runs from `pc` until a `jr` to `ret`; `start` is a load that is still in flight when the code begins.
-  void run(u32 pc, u32 ret, Pend start);
+  // `fresh`: `pc` starts a block whose time is not charged yet (false: it was, a save state resumes after the charge).
+  void run(u32 pc, u32 ret, Pend start, bool fresh = true);
 
 private:
   Cpu& c;
@@ -176,12 +177,11 @@ void Interp::exec(u32 w, u32 pc) {
   bad_code(c, pc, "reserved or unsupported instruction");
 }
 
-void Interp::run(u32 pc, u32 ret, Pend start) {
+void Interp::run(u32 pc, u32 ret, Pend start, bool fresh) {
   pend_ = start;
-  bool fresh = true;  // `pc` starts a block, whose time is not charged yet
   for (;;) {
     if (fresh) {
-      tick(c, block_len(c, pc));
+      tick(c, block_len(c, pc), pc, pend_.reg, pend_.val);
       fresh = false;
     }
     if (PS1RT_UNLIKELY(g_watch != nullptr)) g_watch->pc = pc;
@@ -272,6 +272,13 @@ void Interp::run(u32 pc, u32 ret, Pend start) {
 }  // namespace
 
 void interpret(Cpu& c, u32 entry) { Interp(c).run(entry, c.r[31], {}); }
+
+void interpret_resume(Cpu& c) {
+  const u32 pc = c.pc;
+  const Pend pend{c.pend_reg, c.pend_val};
+  c.pc = c.pend_reg = c.pend_val = 0;
+  Interp(c).run(pc, 0, pend, false);  // the program's own `ra` of its entry is 0: the run ends if it ever returns there
+}
 
 void call_with_load(Cpu& c, u32 target, u32 reg, u32 value) {
   if (!is_bios_entry(target) && (target & 0x1fffffffu) < 0x800000 && touches(rd32(c, target), reg)) {

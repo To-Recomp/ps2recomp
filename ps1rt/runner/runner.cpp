@@ -25,6 +25,9 @@
 #include "ps1rt/watch.hpp"
 #include "ps1rt/machine.hpp"
 #include "ps2rt/disc.hpp"
+#include "ps2rt/state_file.hpp"
+#include <condition_variable>
+#include <mutex>
 #include <atomic>
 #ifdef PS1RT_SDL
 #include "sdl_frontend.hpp"
@@ -60,7 +63,16 @@ struct Options {
   std::vector<ShotAt> ram_at;  // --dump-ram-at FRAME:PATH
   std::vector<ShotAt> swaps;   // --swap-disc FRAME:IMAGE: open the lid at FRAME, close it with IMAGE 3 seconds later
   std::vector<std::string> next_discs;  // --next-disc IMAGE: the discs F9 puts in, in order
+  std::string data_dir;                 // --data DIR
+  std::vector<std::pair<u64, int>> save_states;  // --save-state FRAME:SLOT
+  int load_state = 0;                   // --load-state SLOT
+  int resolution = 1;                   // --resolution N
 };
+
+// Thrown by the frame hook once a save state replaced the machine: it unwinds the generated code's host stack, and run_program resumes from the state.
+struct StateLoaded {};
+
+constexpr u32 kStateVersion = 1;  // the layout Machine::sync writes: bump with every change to it
 
 int button_bit(const std::string& n) {
   static const char* names[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
@@ -167,6 +179,15 @@ bool parse(int argc, char** argv, Options& o) {
       o.presses.push_back(p);
     } else if (a == "--realtime") o.realtime = true;
     else if (a == "--no-window") o.window = false;
+    else if (a == "--data" && (v = next())) o.data_dir = v;
+    else if (a == "--resolution" && (v = next())) o.resolution = std::max(1, std::min(4, std::atoi(v)));
+    else if (a == "--load-state" && (v = next())) o.load_state = std::atoi(v);
+    else if (a == "--save-state" && (v = next())) {
+      const std::string t = v;
+      const auto c = t.find(':');
+      if (c == std::string::npos) return false;
+      o.save_states.emplace_back(std::strtoull(t.substr(0, c).c_str(), nullptr, 10), std::atoi(t.c_str() + c + 1));
+    }
     else if (a == "--serve" && (v = next())) {
       const std::string t = v;
       const auto c = t.rfind(':');
@@ -329,15 +350,60 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
   c.ovl_dirty = true;
   if (o.cpi) c.cycles_per_instruction = o.cpi;
 
+  // Save states (menu actions, the state_save / state_load controls, --save-state / --load-state): files under <data>/states/, taken and loaded by the game
+  // thread at a frame boundary, where the machine is at a block entry outside the HLE kernel (Machine::state_safe).
+  if (o.data_dir.empty())
+    if (const char* d = std::getenv("RECOMPLAUNCHER_DATA")) o.data_dir = d;
+  const ps2rt::StateFiles states(o.data_dir, "ps1", fnv1a(exe.data(), exe.size()) ^ (static_cast<u64>(c.cycles_per_instruction) << 56), kStateVersion);
+  struct Job {
+    bool pending = false, done = false, save = false, scripted = false;
+    int slot = 1;
+    bool ok = false;
+    ps2rt::StateMessage msg = ps2rt::StateMessage::NotNow;
+  } job;
+  std::mutex job_mu;
+  std::condition_variable job_cv;
+  bool start_from_state = false;
+  if (o.load_state) {
+    std::vector<u8> payload;
+    const ps2rt::StateRead r = states.read(o.load_state, payload);
+    if (r != ps2rt::StateRead::Ok || !m.load_state(payload.data(), payload.size())) {
+      std::fprintf(stderr, "--load-state %d: %s\n", o.load_state, r == ps2rt::StateRead::Ok ? "the state does not fit this machine" : ps2rt::state_message_text(r == ps2rt::StateRead::Missing ? ps2rt::StateMessage::Empty : r == ps2rt::StateRead::OtherGame ? ps2rt::StateMessage::OtherGame : r == ps2rt::StateRead::OtherVersion ? ps2rt::StateMessage::OtherVersion : ps2rt::StateMessage::Corrupt, o.load_state, false).c_str());
+      return 1;
+    }
+    start_from_state = true;
+  }
+
   // Frame-driven work: input script, screenshots, frame limit, real-time pacing.
-  u64 last_frame = 0;
+  u64 last_frame = start_from_state ? m.gpu.frames() : 0;
+  bool pace_init = false;
+  int pace_speed = 1;
+  auto pace_next = std::chrono::steady_clock::now();
   std::atomic<bool> quit_requested{false}, restart_after{false}, frames_stopped{false};
   const auto start = std::chrono::steady_clock::now();
 #ifdef PS1RT_SDL
   std::unique_ptr<SdlFrontend> window;
   if (o.window) {
     try {
-      window = std::make_unique<SdlFrontend>(m, o.title, o.scale_given ? o.scale : 0, o.fullscreen, o.frames == 0);
+      window = std::make_unique<SdlFrontend>(m, o.title, o.scale_given ? o.scale : 0, o.fullscreen, o.frames == 0, states.available());
+      window->set_state_hooks(
+          [&](bool save, int slot, bool french) -> std::pair<bool, std::string> {
+            std::unique_lock<std::mutex> lk(job_mu);
+            job = Job{};
+            job.pending = true;
+            job.save = save;
+            job.slot = slot;
+            // The game thread takes it at its next frame boundary (a paused game polls); a machine that never gets to a safe point answers "not now".
+            if (!job_cv.wait_for(lk, std::chrono::seconds(3), [&] { return job.done; })) {
+              job.pending = false;
+              return {false, ps2rt::state_message_text(ps2rt::StateMessage::NotNow, slot, french)};
+            }
+            return {job.ok, ps2rt::state_message_text(job.msg, slot, french)};
+          },
+          [&](int slot, bool french) -> std::pair<bool, std::string> {
+            const ps2rt::StateSlotStat st = states.stat(slot);
+            return {st.used, st.used ? ps2rt::state_time_text(st.when, french) : std::string()};
+          });
     } catch (const std::exception& e) {
       std::fprintf(stderr, "no window: %s\n", e.what());
       return 1;
@@ -454,10 +520,68 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     return false;
 #endif
   };
+  auto service_job = [&] {
+    std::unique_lock<std::mutex> lk(job_mu);
+    if (!job.pending || !m.state_safe()) return;  // not at a block entry of the program (a BIOS call is being served): the next frame boundary
+    const Job j = job;
+    job.pending = false;
+    lk.unlock();
+    ps2rt::StateMessage msg = ps2rt::StateMessage::NotNow;
+    bool ok = false, loaded = false;
+    if (j.save) {
+      std::vector<u8> payload;
+      std::string err;
+      if (m.save_state(payload)) {
+        ok = states.write(j.slot, payload, err);
+        msg = ok ? ps2rt::StateMessage::Saved : ps2rt::StateMessage::WriteFailed;
+        if (!ok) std::fprintf(stderr, "save state: %s\n", err.c_str());
+      }
+    } else {
+      std::vector<u8> payload;
+      switch (states.read(j.slot, payload)) {
+        case ps2rt::StateRead::Ok:
+          if (m.load_state(payload.data(), payload.size())) {
+            ok = loaded = true;
+            msg = ps2rt::StateMessage::Loaded;
+          } else {
+            std::fprintf(stderr, "ps1rt: a state that passed its checksum does not fit this machine: restart the game\n");
+            std::abort();
+          }
+          break;
+        case ps2rt::StateRead::Missing: msg = ps2rt::StateMessage::Empty; break;
+        case ps2rt::StateRead::OtherGame: msg = ps2rt::StateMessage::OtherGame; break;
+        case ps2rt::StateRead::OtherVersion: msg = ps2rt::StateMessage::OtherVersion; break;
+        case ps2rt::StateRead::Corrupt: msg = ps2rt::StateMessage::Corrupt; break;
+      }
+    }
+    if (j.scripted) std::fprintf(stderr, "[frame %llu] %s\n", static_cast<unsigned long long>(m.gpu.frames()), ps2rt::state_message_text(msg, j.slot, false).c_str());
+    {
+      std::lock_guard<std::mutex> g(job_mu);
+      job.done = true;
+      job.ok = ok;
+      job.msg = msg;
+    }
+    job_cv.notify_all();
+    if (loaded) {
+      last_frame = m.gpu.frames();
+#ifdef PS1RT_SDL
+      if (window) window->publish_frame();
+#endif
+      throw StateLoaded{};
+    }
+  };
   m.on_event = [&] {
     const u64 f = m.gpu.frames();
-    if (f == last_frame) return;
+    if (f == last_frame) {
+      service_job();  // a job waiting for a safe block entry
+      return;
+    }
     last_frame = f;
+#ifdef PS1RT_SDL
+    m.gpu.set_scale(window ? window->resolution() : o.resolution);  // between two frames
+#else
+    m.gpu.set_scale(o.resolution);
+#endif
     for (const ShotAt& sw : o.swaps)
       if (sw.frame == f && !lid_closes_at) change_disc(f, sw.path);
 #ifdef PS1RT_SDL
@@ -556,9 +680,50 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       if (hash_file) std::fprintf(hash_file, "%llu video=%016llx audio=%016llx cycles=%llu pc_ra=%08x\n", static_cast<unsigned long long>(f), static_cast<unsigned long long>(vh),
                    static_cast<unsigned long long>(fnv1a(reinterpret_cast<const u8*>(audio.data()), audio.size() * 2)), static_cast<unsigned long long>(m.cpu.cycles), m.cpu.r[31]);
     }
+    for (const auto& s : o.save_states) {
+      if (s.first != f) continue;
+      std::lock_guard<std::mutex> g(job_mu);
+      job = Job{};
+      job.pending = job.save = job.scripted = true;
+      job.slot = s.second;
+    }
+    service_job();
     if (f % 120 == 0) m.sio.flush();  // a save reaches the card file within two seconds, not only when the game ends (a kill or a crash must not lose it)
     if (o.shot_every && f >= o.shot_from && f % o.shot_every == 0) m.gpu.save_png(o.shot_prefix + std::to_string(f) + ".png");
-    if (o.realtime) std::this_thread::sleep_until(start + std::chrono::microseconds(f * 1000000 / 60));
+#ifdef PS1RT_SDL
+    if (window) {
+      // Pause (the overlay is open): the game and the sound stand still between two frames; the pace starts over when it goes on.
+      if (window->paused()) {
+        while (window->paused() && !quit_requested) {
+          service_job();
+          // A state action that cannot be done here (a BIOS call is being served at this frame boundary) lets the game run on to a place where it can,
+          // and the pause goes on at the next frame.
+          {
+            std::lock_guard<std::mutex> g(job_mu);
+            if (job.pending) break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        pace_init = false;
+      }
+    }
+    if (o.realtime) {
+      const int sp = window ? window->speed() : 1;
+      const auto now = std::chrono::steady_clock::now();
+      if (!pace_init || sp != pace_speed || pace_next + std::chrono::milliseconds(100) < now) {
+        pace_init = true;
+        pace_speed = sp;
+        pace_next = now;
+      }
+      pace_next += std::chrono::microseconds(1000000 / 60 / sp);
+      std::this_thread::sleep_until(pace_next);
+    }
+#else
+    if (o.realtime) {
+      pace_next += std::chrono::microseconds(1000000 / 60);
+      std::this_thread::sleep_until(pace_next);
+    }
+#endif
     if (o.serve_frame && f == o.serve_frame && !serve()) std::_Exit(1);
     if (o.frames && f >= o.frames) {
       if (!o.shot.empty() && !m.gpu.save_png(o.shot)) std::fprintf(stderr, "cannot write %s\n", o.shot.c_str());
@@ -583,12 +748,27 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     }
   };
 
+  // The program's entry (or the state's block) with everything above it on the host's stack; a loaded state ends that stack with StateLoaded and
+  // continues from the state's block in the interpreter.
+  auto run_program = [&] {
+    bool resume = start_from_state;
+    for (;;) {
+      try {
+        if (resume) m.resume();
+        else call(c, pc);
+        return;
+      } catch (const StateLoaded&) {
+        resume = true;
+      }
+    }
+  };
+
 #ifdef PS1RT_SDL
   if (window) {
     // The game runs on its own thread; this one shows the window until it is closed (the process then ends with the game thread).
     std::atomic<bool> game_done{false};
     std::thread game([&] {
-      call(c, pc);
+      run_program();
       game_done = true;
     });
     window->run(game_done);
@@ -608,7 +788,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     std::_Exit(0);
   }
 #endif
-  call(c, pc);
+  run_program();
   m.sio.flush();
   std::fputs("the game returned from its entry point\n", stderr);
   return 0;
