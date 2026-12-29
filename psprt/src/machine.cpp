@@ -190,6 +190,11 @@ void Machine::call_guest(Cpu& c, u32 addr, u32 a0, u32 a1, u32 a2, u32 a3) {
   c.r[6] = a2;
   c.r[7] = a3;
   c.r[31] = 0x08000000u;  // returns to the kernel: generated code returns through C++, the interpreter stops at this value
+  struct Nest {
+    int& n;
+    explicit Nest(int& v) : n(v) { ++n; }
+    ~Nest() { --n; }
+  } nest(guest_nesting);
   call_top(c, addr);
 }
 
@@ -353,6 +358,31 @@ int Machine::run() {
   intr_cpu->r[26] = istack + 0x8000 - 0x100;
   boot_cpu->r[28] = mod->gp;
 
+  if (!opt.load_state.empty()) {
+    // Starting from a save state: it holds the threads (the first one included) and everything the boot made.
+    Ar ar(opt.load_state.data(), opt.load_state.size());
+    u8 at_idle = 0;
+    ar(at_idle);
+    sync(ar);
+    if (!ar.ok() || ar.left() != 0 || !cur) {
+      std::fprintf(stderr, "psprt: the state does not fit this machine\n");
+      return 2;
+    }
+    opt.load_state.clear();
+    opt.load_state.shrink_to_fit();
+    start_resumed_threads();
+    {
+      std::unique_lock<std::mutex> lk(baton);
+      cur->go = true;
+      cur->cv.notify_one();
+    }
+    recompute_next_event();
+    while (!stop_flag.load()) {
+      if (load_pending.load()) reload_from_pending();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return finish_run();
+  }
   // The module start thread. The kernel makes it with the module's start parameters (priority 0x20, a stack of at least 0x4000 here).
   Thread* t = create_thread("user_main", mod->start, mod->start_priority ? static_cast<s32>(mod->start_priority) : 0x20,
                             std::max<u32>(mod->start_stack, 0x8000), 0);
@@ -377,7 +407,14 @@ int Machine::run() {
     first->cv.notify_one();
   }
   recompute_next_event();
-  while (!stop_flag.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  while (!stop_flag.load()) {
+    if (load_pending.load()) reload_from_pending();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return finish_run();
+}
+
+int Machine::finish_run() {
   // Unwind whatever is still blocked and wait for the host threads.
   {
     std::unique_lock<std::mutex> lk(baton);

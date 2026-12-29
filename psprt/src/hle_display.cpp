@@ -40,7 +40,7 @@ void sceDisplayGetFrameBuf(Cpu& c) {
 void wait_vblank(Cpu& c, bool cb) {
   Machine& m = M(c);
   if (cb && !m.pending_callbacks.empty()) m.run_callbacks(m.cur);
-  m.block(WaitKind::Vblank, 0, -1, cb);
+  m.block(WaitKind::Vblank, 0, -1, cb, Cont::RetZero);
   RETV(0);
 }
 void sceDisplayWaitVblankStart(Cpu& c) { wait_vblank(c, false); }
@@ -154,7 +154,7 @@ void Machine::audio_output(Cpu& c, int chn, u32 buf, bool blocking, s32 vl, s32 
   if (blocking) {
     // one buffer may be queued while the previous plays: wait until at most one buffer's worth remains
     const u64 free_at = ch.busy_until > dur ? ch.busy_until - dur : 0;
-    if (free_at > clock) block(WaitKind::Audio, static_cast<u32>(chn), static_cast<s64>((free_at - clock) / opt.clock_per_us) + 1, false);
+    if (free_at > clock) block(WaitKind::Audio, static_cast<u32>(chn), static_cast<s64>((free_at - clock) / opt.clock_per_us) + 1, false, Cont::Audio, static_cast<u32>(chn), dur);
   }
   ch.busy_until = std::max(ch.busy_until, clock) + dur;
   (void)c;

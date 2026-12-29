@@ -121,6 +121,8 @@ void bind_imports(Machine& m, const ModuleDesc& module) {
 void import_call(Cpu& c, u32 index) {
   Bound& b = g_bound[index];
   ++b.calls;
+  c.pc = 0;  // not at a block of the program any more: a save state cannot resume this thread there
+  if (c.th) c.th->in_hle = true;
   *c.clock += 60;  // a system call costs something: busy loops that poll the kernel must advance time
   const bool trace = g_trace_hle && c.m.frames_shown >= g_trace_from;
   if (trace)
@@ -143,6 +145,7 @@ void import_call(Cpu& c, u32 index) {
   if (trace) std::fprintf(stderr, "[hle]   -> %08x\n", c.r[2]);
   if (PSPRT_UNLIKELY(c.m.need_resched)) c.m.preempt_check();
   if (PSPRT_UNLIKELY(*c.clock >= *c.next_event)) service(c);
+  if (c.th) c.th->in_hle = false;
 }
 
 void print_hle_stats() {

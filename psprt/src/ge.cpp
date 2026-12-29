@@ -383,6 +383,32 @@ void Ge::prim(u32 data) {
   hi_cur_ = nullptr;
 }
 
+void Ge::sync(Ar& ar) {
+  ar.tag(0x47453031);
+  ar(reg_)(world_)(view_)(proj_)(tgen_)(bone_)(world_i_)(view_i_)(proj_i_)(tgen_i_)(bone_i_)(base_)(offset_addr_)(origin_)(vaddr_)(iaddr_)(clut_raw_)(prev_signal_)(prev_was_signal_);
+  ar(next_id_);
+  u32 n = static_cast<u32>(queue_.size());
+  ar(n);
+  if (!ar.saving()) queue_.assign(n, List{});
+  for (List& l : queue_) ar(l.id)(l.cb)(l.start)(l.pc)(l.stall)(l.calls)(l.state);
+  std::vector<GeEvent> events = events_;
+  ar(events);
+  events_ = events;
+  ar(cbs_);
+  std::vector<u8> used(cb_used_.begin(), cb_used_.end());
+  ar(used);
+  cb_used_.assign(used.begin(), used.end());
+  std::vector<DispBuf> displays = displays_;
+  ar(displays);
+  displays_ = displays;
+  if (!ar.saving()) {  // derived: made again
+    clut_ok_ = false;
+    clut_dec_fmt_ = -1;
+    hi_.clear();
+    hi_cur_ = nullptr;
+  }
+}
+
 // ---- Internal resolution ----------------------------------------------------------------------------------------------------------------
 namespace {
 constexpr int kShownRows = 272, kShownCols = 480;

@@ -18,6 +18,7 @@
 #include "psprt/cpu.hpp"
 #include "psprt/dispatch.hpp"
 #include "psprt/profile.hpp"
+#include "psprt/state.hpp"
 
 namespace ps2rt { class Disc; }
 
@@ -58,6 +59,14 @@ struct GameQuit {};
 
 enum class WaitKind : u8 { None, Sleep, Delay, Sema, EventFlag, ThreadEnd, Vblank, Io, Audio, Callback, Vpl, Fpl, Mutex };
 
+// What a thread that is not running was doing when it stopped, for a save state (Machine::save_state): it stopped at the entry of a block of the program (a
+// tick that let a more urgent thread run), or inside an HLE call that blocked, whose rest `Cont` says. The host stack that held the call is not saved.
+enum class Park : u8 { None, Block, Hle };
+// What the HLE function does with the result of the wait once it ends (then the call returns to the program): the same lines each blocking function has after
+// its Machine::block(), by name, so that a state can run them again without the function's host frame.
+enum class Cont : u8 { Keep, RetResult, RetZero, Audio, Mutex };
+struct StateReset {};  // thrown through a guest thread that a loaded state replaces
+
 struct Thread {
   u32 id = 0;
   std::string name;
@@ -79,6 +88,12 @@ struct Thread {
   bool saved_intr_disabled = false;  // CpuSuspendIntr state of this thread while it is not the running one (each thread has its own)
   // Event flag / semaphore request.
   u32 need = 0, mode = 0, out_ptr = 0;
+  bool started = false;  // has run program code (a thread that has not starts from its entry whatever the saved registers)
+  bool in_hle = false;   // inside the HLE function of an import call
+  Park park = Park::None;
+  Cont cont = Cont::Keep;
+  u32 cont_a = 0;
+  u64 cont_b = 0;
   std::unique_ptr<Cpu> cpu;
   std::thread host;
   std::condition_variable cv;
@@ -146,6 +161,7 @@ struct Poke { u64 frame; u32 addr; std::vector<u8> bytes; };
 
 struct Options {
   std::string disc, module_path = "PSP_GAME/SYSDIR/BOOT.BIN", ms_root;
+  std::vector<u8> load_state;    // a state (Machine::save_state) to start from instead of the boot of the first thread
   std::string module_file;       // a host file to load the module from instead of the disc (tests, a decrypted ELF kept outside the image)
   u64 frames = 0;                // stop after this many frames (0: run until the game exits)
   bool realtime = false;
@@ -217,7 +233,7 @@ public:
   void make_ready(Thread* t);
   Thread* pick_next();
   // Blocks the calling guest thread: returns the wait result. `timeout_us < 0`: no timeout.
-  s32 block(WaitKind kind, u32 object, s64 timeout_us, bool callbacks = false);
+  s32 block(WaitKind kind, u32 object, s64 timeout_us, bool callbacks = false, Cont cont = Cont::RetResult, u32 cont_a = 0, u64 cont_b = 0);
   void wake(Thread* t, s32 result);       // a waiting thread becomes ready; preemption happens at the next safe point
   void preempt_check();                   // switches to a higher priority ready thread
   void yield_to(Thread* next);            // the baton goes to `next`; returns when the caller runs again
@@ -284,6 +300,31 @@ public:
   u32 intr_stack = 0;
   void call_guest(Cpu& c, u32 addr, u32 a0 = 0, u32 a1 = 0, u32 a2 = 0, u32 a3 = 0);  // call with arguments, result in c.r[2]
   bool in_interrupt = false;
+
+  // ---- save states ------------------------------------------------------------------------------------------------------------------
+  // Every guest thread has a host thread whose stack holds the program's call stack; a state keeps none of it. What it keeps of a thread is where it stopped:
+  // at the entry of a block (`Park::Block`: it continues there in the interpreter, whose time and effects equal the generated code's, ADR 0007) or inside the
+  // HLE call that blocked it (`Park::Hle`: the call finishes by its Cont and the program goes on at the return address). A thread resumed this way has no
+  // generated code's host frames above it; its calls into generated code run as generated code.
+  // The state is taken (or loaded) by the machine's service points: the start of service() and of every round of the idle loop, when `state_hook` says so.
+  // It needs: the program reported its block (Cpu::pc), no guest code running on behalf of the kernel (a callback, a handler: `guest_nesting`), no MPEG in use.
+  int guest_nesting = 0;
+  bool resetting = false;       // a loaded state is replacing the threads: guest threads leave through StateReset
+  std::function<void(bool idle)> state_hook;  // set by the runner; called with the baton, may throw StateReset
+  std::function<void(Ar&)> sync_extra;        // the runner's own state (the sound mixer)
+  std::vector<u8> pending_load;
+  std::atomic<bool> load_pending{false};
+  bool state_safe(bool idle) const;
+  bool save_state(std::vector<u8>& out, bool idle);  // false (nothing written) when not safe
+  // Replaces the machine by a state: arranges that every guest thread unwinds, then run() rebuilds the threads. Throws StateReset on the calling thread.
+  [[noreturn]] void request_load(std::vector<u8> payload);
+  void sync(Ar& ar);                                    // the whole machine (threads in a separate pass: sync_threads)
+  void sync_threads(Ar& ar);
+  void start_resumed_threads();
+  void thread_resume_main(Thread* t, bool service_first, bool idle_first);
+  void finish_cont(Thread* t, Cpu& c, s32 result);
+  int finish_run();            // the end of run(): unwinds the threads, prints the statistics
+  void reload_from_pending();  // run(): after every guest thread left, the pending state replaces the machine and its threads start again
 };
 
 extern Machine* g_machine;
@@ -300,6 +341,13 @@ void bind_imports(Machine& m, const ModuleDesc& module);
 // Called by the generated import stubs: runs the HLE function bound to import `index`.
 void import_call(Cpu& c, u32 index);
 void print_hle_stats();
+// Save state parts of the HLE modules (state_psp.cpp): each writes or reads its own statics.
+void hle_sdk_sync(Machine& m, Ar& ar);
+void hle_atrac_sync(Machine& m, Ar& ar);
+void hle_sas_sync(Ar& ar);
+void hle_misc_sync(Ar& ar);
+void mutex_wait_ended(Machine& m, u32 key, bool lw, Thread* t, s32 result);
+bool mpeg_in_use();  // a movie decoder is set up: a state cannot be taken
 
 #define ARG(n) (c.r[4 + (n)])
 #define RETV(v) (c.r[2] = static_cast<u32>(v))

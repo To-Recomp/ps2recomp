@@ -184,4 +184,7 @@ const HleEntry kTable[] = {
 
 void hle_init_misc() { hle_register_table(kTable, sizeof kTable / sizeof kTable[0]); }
 
+
+void hle_misc_sync(Ar& ar) { ar(g_msg)(g_save); }
+
 }  // namespace psprt
