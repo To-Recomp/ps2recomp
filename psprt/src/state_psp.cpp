@@ -24,6 +24,8 @@ void sync_cpu(Ar& ar, Cpu& c) { ar(c.r)(c.hi)(c.lo)(c.f)(c.fcr31)(c.v)(c.vpfx)(c
 
 }  // namespace
 
+bool Machine::mpeg_active() const { return mpeg_in_use(); }
+
 bool Machine::state_safe(bool idle) const {
   static const bool why = std::getenv("PSPRT_STATE_WHY") != nullptr;  // debugging aid: says why a state cannot be taken
   auto no = [&](const char* reason, const Thread* t = nullptr) {
@@ -262,6 +264,7 @@ void Machine::sync(Ar& ar) {
       }
     }
   }
+  if (!saving) mpeg_reset();  // a state holds no movie: what the machine was decoding when it was loaded is gone
   ge->sync(ar);
   hle_sdk_sync(*this, ar);
   hle_atrac_sync(*this, ar);

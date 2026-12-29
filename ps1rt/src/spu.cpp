@@ -663,6 +663,16 @@ void Spu::render(s16* out, u32 frames, u32 speed) {
   if (i < frames) s.generate(out + i * 2, frames - i);  // consumer is ahead of emulated time
 }
 
+u32 Spu::queued() {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->ring_count;
+}
+
+void Spu::trim_queue(u32 frames) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->ring_count > frames) impl_->ring_count = frames;
+}
+
 void Spu::dma_write(const u32* words, u32 count) {
   Impl& s = *impl_;
   std::lock_guard<std::mutex> lk(s.mu);

@@ -25,7 +25,7 @@
 #include "ps1rt/watch.hpp"
 #include "ps1rt/machine.hpp"
 #include "ps2rt/disc.hpp"
-#include "ps2rt/state_file.hpp"
+#include "ps2rt/state_jobs.hpp"
 #include <condition_variable>
 #include <mutex>
 #include <atomic>
@@ -355,14 +355,8 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
   if (o.data_dir.empty())
     if (const char* d = std::getenv("RECOMPLAUNCHER_DATA")) o.data_dir = d;
   const ps2rt::StateFiles states(o.data_dir, "ps1", fnv1a(exe.data(), exe.size()) ^ (static_cast<u64>(c.cycles_per_instruction) << 56), kStateVersion);
-  struct Job {
-    bool pending = false, done = false, save = false, scripted = false;
-    int slot = 1;
-    bool ok = false;
-    ps2rt::StateMessage msg = ps2rt::StateMessage::NotNow;
-  } job;
-  std::mutex job_mu;
-  std::condition_variable job_cv;
+  ps2rt::StateJobs jobs;
+  long pause_queue = -1;  // sound queued when the pause began: what a state action that ran the paused game on made is dropped again
   bool start_from_state = false;
   if (o.load_state) {
     std::vector<u8> payload;
@@ -388,17 +382,9 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       window = std::make_unique<SdlFrontend>(m, o.title, o.scale_given ? o.scale : 0, o.fullscreen, o.frames == 0, states.available());
       window->set_state_hooks(
           [&](bool save, int slot, bool french) -> std::pair<bool, std::string> {
-            std::unique_lock<std::mutex> lk(job_mu);
-            job = Job{};
-            job.pending = true;
-            job.save = save;
-            job.slot = slot;
             // The game thread takes it at its next frame boundary (a paused game polls); a machine that never gets to a safe point answers "not now".
-            if (!job_cv.wait_for(lk, std::chrono::seconds(3), [&] { return job.done; })) {
-              job.pending = false;
-              return {false, ps2rt::state_message_text(ps2rt::StateMessage::NotNow, slot, french)};
-            }
-            return {job.ok, ps2rt::state_message_text(job.msg, slot, french)};
+            const ps2rt::StateJobs::Answer r = jobs.request(save, slot, std::chrono::seconds(3));
+            return {r.ok, ps2rt::state_message_text(r.msg, slot, french)};
           },
           [&](int slot, bool french) -> std::pair<bool, std::string> {
             const ps2rt::StateSlotStat st = states.stat(slot);
@@ -521,11 +507,9 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
 #endif
   };
   auto service_job = [&] {
-    std::unique_lock<std::mutex> lk(job_mu);
-    if (!job.pending || !m.state_safe()) return;  // not at a block entry of the program (a BIOS call is being served): the next frame boundary
-    const Job j = job;
-    job.pending = false;
-    lk.unlock();
+    // A save needs a block entry outside a BIOS call (the next frame boundary otherwise); a load replaces everything and can be done anywhere.
+    ps2rt::StateJobs::Job j;
+    if (!jobs.take([&](const ps2rt::StateJobs::Job& x) { return !x.save || m.state_safe(); }, j)) return;
     ps2rt::StateMessage msg = ps2rt::StateMessage::NotNow;
     bool ok = false, loaded = false;
     if (j.save) {
@@ -555,14 +539,9 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
       }
     }
     if (j.scripted) std::fprintf(stderr, "[frame %llu] %s\n", static_cast<unsigned long long>(m.gpu.frames()), ps2rt::state_message_text(msg, j.slot, false).c_str());
-    {
-      std::lock_guard<std::mutex> g(job_mu);
-      job.done = true;
-      job.ok = ok;
-      job.msg = msg;
-    }
-    job_cv.notify_all();
+    jobs.answer(ok, msg);
     if (loaded) {
+      pause_queue = -1;
       last_frame = m.gpu.frames();
 #ifdef PS1RT_SDL
       if (window) window->publish_frame();
@@ -682,10 +661,7 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     }
     for (const auto& s : o.save_states) {
       if (s.first != f) continue;
-      std::lock_guard<std::mutex> g(job_mu);
-      job = Job{};
-      job.pending = job.save = job.scripted = true;
-      job.slot = s.second;
+      jobs.post_scripted(true, s.second);
     }
     service_job();
     if (f % 120 == 0) m.sio.flush();  // a save reaches the card file within two seconds, not only when the game ends (a kill or a crash must not lose it)
@@ -694,16 +670,17 @@ int run_game(int argc, char** argv, void (*register_game)(), const char* title) 
     if (window) {
       // Pause (the overlay is open): the game and the sound stand still between two frames; the pace starts over when it goes on.
       if (window->paused()) {
+        // The sound the game made while it ran on for a state action is dropped: a paused game is silent and nothing of it queues up behind the menu.
+        if (pause_queue >= 0) m.spu.trim_queue(static_cast<u32>(pause_queue));
+        else pause_queue = static_cast<long>(m.spu.queued());
         while (window->paused() && !quit_requested) {
           service_job();
           // A state action that cannot be done here (a BIOS call is being served at this frame boundary) lets the game run on to a place where it can,
-          // and the pause goes on at the next frame.
-          {
-            std::lock_guard<std::mutex> g(job_mu);
-            if (job.pending) break;
-          }
+          // for a bounded time; the pause goes on at the next frame.
+          if (jobs.run_on(false)) break;
           std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        if (!window->paused()) pause_queue = -1;
         pace_init = false;
       }
     }

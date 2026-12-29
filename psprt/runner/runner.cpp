@@ -19,7 +19,7 @@
 #include "psprt/control.hpp"
 #include "psprt/ge.hpp"
 #include "psprt/machine.hpp"
-#include "ps2rt/state_file.hpp"
+#include "ps2rt/state_jobs.hpp"
 #ifdef PSPRT_SDL
 #include "sdl_frontend.hpp"
 #include "shell.hpp"
@@ -234,28 +234,14 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
     }
     void quit() override { m.quitting = true; m.stop_flag = true; }
   } host(machine);
-  // State jobs: the menu's and the controls' (main thread, which waits), --save-state (the frame hook). The machine's thread takes one at its next service
-  // point where the state is safe (Machine::state_safe) and answers.
-  struct Job {
-    bool pending = false, done = false, save = false, scripted = false, ok = false;
-    int slot = 1;
-    ps2rt::StateMessage msg = ps2rt::StateMessage::NotNow;
-  } job;
-  std::mutex job_mu;
-  std::condition_variable job_cv;
+  // State jobs: the menu's and the controls' (the main thread, which waits), --save-state (the frame hook). The machine's thread takes one at its next service
+  // point: a save where the state is safe (Machine::state_safe), a load anywhere (it replaces everything, whatever the machine is doing).
+  ps2rt::StateJobs jobs;
   machine.sync_extra = [&](Ar& ar) { audio.sync(ar); };
   machine.state_hook = [&](bool idle) {
-    {
-      std::lock_guard<std::mutex> g(job_mu);
-      if (!job.pending) return;
-    }
-    if (!machine.state_safe(idle)) return;
-    Job j;
-    {
-      std::lock_guard<std::mutex> g(job_mu);
-      j = job;
-      job.pending = false;
-    }
+    if (!jobs.pending()) return;
+    ps2rt::StateJobs::Job j;
+    if (!jobs.take([&](const ps2rt::StateJobs::Job& x) { return x.save ? machine.state_safe(idle) : machine.load_possible(); }, j)) return;
     ps2rt::StateMessage msg = ps2rt::StateMessage::NotNow;
     bool ok = false;
     std::vector<u8> payload;
@@ -277,46 +263,23 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
       }
     }
     if (j.scripted) std::fprintf(stderr, "[frame %llu] %s\n", static_cast<unsigned long long>(machine.frames_shown), ps2rt::state_message_text(msg, j.slot, false).c_str());
-    {
-      std::lock_guard<std::mutex> g(job_mu);
-      job.done = true;
-      job.ok = ok;
-      job.msg = msg;
-    }
-    job_cv.notify_all();
+    jobs.answer(ok, msg);
     if (loaded) machine.request_load(std::move(payload));  // does not return
-  };
-  auto post_scripted = [&](int slot) {
-    std::lock_guard<std::mutex> g(job_mu);
-    job = Job{};
-    job.pending = job.save = job.scripted = true;
-    job.slot = slot;
   };
   auto prev_frame_hook = machine.frame_hook;
   machine.frame_hook = [&, prev_frame_hook] {
     for (const auto& s : save_states)
-      if (s.first == machine.frames_shown) post_scripted(s.second);
+      if (s.first == machine.frames_shown) jobs.post_scripted(true, s.second);
     if (prev_frame_hook) prev_frame_hook();
   };
 #ifdef PSPRT_SDL
   if (ui) {
-    ui->set_job_pending([&] {
-      std::lock_guard<std::mutex> g(job_mu);
-      return job.pending;
-    });
+    // A paused machine runs on for a waiting action only while it can still be done, and for a bounded time (a refused action leaves it paused).
+    ui->set_job_pending([&] { return jobs.run_on(machine.mpeg_active()); });
     ui->set_state_hooks(
         [&](bool save, int slot, bool french) -> std::pair<bool, std::string> {
-          std::unique_lock<std::mutex> lk(job_mu);
-          job = Job{};
-          job.pending = true;
-          job.save = save;
-          job.slot = slot;
-          // The machine's thread takes it at its next service point where the state is safe; a machine that never gets there answers "not now".
-          if (!job_cv.wait_for(lk, std::chrono::seconds(3), [&] { return job.done; })) {
-            job.pending = false;
-            return {false, ps2rt::state_message_text(ps2rt::StateMessage::NotNow, slot, french)};
-          }
-          return {job.ok, ps2rt::state_message_text(job.msg, slot, french)};
+          const ps2rt::StateJobs::Answer r = jobs.request(save, slot, std::chrono::seconds(3));
+          return {r.ok, ps2rt::state_message_text(r.msg, slot, french)};
         },
         [&](int slot, bool french) -> std::pair<bool, std::string> {
           const ps2rt::StateSlotStat st = states.stat(slot);

@@ -22,3 +22,7 @@ Files: `<data>/states/psp-slot<N>.state` with the module's text hash and a layou
 ## Verified
 
 Pictures after a load in a new process equal the uninterrupted run's for 300 to 600 frames at saves in battle, menus and the field of the Full Voice Edition route (frames 1800, 2500, 3000, 4300, 4800, 6500, 8200); the sound written by `--wav` after the load equals the tail of the uninterrupted run's byte for byte (save at 4300, 600 frames).
+
+## Loads are not refused for what the machine is doing
+
+A save needs a safe point and no movie decoder; a load replaces everything (the decoder is reset by it), so it is taken at the first service point whatever runs, including during a movie (a restarted player can load at once). A paused game runs on for a waiting action only while it can still succeed and for at most a second (`StateJobs::run_on`); a save that can never succeed (movie) is refused at once, the pause stays, and the sound made while running on is dropped (PSP: not queued while paused; PS1: the queue is trimmed back to its length at the pause).

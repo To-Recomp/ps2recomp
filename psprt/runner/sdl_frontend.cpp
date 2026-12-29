@@ -168,6 +168,7 @@ bool SdlFrontend::paused() const { return impl_->shell->paused(); }
 // queue fills at the rate the device empties it and the device clock keeps pacing the game (no backlog, nothing dropped).
 void SdlFrontend::queue_audio(const s16* stereo, u32 frames) {
   Impl& s = *impl_;
+  if (s.shell->paused()) return;  // a paused game that runs on for a state action makes no sound: the queue does not grow behind the menu
   const int n = impl_->shell->speed();
   if (n <= 1) {
     s.fast_n = 0;

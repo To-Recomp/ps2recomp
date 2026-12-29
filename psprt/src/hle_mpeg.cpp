@@ -444,5 +444,9 @@ void hle_init_mpeg() { hle_register_table(kTable, sizeof kTable / sizeof kTable[
 
 
 bool mpeg_in_use() { return g.inited || g.created; }
+void mpeg_reset() {
+  g.~Ctx();
+  new (&g) Ctx();
+}
 
 }  // namespace psprt
