@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ps2rt/kernel.hpp"
+#include "ps2rt/runtime.hpp"
 
 using namespace ps2rt;
 
@@ -85,9 +86,10 @@ struct Env {
   std::unique_ptr<Memory> mem = std::make_unique<Memory>();
   VirtualClock clock;
   std::unique_ptr<Kernel> kernel;
-  explicit Env(double vblank_hz = 0) {
+  explicit Env(double vblank_hz = 0, u32 ns_per_poll = 0) {
     KernelConfig cfg;
     cfg.clock = &clock;
+    cfg.ns_per_poll = ns_per_poll;
     cfg.vblank_hz = vblank_hz;
     kernel = std::make_unique<Kernel>(*mem, cfg);
     g_log.clear();
@@ -329,6 +331,35 @@ void test_handler_gp_at_idle() {
     sys(c, SLEEP_THREAD);
   });
   CHECK(g_handler_gp == 0x5DD4F0u);
+}
+
+// A handler that waits for the clock to move (a DMA channel that finishes in guest time) must see it move while it runs: handlers run
+// in time slices like threads, the clock is charged at the end of each. (Charged only when the handler returned, it would never end.)
+VirtualClock* g_wait_clock = nullptr;
+long g_wait_polls = 0;
+bool g_wait_done = false;
+void waiting_handler(Cpu& c) {
+  const u64 t0 = g_wait_clock->now_ns();
+  while (g_wait_clock->now_ns() < t0 + 1000000 && g_wait_polls < 5000000) {
+    ++g_wait_polls;
+    poll(c);
+  }
+  g_wait_done = g_wait_clock->now_ns() >= t0 + 1000000;
+  sys(c, I_WAKEUP, static_cast<u32>(g_alarm_main));
+}
+
+void test_handler_waits_for_time() {
+  Env e(0, 10);
+  Env::table({{0x100100, waiting_handler}});
+  g_wait_clock = &e.clock;
+  g_wait_polls = 0;
+  g_wait_done = false;
+  e.kernel->run([](Cpu& c) {
+    g_alarm_main = sys(c, GET_THREAD_ID);
+    sys(c, SET_ALARM, 100, 0x100100, 0);
+    sys(c, SLEEP_THREAD);
+  });
+  CHECK(g_wait_done);
 }
 
 void test_alarm_release() {
@@ -711,6 +742,7 @@ int main() {
   run_order(1, "high low");   // SA_THPRI: the more urgent waiter first
   test_alarm();
   test_alarm_release();
+  test_handler_waits_for_time();
   test_handler_gp_at_idle();
   test_vblank_interrupts();
   test_faults_and_deadlock();
