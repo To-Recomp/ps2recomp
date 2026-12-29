@@ -581,6 +581,7 @@ int main(int argc, char** argv) {
   std::string iso;
   std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
   std::string wav_path;  // headless: the sound the machine produces, 48 kHz 16-bit stereo, kept valid while it grows
+  std::string ipu_trace;
   bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false, gs_sync = false, vu_sync = false;
   std::string gs_kind = "software";                    // --gs software|gl|auto: what draws (the software rasterizer is the reference; auto: the OpenGL backend in a window that can have a context, software otherwise)
   bool gs_compare = false;                             // --gs-compare: the OpenGL backend draws beside the software one and the two are compared
@@ -630,6 +631,7 @@ int main(int argc, char** argv) {
     else if (a == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
     else if (a == "--sys-log") cfg.trace_syscalls = true;
     else if (a == "--hw-log") hw_log = true;
+    else if (a == "--ipu-trace" && i + 1 < argc) ipu_trace = argv[++i];
     else if (a == "--profile") profile = true;
     else if (a == "--watch" && i + 1 < argc) {
       ps2rt::trace_watch(static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0)));
@@ -844,6 +846,7 @@ int main(int argc, char** argv) {
     gif_stats = [&gif] { return gif.stats(); };
     ps2rt::EeHardware hardware(*mem, kernel, iop, gs, gif, vif1);
     hardware.log = hw_log;
+    if (!ipu_trace.empty()) hardware.trace_ipu(ipu_trace);
     mem->hardware = &hardware;
     struct StoreWatch {
       ps2rt::Kernel* kernel;
