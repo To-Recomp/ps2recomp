@@ -115,7 +115,20 @@ struct Cdrom::Impl {
 
   // ---- time ----
   u64 t = 0, now = 0;
-  std::multimap<u64, std::function<void()>> events;
+  // What happens at a given cycle. Plain data (never a closure) so that the schedule can be saved with the rest of the machine.
+  enum class Effect : u8 { None, MotorOn, InitDone, MotorOff, MotorOffSeekErr };
+  struct Ev {
+    enum Kind : u8 { First, Second, Seek, Sector, TryExec, Flush } kind = First;
+    Sec sec = Sec::Block;       // Second: how it holds back / is dropped by a command
+    Effect effect = Effect::None;
+    bool use_stat = false;      // Second: the first byte of the response is stat() | stat_or when it is delivered
+    u8 stat_or = 0, what = 0;   // Seek: the Act the head ends up in
+    u64 gen = 0;                // Second (Drop): drop_gen; Seek, Sector: stream_gen
+    u64 when = 0;               // Sector: the time of that sector
+    u32 target = 0;             // Seek
+    Resp r;
+  };
+  std::multimap<u64, Ev> events;
 
   // ---- audio ----
   struct AF {
@@ -134,7 +147,48 @@ struct Cdrom::Impl {
   std::vector<xa::Frame> xout;
 
   // ------------------------------------------------------------------------------------------------------------------------------
-  void at(u64 when, std::function<void()> fn) { events.emplace(when, std::move(fn)); }
+  void at(u64 when, Ev ev) { events.emplace(when, std::move(ev)); }
+  void at_simple(u64 when, Ev::Kind kind) {
+    Ev e;
+    e.kind = kind;
+    at(when, e);
+  }
+  void fire(const Ev& e) {
+    switch (e.kind) {
+      case Ev::First:
+        --first_pending;
+        post(e.r);
+        break;
+      case Ev::Second: {
+        if (e.sec == Sec::Drop) {
+          if (e.gen != drop_gen) return;
+          drop_pending = false;
+        }
+        if (e.sec == Sec::Block) --block_count;
+        switch (e.effect) {
+          case Effect::None: break;
+          case Effect::MotorOn: motor = true; break;
+          case Effect::InitDone: init_pending = false; break;
+          case Effect::MotorOff: motor = false; break;
+          case Effect::MotorOffSeekErr: motor = false; seek_err = true; break;
+        }
+        Resp r = e.r;
+        if (e.use_stat) r.b[0] = static_cast<u8>(stat() | e.stat_or);
+        post(r);
+        break;
+      }
+      case Ev::Seek:
+        if (e.gen != stream_gen) return;
+        seeking = false;
+        pos = e.target;
+        if (static_cast<Act>(e.what) == Act::Idle) have_last = false;  // a seek leaves the head ON the target: a following ReadN starts there
+        load_header(e.target);
+        break;
+      case Ev::Sector: sector_tick(e.when, e.gen); break;
+      case Ev::TryExec: try_exec(); break;
+      case Ev::Flush: flush(); break;
+    }
+  }
   u64 period() const { return (mode & 0x80) ? kSector1x / 2 : kSector1x; }
 
   u8 stat() const {
@@ -215,24 +269,34 @@ struct Cdrom::Impl {
 
   void first(const Resp& r, u64 latency = kAckLatency) {
     ++first_pending;
-    at(t + latency - kExecDelay, [this, r] {
-      --first_pending;
-      post(r);
-    });
+    Ev e;
+    e.kind = Ev::First;
+    e.r = r;
+    at(t + latency - kExecDelay, e);
   }
   u64 first_due(u64 latency = kAckLatency) const { return t + latency - kExecDelay; }
-  void second(Sec kind, u64 due, std::function<Resp()> make) {
-    const u64 gen = drop_gen;
+  // A second response `r`, delivered at `due`; `effect` happens just before. With `use_stat` its first byte is the drive status of that moment
+  // OR `stat_or` (r.b[0] is then ignored).
+  void second(Sec kind, u64 due, const Resp& r, Effect effect = Effect::None, bool use_stat = false, u8 stat_or = 0) {
     if (kind == Sec::Block) ++block_count;
     if (kind == Sec::Drop) drop_pending = true;
-    at(due, [this, kind, gen, make] {
-      if (kind == Sec::Drop) {
-        if (gen != drop_gen) return;
-        drop_pending = false;
-      }
-      if (kind == Sec::Block) --block_count;
-      post(make());
-    });
+    Ev e;
+    e.kind = Ev::Second;
+    e.sec = kind;
+    e.gen = drop_gen;
+    e.effect = effect;
+    e.use_stat = use_stat;
+    e.stat_or = stat_or;
+    e.r = r;
+    at(due, e);
+  }
+  // A response whose first byte is the status at delivery time (| `stat_or`), followed by `rest`.
+  static Resp lazy(u8 type, std::initializer_list<u8> rest) {
+    Resp r;
+    r.type = type;
+    r.b[r.n++] = 0;
+    for (u8 x : rest) r.b[r.n++] = x;
+    return r;
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------
@@ -316,13 +380,12 @@ struct Cdrom::Impl {
     play_track = disc.subq(target).track;
     if (cost) {
       seeking = true;
-      at(done, [this, gen, target, what] {
-        if (gen != stream_gen) return;
-        seeking = false;
-        pos = target;
-        if (what == Act::Idle) have_last = false;  // a seek leaves the head ON the target: a following ReadN starts there
-        load_header(target);
-      });
+      Ev e;
+      e.kind = Ev::Seek;
+      e.gen = gen;
+      e.target = target;
+      e.what = static_cast<u8>(what);
+      at(done, e);
     } else {
       pos = target;
       if (what == Act::Idle) have_last = false;
@@ -330,7 +393,11 @@ struct Cdrom::Impl {
     }
     if (what != Act::Idle) {
       const u64 first_sector = done + period();
-      at(first_sector, [this, first_sector, gen] { sector_tick(first_sector, gen); });
+      Ev e;
+      e.kind = Ev::Sector;
+      e.when = first_sector;
+      e.gen = gen;
+      at(first_sector, e);
     }
     return done;
   }
@@ -355,7 +422,13 @@ struct Cdrom::Impl {
     }
     if (act == Act::Play) play_sector();
     else read_sector();
-    if (gen == stream_gen && act != Act::Idle) at(next, [this, next, gen] { sector_tick(next, gen); });
+    if (gen == stream_gen && act != Act::Idle) {
+      Ev e;
+      e.kind = Ev::Sector;
+      e.when = next;
+      e.gen = gen;
+      at(next, e);
+    }
   }
 
   void play_sector() {
@@ -485,7 +558,7 @@ struct Cdrom::Impl {
     if (was_blocked) {
       was_blocked = false;
       exec_at = t + kExecDelay;
-      at(exec_at, [this] { try_exec(); });
+      at_simple(exec_at, Ev::TryExec);
     }
   }
   u64 exec_at = 0;
@@ -600,10 +673,7 @@ struct Cdrom::Impl {
         if (motor) return first(err(0x20));
         first(mk(3, {stat()}));
         motor = false;
-        second(Sec::Block, first_due() + kSpinUp, [this] {
-          motor = true;
-          return mk(2, {stat()});
-        });
+        second(Sec::Block, first_due() + kSpinUp, lazy(2, {}), Effect::MotorOn, true);
         return;
       }
 
@@ -615,7 +685,7 @@ struct Cdrom::Impl {
         motor = false;
         pos = disc.tracks().front().index1;
         have_last = false;
-        second(Sec::Drop, first_due() + delay, [this] { return mk(2, {stat()}); });
+        second(Sec::Drop, first_due() + delay, lazy(2, {}), Effect::None, true);
         return;
       }
 
@@ -624,7 +694,7 @@ struct Cdrom::Impl {
         const u64 delay = active ? ((mode & 0x80) ? kPause2x : kPause1x) : kPauseIdle;
         first(mk(3, {stat()}));
         abort_stream();
-        second(Sec::Block, first_due() + delay, [this] { return mk(2, {stat()}); });
+        second(Sec::Block, first_due() + delay, lazy(2, {}), Effect::None, true);
         return;
       }
 
@@ -637,10 +707,7 @@ struct Cdrom::Impl {
         setloc_pending = false;
         first(mk(3, {stat()}), kInitLatency);
         init_pending = true;
-        second(Sec::Free, first_due(kInitLatency) + kGetIdDelay + (was_on ? 0 : kSpinUp), [this] {
-          init_pending = false;
-          return mk(2, {stat()});
-        });
+        second(Sec::Free, first_due(kInitLatency) + kGetIdDelay + (was_on ? 0 : kSpinUp), lazy(2, {}), Effect::InitDone, true);
         return;
       }
 
@@ -693,13 +760,10 @@ struct Cdrom::Impl {
         first(mk(3, {stat()}));
         if (p[0] == 1) {
           abort_stream();
-          second(Sec::Block, first_due() + kSeekBase + kSpinUp / 8, [this] { return mk(2, {stat()}); });
+          second(Sec::Block, first_due() + kSeekBase + kSpinUp / 8, lazy(2, {}), Effect::None, true);
         } else {  // sessions that do not exist: a seek error, twice
-          second(Sec::Block, first_due() + kSeekBase * 8, [this] {
-            motor = false;
-            return mk(5, {0x06, 0x40});
-          });
-          second(Sec::Block, first_due() + kSeekBase * 16, [] { return mk(5, {0x06, 0x40}); });
+          second(Sec::Block, first_due() + kSeekBase * 8, mk(5, {0x06, 0x40}), Effect::MotorOff);
+          second(Sec::Block, first_due() + kSeekBase * 16, mk(5, {0x06, 0x40}));
         }
         return;
       }
@@ -733,13 +797,9 @@ struct Cdrom::Impl {
         const u64 done = start_motion(Act::Idle, target);
         const u64 due = std::max(done, first_due() + 1);
         if (bad) {
-          second(Sec::Block, due + kCpuHz / 4, [this] {
-            motor = false;
-            seek_err = true;
-            return mk(5, {stat(), 0x04});
-          });
+          second(Sec::Block, due + kCpuHz / 4, lazy(5, {0x04}), Effect::MotorOffSeekErr, true);
         } else {
-          second(Sec::Block, due, [this] { return mk(2, {stat()}); });
+          second(Sec::Block, due, lazy(2, {}), Effect::None, true);
         }
         return;
       }
@@ -751,15 +811,15 @@ struct Cdrom::Impl {
         first(mk(3, {stat()}));
         const u64 due = first_due() + kGetIdDelay;
         if (!disc.opened()) {
-          second(Sec::Block, due, [] { return mk(5, {0x08, 0x40, 0, 0, 0, 0, 0, 0}); });
+          second(Sec::Block, due, mk(5, {0x08, 0x40, 0, 0, 0, 0, 0, 0}));
         } else if (disc.tracks().front().audio) {
-          second(Sec::Block, due, [this] { return mk(5, {static_cast<u8>(stat() | kStatIdErr), 0x90, 0, 0, 0, 0, 0, 0}); });
+          second(Sec::Block, due, lazy(5, {0x90, 0, 0, 0, 0, 0, 0}), Effect::None, true, kStatIdErr);
         } else if (region && disc.tracks().front().mode2) {
           const u8 c = static_cast<u8>(region);
-          second(Sec::Block, due, [this, c] { return mk(2, {stat(), 0x00, 0x20, 0x00, 'S', 'C', 'E', c}); });
+          second(Sec::Block, due, lazy(2, {0x00, 0x20, 0x00, 'S', 'C', 'E', c}), Effect::None, true);
         } else {
           const u8 type = disc.tracks().front().mode2 ? 0x20 : 0x00;
-          second(Sec::Block, due, [this, type] { return mk(5, {static_cast<u8>(stat() | kStatIdErr), 0x80, type, 0, 0, 0, 0, 0}); });
+          second(Sec::Block, due, lazy(5, {0x80, type, 0, 0, 0, 0, 0}), Effect::None, true, kStatIdErr);
         }
         return;
       }
@@ -805,22 +865,20 @@ struct Cdrom::Impl {
         }
         first(mk(3, {stat()}));
         if (found) {
-          second(Sec::Block, first_due() + kReadTocDelay / 8, [q] {
-            Resp r = mk(2, {});
-            std::memcpy(r.b, q, 11);
-            r.n = 11;
-            return r;
-          });
+          Resp toc = mk(2, {});
+          std::memcpy(toc.b, q, 11);
+          toc.n = 11;
+          second(Sec::Block, first_due() + kReadTocDelay / 8, toc);
         } else {  // not in the TOC: a timeout of about six seconds, then error
-          second(Sec::Block, first_due() + 6ull * kCpuHz, [this] { return mk(5, {static_cast<u8>(stat() | kStatSeekErr), 0x04}); });
-          second(Sec::Block, first_due() + 7ull * kCpuHz, [this] { return mk(5, {static_cast<u8>(stat() | kStatSeekErr), 0x04}); });
+          second(Sec::Block, first_due() + 6ull * kCpuHz, lazy(5, {0x04}), Effect::None, true, kStatSeekErr);
+          second(Sec::Block, first_due() + 7ull * kCpuHz, lazy(5, {0x04}), Effect::None, true, kStatSeekErr);
         }
         return;
       }
 
       case 0x1e:  // ReadTOC
         first(mk(3, {stat()}), kInitLatency);
-        second(Sec::Block, first_due(kInitLatency) + kReadTocDelay, [this] { return mk(2, {stat()}); });
+        second(Sec::Block, first_due(kInitLatency) + kReadTocDelay, lazy(2, {}), Effect::None, true);
         return;
 
       default:  // Sync (00h), the unused numbers, Video CD, the secret unlock commands: all refused
@@ -886,7 +944,7 @@ struct Cdrom::Impl {
     cmd_byte = v;
     cmd_pending = true;
     exec_at = t + kExecDelay;
-    at(exec_at, [this] { try_exec(); });
+    at_simple(exec_at, Ev::TryExec);
   }
 
   void ack(u8 v) {
@@ -894,7 +952,7 @@ struct Cdrom::Impl {
     if (v & 0x40) nparam = 0;
     if (int_flag == 0) {
       resp_rd = resp_total = 0;
-      at(t + kRedeliver, [this] { flush(); });
+      at_simple(t + kRedeliver, Ev::Flush);
     }
     update_line();
   }
@@ -982,6 +1040,32 @@ struct Cdrom::Impl {
 };
 
 // ----------------------------------------------------------------------------------------------------------------------------------
+void Cdrom::sync(Ar& ar) {
+  Impl& d = *impl_;
+  ar.tag(0x43445231);
+  std::lock_guard<std::mutex> lk(d.amx);
+  ar(d.index)(d.int_enable)(d.int_flag)(d.line)(d.param)(d.nparam)(d.cur_resp)(d.resp_rd)(d.resp_total)(d.cmd_pending)(d.cmd_byte)(d.bfrd)(d.cur_sec)(d.data)(d.sm_buf);
+  ar(d.cur_valid)(d.cur_lba)(d.data_size)(d.data_pos)(d.pad_pos)(d.dma_bytes)(d.sm_pos)(d.bfwr)(d.sm_ci)(d.dma_note);
+  std::vector<Resp> waiting(d.waiting.begin(), d.waiting.end());
+  ar(waiting);
+  d.waiting.assign(waiting.begin(), waiting.end());
+  ar(d.pend)(d.pend_resp)(d.pend_has_sec)(d.pend_sec)(d.pend_lba)(d.first_pending)(d.block_count)(d.drop_pending)(d.init_pending)(d.drop_gen);
+  ar(d.motor)(d.seek_err)(d.id_err)(d.shell)(d.disc_absent)(d.spin_done)(d.seeking)(d.act)(d.mode)(d.filter_file)(d.filter_chan)(d.muted)(d.pos)(d.last_pos)(d.have_last);
+  ar(d.setloc)(d.setloc_pending)(d.ff_dir)(d.play_track)(d.last_hdr)(d.last_hdr_valid)(d.stream_gen)(d.t)(d.now)(d.exec_at)(d.was_blocked);
+  struct Rec { u64 when; Impl::Ev ev; };
+  std::vector<Rec> events;
+  for (const auto& e : d.events) events.push_back({e.first, e.second});
+  ar(events);
+  d.events.clear();
+  for (const Rec& e : events) d.events.emplace(e.when, e.ev);
+  ar(d.atv_new)(d.atv)(d.adp_mute)(d.ring)(d.ring_head)(d.ring_count);
+  u32 xa = 0;
+  for (u32 i = 0; i < d.ring_count; ++i) xa += d.ring[(d.ring_head + i) % d.ring.size()].xa ? 1 : 0;
+  d.xa_count = xa;
+  d.xdec.sync(ar);
+  d.xrs.sync(ar);
+}
+
 Cdrom::Cdrom(Machine& machine) : impl_(new Impl(machine)) {}
 Cdrom::~Cdrom() { delete impl_; }
 
@@ -1091,9 +1175,9 @@ void Cdrom::tick(u64 now) {
   while (!d.events.empty() && d.events.begin()->first <= now) {
     auto it = d.events.begin();
     d.t = it->first;
-    auto fn = std::move(it->second);
+    const Impl::Ev ev = it->second;
     d.events.erase(it);
-    fn();
+    d.fire(ev);
   }
   d.t = std::max(d.m.cpu.cycles, d.now);
 }

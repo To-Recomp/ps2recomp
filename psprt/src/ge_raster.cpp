@@ -107,6 +107,7 @@ bool Ge::setup_target() {
     return kVramBase | (ptr & 0x001fffffu);
   };
   const u32 fb = buffer_addr(reg_[0x9c], reg_[0x9d]);
+  T.fb_addr = fb;
   T.sx1 = static_cast<int>(reg_[0xd4] & 0x3ff);
   T.sy1 = static_cast<int>((reg_[0xd4] >> 10) & 0x3ff);
   T.sx2 = static_cast<int>(reg_[0xd5] & 0x3ff) + 1;
@@ -130,6 +131,7 @@ bool Ge::setup_target() {
   T.z_stride = static_cast<int>(reg_[0x9f] & 0x7ff);
   if (T.ztest || T.clear_depth) {
     const u32 zb = buffer_addr(reg_[0x9e], reg_[0x9f]);
+    T.zb_addr = zb;
     if (T.z_stride) T.zb = mem(zb, static_cast<u32>(T.sy2 * T.z_stride * 2));
     if (!T.zb) {
       T.ztest = T.zwrite = false;
@@ -897,9 +899,15 @@ void Ge::fragment(int x, int y, float z, float iw, float u, float v, const float
 
 // ---- Primitives -----------------------------------------------------------------------------------------------------------------------
 void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
-  ++triangles;
+  if (hs_ == 1) ++triangles;
   prof::Scope stage(prof::kGeTriangle);
   Vtx a = a0, b = b0, c = c0;
+  if (hs_ > 1) {  // on a hi-res copy: the same triangle with its screen coordinates multiplied
+    const float s = static_cast<float>(hs_);
+    a.x *= s; a.y *= s; b.x *= s; b.y *= s; c.x *= s; c.y *= s;
+  } else if (hi_cur_) {
+    note_dirty(std::min({a.x, b.x, c.x}), std::min({a.y, b.y, c.y}), std::max({a.x, b.x, c.x}), std::max({a.y, b.y, c.y}));
+  }
   float area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
   if (area == 0 || std::isnan(area)) return;
   if (!t_.through && !t_.clear && (reg_[0x1d] & 1)) {
@@ -909,7 +917,7 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
     std::swap(b, c);
     area = -area;
   }
-  if (t_.tex) {
+  if (t_.tex && hs_ == 1) {  // the level of detail of the 1x draw stays for the copy
     auto texel_uv = [&](const Vtx& p, float& tu, float& tv) {
       tu = t_.through ? p.u : p.u / p.iw * static_cast<float>(tex_.w);
       tv = t_.through ? p.v : p.v / p.iw * static_cast<float>(tex_.h);
@@ -1045,6 +1053,7 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
   const bool independent = !T.tex || !texture_overlaps_target(T);
   if (span_rows) draw_rows(box, independent, miny, maxy + 1, rows_span);
   else draw_rows(box, independent, miny, maxy + 1, rows_pixels);
+  if (hs_ > 1) return;
   const u64 inside = inside_total.load(std::memory_order_relaxed);
   triangle_pixels += inside;
   if (T.tex) textured_pixels += inside;
@@ -1068,9 +1077,16 @@ bool Ge::texture_overlaps_target(const Target& T) const {
   return false;
 }
 
-void Ge::rect(const Vtx& a, const Vtx& b) {
-  ++sprites;
+void Ge::rect(const Vtx& a_in, const Vtx& b_in) {
+  if (hs_ == 1) ++sprites;
   prof::Scope stage(prof::kGeSprite);
+  Vtx a = a_in, b = b_in;
+  if (hs_ > 1) {
+    const float s = static_cast<float>(hs_);
+    a.x *= s; a.y *= s; b.x *= s; b.y *= s;
+  } else if (hi_cur_) {
+    note_dirty(std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y));
+  }
   if (a.x == b.x || a.y == b.y) return;
   const float x0 = std::min(a.x, b.x), x1 = std::max(a.x, b.x), y0 = std::min(a.y, b.y), y1 = std::max(a.y, b.y);
   const int ix0 = std::max(t_.sx1, static_cast<int>(std::ceil(x0 - 0.5f))), ix1 = std::min(t_.sx2, static_cast<int>(std::ceil(x1 - 0.5f))),
@@ -1078,13 +1094,15 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
   const bool through = t_.through;
   const float au = through ? a.u : a.u / a.iw, av = through ? a.v : a.v / a.iw, bu = through ? b.u : b.u / b.iw, bv = through ? b.v : b.v / b.iw;
   const float du = (bu - au) / (b.x - a.x), dv = (bv - av) / (b.y - a.y);
-  if (t_.tex) set_lod(std::max(std::fabs(du) * (through ? 1.0f : static_cast<float>(tex_.w)), std::fabs(dv) * (through ? 1.0f : static_cast<float>(tex_.h))));
+  if (t_.tex && hs_ == 1) set_lod(std::max(std::fabs(du) * (through ? 1.0f : static_cast<float>(tex_.w)), std::fabs(dv) * (through ? 1.0f : static_cast<float>(tex_.h))));
   if (ix0 >= ix1 || iy0 >= iy1) return;
   const Target T = t_;
   const u64 covered = static_cast<u64>(ix1 - ix0) * static_cast<u64>(iy1 - iy0);
-  sprite_pixels += covered;
-  if (T.tex) textured_pixels += covered;
-  if (T.blend) blended_pixels += covered;
+  if (hs_ == 1) {
+    sprite_pixels += covered;
+    if (T.tex) textured_pixels += covered;
+    if (T.blend) blended_pixels += covered;
+  }
   // Everything but the texel is the same for every pixel of the rectangle: the vertex colour, secondary colour, fog factor and depth.
   const int r = c8(b.c[0]), g = c8(b.c[1]), bl = c8(b.c[2]), al = c8(b.c[3]);
   const int sci[3] = {static_cast<int>(b.sc[0] + 0.5f), static_cast<int>(b.sc[1] + 0.5f), static_cast<int>(b.sc[2] + 0.5f)};
@@ -1171,8 +1189,15 @@ void Ge::rect(const Vtx& a, const Vtx& b) {
   draw_rows(covered, !T.tex || !texture_overlaps_target(T), iy0, iy1, rows);
 }
 
-void Ge::line(const Vtx& a, const Vtx& b) {
+void Ge::line(const Vtx& a_in, const Vtx& b_in) {
   prof::Scope stage(prof::kGeOther);
+  Vtx a = a_in, b = b_in;
+  if (hs_ > 1) {
+    const float s = static_cast<float>(hs_);
+    a.x *= s; a.y *= s; b.x *= s; b.y *= s;
+  } else if (hi_cur_) {
+    note_dirty(std::min(a.x, b.x) - 1, std::min(a.y, b.y) - 1, std::max(a.x, b.x) + 1, std::max(a.y, b.y) + 1);
+  }
   const float dx = b.x - a.x, dy = b.y - a.y;
   const int steps = static_cast<int>(std::ceil(std::max(std::fabs(dx), std::fabs(dy))));
   const int n = std::min(steps, 4096);
@@ -1186,8 +1211,15 @@ void Ge::line(const Vtx& a, const Vtx& b) {
   }
 }
 
-void Ge::point(const Vtx& a) {
+void Ge::point(const Vtx& a_in) {
   prof::Scope stage(prof::kGeOther);
+  Vtx a = a_in;
+  if (hs_ > 1) {
+    a.x *= static_cast<float>(hs_);
+    a.y *= static_cast<float>(hs_);
+  } else if (hi_cur_) {
+    note_dirty(a.x - 1, a.y - 1, a.x + 1, a.y + 1);
+  }
   if (t_.tex) set_lod(1.0f);
   fragment(static_cast<int>(std::floor(a.x)), static_cast<int>(std::floor(a.y)), a.z, a.iw, a.u, a.v, a.c, a.sc, a.fog);
 }

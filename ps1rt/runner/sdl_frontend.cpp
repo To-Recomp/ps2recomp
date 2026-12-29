@@ -2,6 +2,7 @@
 #include "sdl_frontend.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 
@@ -27,7 +28,7 @@ struct SdlFrontend::Impl {
   explicit Impl(Machine& machine) : m(machine) {}
 };
 
-SdlFrontend::SdlFrontend(Machine& machine, std::string title, int scale, bool fullscreen, bool allow_restart) : impl_(std::make_unique<Impl>(machine)) {
+SdlFrontend::SdlFrontend(Machine& machine, std::string title, int scale, bool fullscreen, bool allow_restart, bool can_states) : impl_(std::make_unique<Impl>(machine)) {
   ps2rt::sdl3::ShellOptions o;
   o.title = std::move(title);
   o.width = 320;
@@ -36,11 +37,38 @@ SdlFrontend::SdlFrontend(Machine& machine, std::string title, int scale, bool fu
   o.cli_scale = scale;
   o.cli_fullscreen = fullscreen;
   o.allow_restart = allow_restart;
+  o.can_speed = true;
+  o.can_pause = true;
+  o.can_states = can_states;
+  o.can_resolution = true;
   Impl* im = impl_.get();
-  impl_->shell = std::make_unique<ps2rt::sdl3::Shell>(o, [im](std::int16_t* stereo, std::uint32_t frames) { im->m.spu.render(reinterpret_cast<s16*>(stereo), frames); });
+  impl_->shell = std::make_unique<ps2rt::sdl3::Shell>(o, [im](std::int16_t* stereo, std::uint32_t frames) {
+    // Paused: silence, and the SPU is not asked for anything (its audio is part of the frozen game, not to be generated ahead of it).
+    if (im->shell->paused()) {
+      std::memset(stereo, 0, frames * 4u);
+      return;
+    }
+    im->m.spu.render(reinterpret_cast<s16*>(stereo), frames, static_cast<u32>(im->shell->speed()));
+  });
 }
 
 SdlFrontend::~SdlFrontend() = default;
+
+void SdlFrontend::set_state_hooks(StateAct act, StateInfo info) {
+  impl_->shell->set_state_handlers(
+      [act = std::move(act)](bool save, int slot, bool french) {
+        const auto r = act(save, slot, french);
+        return ps2rt::sdl3::StateReply{r.first, r.second};
+      },
+      [info = std::move(info)](int slot, bool french) {
+        const auto r = info(slot, french);
+        return ps2rt::sdl3::StateSlotInfo{r.first, r.second};
+      });
+}
+
+int SdlFrontend::resolution() const { return impl_->shell->resolution(); }
+int SdlFrontend::speed() const { return impl_->shell->speed(); }
+bool SdlFrontend::paused() const { return impl_->shell->paused(); }
 
 bool SdlFrontend::restart_requested() const { return impl_->shell->restart_requested(); }
 

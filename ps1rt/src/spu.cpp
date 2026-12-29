@@ -577,6 +577,15 @@ struct Spu::Impl {
   }
 };
 
+void Spu::sync(Ar& ar) {
+  Impl& s = *impl_;
+  std::lock_guard<std::mutex> lk(s.mu);
+  ar.tag(0x53505531);
+  ar(s.ram)(s.regs)(s.v)(s.main_l)(s.main_r)(s.evoll)(s.evolr)(s.kon)(s.kof)(s.pmon)(s.non)(s.eon)(s.endx)(s.esa)(s.irqa)(s.tsa)(s.attr)(s.ram_ctrl);
+  ar(s.cd_vol_l)(s.cd_vol_r)(s.ext_vol_l)(s.ext_vol_r)(s.xfer_addr)(s.fifo)(s.irq_flag)(s.irq_pending)(s.noise_timer)(s.noise_level)(s.rev_cur)(s.in_hist)(s.out_hist);
+  ar(s.frame_parity)(s.cap_idx)(s.frames_done)(s.ring)(s.ring_head)(s.ring_count);
+}
+
 Spu::Spu(Machine& machine) : impl_(new Impl(machine)) { impl_->cd = &cd_audio;
   impl_->ext = &ext_audio;
 }
@@ -625,9 +634,24 @@ void Spu::tick(u64 now) {
   s.flush_irq();
 }
 
-void Spu::render(s16* out, u32 frames) {
+void Spu::render(s16* out, u32 frames, u32 speed) {
   Impl& s = *impl_;
   std::lock_guard<std::mutex> lk(s.mu);
+  if (speed > 1) {
+    for (u32 i = 0; i < frames; ++i) {
+      s32 l = 0, r = 0;
+      u32 n = 0;
+      for (; n < speed && s.ring_count; ++n) {
+        l += s.ring[s.ring_head * 2];
+        r += s.ring[s.ring_head * 2 + 1];
+        s.ring_head = (s.ring_head + 1) % kRingFrames;
+        --s.ring_count;
+      }
+      out[i * 2] = n ? static_cast<s16>(l / static_cast<s32>(n)) : 0;
+      out[i * 2 + 1] = n ? static_cast<s16>(r / static_cast<s32>(n)) : 0;
+    }
+    return;
+  }
   u32 i = 0;
   while (i < frames && s.ring_count) {
     out[i * 2] = s.ring[s.ring_head * 2];

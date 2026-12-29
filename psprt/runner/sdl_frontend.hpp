@@ -28,6 +28,10 @@ public:
   // Called on the game thread once per frame after its sound was queued: waits until the next frame is due. The sound device's clock paces the
   // game while it plays; a wall clock at 59.94 frames per second does before the device starts and without one.
   void pace();
+  // The player's own controls (sdl3/shell.hpp): the speed the game runs at now (1, 2 or 4) and whether the overlay holds the game still. Any thread.
+  int speed() const;
+  int resolution() const;  // [video] resolution 1..4
+  bool paused() const;
   // Shows pictures and handles input until the window is closed or `stop` returns true. `input` receives the PSP button bits and the left
   // stick (0..255, 128 centred) every iteration. Main thread only.
   void run(const std::function<bool()>& stop, const std::function<void(u32 buttons, u8 lx, u8 ly)>& input);

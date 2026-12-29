@@ -975,21 +975,49 @@ void register_core(KernelState& k) {
 }
 
 // ---- the public class ----------------------------------------------------------------------------------------------------------------
+void Kernel::sync(Ar& ar) {
+  KernelState& k = *impl_;
+  ar.tag(0x4b524e31);
+  ar(k.hook)(k.exception_depth)(k.rcnt_clear)(k.irq_autoack)(k.pad_ack)(k.heap)(k.kheap)(k.rand_seed)(k.strtok_next)(k.pad_buf)(k.pad_len)(k.pad_enable)(k.pad_started);
+  ar(k.pad_button_dest)(k.errno_)(k.search_fcb)(k.search_pattern)(k.card_find_mode)(k.card_auto_format)(k.card_started)(k.card_new)(k.card_ignore_new)(k.card_status);
+  ar(k.card_last_slot)(k.card_ops)(k.pumping);
+}
+
 Kernel::Kernel(Machine& machine) : impl_(new Impl(machine)) {}
 Kernel::~Kernel() { delete impl_; }
 
 void Kernel::boot(u32 stack_pointer, u32 global_pointer) { impl_->boot(impl_->m.cpu, stack_pointer, global_pointer); }
-void Kernel::bios_call(Cpu& c, u32 table, u32 function) { impl_->call_bios(c, table, function); }
+namespace {
+// While a BIOS function, a syscall or an interrupt is being served, the host's call stack holds state the machine does not (the C++ locals of the HLE
+// function): a save state cannot be taken then (Machine::state_safe).
+struct HleScope {
+  Machine& m;
+  explicit HleScope(Machine& machine) : m(machine) { ++m.hle_depth; }
+  ~HleScope() { --m.hle_depth; }
+};
+}  // namespace
+
+void Kernel::bios_call(Cpu& c, u32 table, u32 function) {
+  HleScope scope(c.m);
+  impl_->call_bios(c, table, function);
+}
 void Kernel::syscall(Cpu& c, u32 pc) {
   (void)pc;
+  HleScope scope(c.m);
   impl_->syscall(c);
 }
 void Kernel::brk(Cpu& c, u32 pc, u32 code) {
   const char* what = code == 0x1c00 ? "break: division by zero" : code == 0x1800 ? "break: division overflow" : "break";
   impl_->fatal_exception(c, what, pc, code);
 }
-void Kernel::interrupt(Cpu& c) { impl_->interrupt(c); }
-void Kernel::hle_internal(Cpu& c, unsigned id) { impl_->internal(c, id); }
+void Kernel::interrupt(Cpu& c) {
+  HleScope scope(c.m);
+  impl_->interrupt(c);
+}
+void Kernel::hle_internal(Cpu& c, unsigned id) {
+  HleScope scope(c.m);
+  impl_->internal(c, id);
+}
 void Kernel::set_wait_limit(u64 cycles) { impl_->wait_limit = cycles; }
 void Kernel::set_rom_region(char region) {
   impl_->rom_region = region;

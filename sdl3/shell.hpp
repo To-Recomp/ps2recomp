@@ -25,6 +25,18 @@ struct ShellOptions {
   bool allow_restart = false;      // the overlay offers Restart (the runner calls restart_self when restart_requested())
   std::string manifest;            // the game's recomplauncher.json; empty = $TOREC_MANIFEST; neither = no overlay
   std::string data_dir;            // where settings.toml lives; empty = $RECOMPLAUNCHER_DATA; neither = no settings file
+  // What the console honours (overlay capabilities, torecomp::overlay::capability): a setting the console cannot honour is hidden in the overlay.
+  bool can_speed = false, can_pause = false, can_states = false, can_resolution = false, can_widescreen = false;
+};
+
+// The outcome and the description of a save state slot, in the overlay's language (`french`).
+struct StateReply {
+  bool ok = false;
+  std::string message;
+};
+struct StateSlotInfo {
+  bool used = false;
+  std::string when;
 };
 
 // One row of the detailed statistics a console adds (label and value are in the overlay's language: `french` tells).
@@ -69,6 +81,19 @@ public:
   // True after Restart was confirmed in the overlay (the window then closes: poll() returns false).
   bool restart_requested() const;
   bool overlay_visible() const;
+  // The speed the game runs at now (1, 2 or 4): [emulation] speed, 4 while the fast-forward control is held and the overlay is closed. Any thread.
+  int speed() const;
+  // The overlay is open and [emulation] pause_in_menu is on: the game and its sound stand still (the console calls this between two frames). Any thread.
+  bool paused() const;
+  // Live copies of [video] resolution (1..4) and aspect (true = wide), applied at the console's next frame. Any thread.
+  int resolution() const;
+  bool wide() const;
+  // The shape the picture is shown in (the console's own, or 16:9 when wide); changes at once.
+  void set_aspect(double aspect);
+  // Save states: the overlay's actions and the state_save / state_load controls call these on the main thread, in the player's language.
+  using StateHandler = std::function<StateReply(bool save, int slot, bool french)>;
+  using StateInfoFn = std::function<StateSlotInfo(int slot, bool french)>;
+  void set_state_handlers(StateHandler act, StateInfoFn info);
   // What is in effect now (the file, the command line over it until the player changes that setting).
   Settings settings() const;
 

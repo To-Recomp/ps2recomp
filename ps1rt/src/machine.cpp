@@ -37,9 +37,14 @@ void Machine::run_events() {
   if ((i_stat & i_mask) != 0) cpu.cop0[13] |= 0x400; else cpu.cop0[13] &= ~0x400u;
   // Hardware interrupt 0 (IP2) is delivered when SR.IE and SR.IM2 allow it, and not from inside a handler.
   if (!delivering && (i_stat & i_mask) != 0 && (cpu.cop0[12] & 1) && (cpu.cop0[12] & 0x400)) {
+    // The handlers run guest code whose blocks report their own addresses: the block that was interrupted is the one a save state resumes.
+    const u32 pc = cpu.pc, pend_reg = cpu.pend_reg, pend_val = cpu.pend_val;
     delivering = true;
     kernel.interrupt(cpu);
     delivering = false;
+    cpu.pc = pc;
+    cpu.pend_reg = pend_reg;
+    cpu.pend_val = pend_val;
   }
   if (on_event) on_event();
 }

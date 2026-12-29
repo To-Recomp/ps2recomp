@@ -11,15 +11,20 @@ namespace ps2rt::sdl3 {
 
 const char* const kActionNames[kActionCount] = {"up", "down", "left", "right", "south", "east", "west", "north", "l1", "r1", "l2", "r2", "start", "select"};
 
+const char* const kHotkeyNames[kHotkeyCount] = {"fast_forward", "state_save", "state_load"};
+
 bool Settings::operator==(const Settings& o) const {
   return fullscreen == o.fullscreen && scale == o.scale && linear == o.linear && volume == o.volume && device == o.device && language == o.language &&
-         keys == o.keys && pad == o.pad;
+         keys == o.keys && pad == o.pad && hot_keys == o.hot_keys && hot_pad == o.hot_pad && speed == o.speed && pause_in_menu == o.pause_in_menu &&
+         state_slot == o.state_slot && resolution == o.resolution && wide == o.wide;
 }
 
 Settings default_settings() {
   Settings s;
   s.keys = {"Up", "Down", "Left", "Right", "Z", "X", "A", "S", "Q", "W", "E", "R", "Return", "Right Shift|Backspace"};
   s.pad = {"D-pad Up|Left Stick Up", "D-pad Down|Left Stick Down", "D-pad Left|Left Stick Left", "D-pad Right|Left Stick Right", "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Start", "Back"};
+  s.hot_keys = {"Tab", "F5", "F7"};
+  s.hot_pad = {"", "", ""};
   return s;
 }
 
@@ -153,7 +158,23 @@ Settings parse_settings(const std::string& text, std::string* problems) {
       if (is_string) s.device = v; else bad(full, "expected a string");
     } else if (full == "overlay/language") {
       if (is_string) s.language = v == "fr" ? "fr" : "en"; else bad(full, "expected \"en\" or \"fr\"");
+    } else if (full == "emulation/speed") {
+      if (as_number(v, n) && (n == 1 || n == 2 || n == 4)) s.speed = static_cast<int>(n); else bad(full, "expected 1, 2 or 4");
+    } else if (full == "emulation/pause_in_menu") {
+      if (as_bool(v, b)) s.pause_in_menu = b; else bad(full, "expected true or false");
+    } else if (full == "emulation/state_slot") {
+      if (as_number(v, n) && n >= 1 && n <= 4 && n == std::floor(n)) s.state_slot = static_cast<int>(n); else bad(full, "expected a whole number from 1 to 4");
+    } else if (full == "video/resolution") {
+      if (as_number(v, n) && n >= 1 && n <= 4 && n == std::floor(n)) s.resolution = static_cast<int>(n); else bad(full, "expected a whole number from 1 to 4");
+    } else if (full == "video/aspect") {
+      if (is_string && (v == "original" || v == "wide")) s.wide = v == "wide"; else bad(full, "expected \"original\" or \"wide\"");
     } else if (table == "keys" || table == "pad") {
+      const auto hot = std::find(std::begin(kHotkeyNames), std::end(kHotkeyNames), key);
+      if (hot != std::end(kHotkeyNames)) {
+        if (!is_string) { bad(full, "expected a string of names joined by |"); continue; }
+        (table == "keys" ? s.hot_keys : s.hot_pad)[static_cast<size_t>(hot - std::begin(kHotkeyNames))] = v;
+        continue;
+      }
       const auto it = std::find(std::begin(kActionNames), std::end(kActionNames), key);
       if (it == std::end(kActionNames)) continue;
       if (!is_string) { bad(full, "expected a string of names joined by |"); continue; }

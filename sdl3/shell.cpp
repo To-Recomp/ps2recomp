@@ -175,8 +175,21 @@ std::vector<std::string> split_names(const std::string& joined) {
 struct Bindings {
   std::array<std::vector<SDL_Scancode>, kActionCount> keys;
   std::array<std::vector<const PadName*>, kActionCount> pad;
+  std::array<std::vector<SDL_Scancode>, kHotkeyCount> hot_keys;
+  std::array<std::vector<const PadName*>, kHotkeyCount> hot_pad;
   static Bindings from(const Settings& s) {
     Bindings b;
+    for (int h = 0; h < kHotkeyCount; ++h) {
+      for (const std::string& n : split_names(s.hot_keys[static_cast<size_t>(h)])) {
+        const SDL_Scancode sc = SDL_GetScancodeFromName(n.c_str());
+        if (sc != SDL_SCANCODE_UNKNOWN) b.hot_keys[static_cast<size_t>(h)].push_back(sc);
+        else std::fprintf(stderr, "settings: unknown key name \"%s\" for %s\n", n.c_str(), kHotkeyNames[h]);
+      }
+      for (const std::string& n : split_names(s.hot_pad[static_cast<size_t>(h)])) {
+        if (const PadName* p = find_pad_name(n)) b.hot_pad[static_cast<size_t>(h)].push_back(p);
+        else std::fprintf(stderr, "settings: unknown gamepad input \"%s\" for %s\n", n.c_str(), kHotkeyNames[h]);
+      }
+    }
     for (int a = 0; a < kActionCount; ++a) {
       for (const std::string& n : split_names(s.keys[static_cast<size_t>(a)])) {
         const SDL_Scancode sc = SDL_GetScancodeFromName(n.c_str());
@@ -218,6 +231,12 @@ struct Shell::Impl
   GLuint program = 0, vao = 0, texture = 0;
   int tex_w = 0, tex_h = 0;
   bool vsync = false;
+  std::atomic<double> aspect{4.0 / 3.0};
+  std::atomic<int> live_speed{1}, live_resolution{1};
+  std::atomic<bool> live_wide{false}, live_paused{false}, ff_held{false}, menu_open{false};
+  StateHandler state_act;
+  StateInfoFn state_info_fn;
+  std::array<bool, kHotkeyCount> hot_was{};
   std::string settings_path;
   fs::file_time_type file_time{};
   std::uintmax_t file_size = 0;
@@ -285,6 +304,7 @@ struct Shell::Impl
     if (!problems.empty()) std::fprintf(stderr, "%s: %s", settings_path.c_str(), problems.c_str());
     note_file_state();
     applied = file;
+    aspect = opt.aspect;
     if (opt.cli_scale > 0) applied.scale = std::clamp(opt.cli_scale, 1, 6);
     if (opt.cli_fullscreen) applied.fullscreen = true;
 
@@ -304,6 +324,7 @@ struct Shell::Impl
     SDL_GetWindowSizeInPixels(window, &window_pixels_w, &window_pixels_h);
 
     bindings = Bindings::from(applied);
+    publish_live();
     open_gamepads();
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024");  // the device asks for 23 ms at a time, as it always did
     open_audio();
@@ -418,8 +439,9 @@ struct Shell::Impl
     gl.ClearColor(0, 0, 0, 1);
     gl.Clear(GL_COLOR_BUFFER_BIT);
     int vw = pw, vh = ph;
-    if (static_cast<double>(pw) / std::max(ph, 1) > opt.aspect) vw = static_cast<int>(std::lround(ph * opt.aspect));
-    else vh = static_cast<int>(std::lround(pw / opt.aspect));
+    const double want = aspect.load();
+    if (static_cast<double>(pw) / std::max(ph, 1) > want) vw = static_cast<int>(std::lround(ph * want));
+    else vh = static_cast<int>(std::lround(pw / want));
     gl.Viewport((pw - vw) / 2, (ph - vh) / 2, vw, vh);
     gl.UseProgram(program);
     gl.BindVertexArray(vao);
@@ -578,6 +600,13 @@ struct Shell::Impl
     if (now.language != file.language) next.language = now.language;
     if (now.keys != file.keys) next.keys = now.keys;
     if (now.pad != file.pad) next.pad = now.pad;
+    if (now.hot_keys != file.hot_keys) next.hot_keys = now.hot_keys;
+    if (now.hot_pad != file.hot_pad) next.hot_pad = now.hot_pad;
+    if (now.speed != file.speed) next.speed = now.speed;
+    if (now.pause_in_menu != file.pause_in_menu) next.pause_in_menu = now.pause_in_menu;
+    if (now.state_slot != file.state_slot) next.state_slot = now.state_slot;
+    if (now.resolution != file.resolution) next.resolution = now.resolution;
+    if (now.wide != file.wide) next.wide = now.wide;
     file = now;
     apply(next);
   }
@@ -590,7 +619,44 @@ struct Shell::Impl
     if (next.linear != before.linear) set_filter(next.linear);
     if (next.volume != before.volume) apply_volume();
     if (next.device != audio_device) open_audio();
-    if (next.keys != before.keys || next.pad != before.pad) bindings = Bindings::from(next);
+    if (next.keys != before.keys || next.pad != before.pad || next.hot_keys != before.hot_keys || next.hot_pad != before.hot_pad) bindings = Bindings::from(next);
+    publish_live();
+  }
+
+  // The settings the console's game thread reads, as atomics.
+  void publish_live() {
+    live_speed = opt.can_speed ? applied.speed : 1;
+    live_resolution = opt.can_resolution ? applied.resolution : 1;
+    live_wide = opt.can_widescreen && applied.wide;
+  }
+
+  bool hot_down(int h) {
+    int count = 0;
+    const bool* keys = SDL_GetKeyboardState(&count);
+    for (const SDL_Scancode sc : bindings.hot_keys[static_cast<size_t>(h)])
+      if (keys && sc < count && keys[sc]) return true;
+    for (SDL_Gamepad* g : gamepads)
+      for (const PadName* p : bindings.hot_pad[static_cast<size_t>(h)])
+        if (pad_pressed(g, *p)) return true;
+    return false;
+  }
+
+  // The player's own controls: fast-forward (held) and the state actions (on the press), never while the overlay is open or a rebinding is being captured.
+  void read_hotkeys() {
+    const bool live = !suspended && !capture.active;
+    ff_held = opt.can_speed && live && hot_down(kFastForward);
+    live_speed = opt.can_speed ? (ff_held ? 4 : applied.speed) : 1;
+    for (const int h : {static_cast<int>(kStateSave), static_cast<int>(kStateLoad)}) {
+      const bool down = opt.can_states && live && hot_down(h);
+      if (down && !hot_was[static_cast<size_t>(h)] && state_act) {
+        const StateReply r = state_act(h == kStateSave, applied.state_slot, french());
+        std::fprintf(stderr, "state: %s\n", r.message.c_str());
+#ifdef PS2RT_OVERLAY
+        if (overlay) overlay->notify(r.message, !r.ok);
+#endif
+      }
+      hot_was[static_cast<size_t>(h)] = down;
+    }
   }
 
   void toggle_fullscreen() {
@@ -720,6 +786,7 @@ struct Shell::Impl
       reload(false);
     }
     read_pad();
+    read_hotkeys();
 #ifdef PS2RT_OVERLAY
     if (overlay && overlay->quit_requested()) done = true;
 #endif
@@ -762,6 +829,26 @@ struct Shell::Impl
   void set_suspended(bool s) override {
     if (suspended && !s) resumed = true;
     suspended = s;
+    menu_open = s;
+    publish_live();
+  }
+  bool supports(const std::string& cap) override {
+    namespace c = torecomp::overlay::capability;
+    return (cap == c::speed && opt.can_speed) || (cap == c::pause && opt.can_pause) || (cap == c::states && opt.can_states) ||
+           (cap == c::resolution && opt.can_resolution) || (cap == c::widescreen && opt.can_widescreen);
+  }
+  void set_paused(bool p) override { live_paused = p && opt.can_pause; }
+  torecomp::overlay::StateResult save_state(int slot, const std::string& language) override {
+    const StateReply r = state_act ? state_act(true, slot, language == "fr") : StateReply{};
+    return {r.ok, r.message};
+  }
+  torecomp::overlay::StateResult load_state(int slot, const std::string& language) override {
+    const StateReply r = state_act ? state_act(false, slot, language == "fr") : StateReply{};
+    return {r.ok, r.message};
+  }
+  torecomp::overlay::StateSlot state_info(int slot, const std::string& language) override {
+    const StateSlotInfo i = state_info_fn ? state_info_fn(slot, language == "fr") : StateSlotInfo{};
+    return {i.used, i.when};
   }
   bool take_toggle_request() override { return guide_request.exchange(false); }
   bool can_restart() override { return opt.allow_restart; }
@@ -802,6 +889,15 @@ bool Shell::audio_open() const { return impl_->stream != nullptr; }
 void Shell::set_stats(std::function<void(std::vector<StatRow>&, bool)> provider) { impl_->stats_provider = std::move(provider); }
 bool Shell::restart_requested() const { return impl_->restart_asked; }
 Settings Shell::settings() const { return impl_->applied; }
+int Shell::speed() const { return impl_->live_speed.load(); }
+bool Shell::paused() const { return impl_->live_paused.load(); }
+int Shell::resolution() const { return impl_->live_resolution.load(); }
+bool Shell::wide() const { return impl_->live_wide.load(); }
+void Shell::set_aspect(double aspect) { impl_->aspect = aspect; }
+void Shell::set_state_handlers(StateHandler act, StateInfoFn info) {
+  impl_->state_act = std::move(act);
+  impl_->state_info_fn = std::move(info);
+}
 bool Shell::overlay_visible() const {
 #ifdef PS2RT_OVERLAY
   return impl_->overlay && impl_->overlay->visible();

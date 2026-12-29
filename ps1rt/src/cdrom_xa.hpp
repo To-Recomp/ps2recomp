@@ -16,6 +16,7 @@ struct Frame {
 class Decoder {
 public:
   void reset() { old_[0] = old_[1] = older_[0] = older_[1] = 0; }
+  template <class A> void sync(A& ar) { ar(old_)(older_); }
   // `ci` is the subheader coding info (bit0 stereo, bit2 18900 Hz, bit4 8-bit). Appends the samples of each channel at the native rate to
   // `left`/`right` (mono: `left` only).
   void decode(const u8* data, u8 ci, std::vector<s16>& left, std::vector<s16>& right);
@@ -29,6 +30,7 @@ private:
 class Resampler {
 public:
   void reset();
+  template <class A> void sync(A& ar) { ar(ring_)(p_)(six_); }
   void push(s16 l, s16 r, std::vector<Frame>& out);
 
 private:

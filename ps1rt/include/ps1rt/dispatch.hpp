@@ -29,5 +29,10 @@ bool overlay_in_ram(Cpu& c, const char* name);
 // The interpreter: runs the code at `entry` that no generated function covers, as a callee of the current caller: executes until a jump
 // through a register to the value `ra` held at entry (the return), then returns. Calls to addresses with generated code go through call().
 void interpret(Cpu& c, u32 entry);
+// Continues the program from the block entry in c.pc (with the load in flight in c.pend_reg / c.pend_val), whose time is already charged: how a save
+// state resumes. Runs in the interpreter until the program returns to address 0; calls into generated code go through call().
+void interpret_resume(Cpu& c);
+// Forgets which code overlays were recognised in RAM (the memory was replaced): the next call identifies them again.
+void reset_overlay_state(Cpu& c);
 
 }  // namespace ps1rt

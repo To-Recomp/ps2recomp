@@ -87,6 +87,7 @@ Machine::Machine(const Options& options)
   boot_cpu = std::make_unique<Cpu>(*this);
   intr_cpu = std::make_unique<Cpu>(*this);
   ge = std::make_unique<Ge>(*this);
+  ge->set_scale(opt.resolution);
   vblank_at = us_to_clock(kVblankUs);
 }
 
@@ -206,6 +207,15 @@ const Expand g_expand;
 }  // namespace
 
 Frame Machine::capture_frame() const {
+  if (ge->scale() > 1) {  // internal resolution: the picture of the copy of this buffer, when it has one
+    Frame hf;
+    int w = 0, h = 0;
+    if (ge->hires_frame(display.fb_addr, display.linesize, display.format, hf.rgba, w, h)) {
+      hf.width = static_cast<u32>(w);
+      hf.height = static_cast<u32>(h);
+      return hf;
+    }
+  }
   const u8* kExpand5 = g_expand.v5;
   const u8* kExpand6 = g_expand.v6;
   Frame f;

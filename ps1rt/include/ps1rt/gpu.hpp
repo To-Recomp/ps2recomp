@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "ps1rt/device.hpp"
+#include "ps1rt/state.hpp"
 
 namespace ps1rt {
 
@@ -21,6 +22,7 @@ public:
   u32 read(u32 offset, unsigned size) override;
   void write(u32 offset, unsigned size, u32 value) override;
   void tick(u64 now) override;
+  void sync(Ar& ar);  // save state: the registers, the memory and the progress of whatever the device is doing
 
   // DMA channel 2 (the Dma unit walks linked lists in RAM and hands the words of each packet over).
   void dma_write(const u32* words, u32 count);  // words go to GP0 as if written one by one
@@ -31,6 +33,11 @@ public:
   // The picture the display shows now, 32-bit 0xAABBGGRR (little endian R,G,B,A bytes), width x height as set by GP1(06h/07h/08h) (15 and
   // 24-bit modes; a blanked display gives black). Returns false while the display is disabled.
   bool display(std::vector<u32>& rgba, int& width, int& height) const;
+  // Internal resolution 1..4: with n > 1 everything drawn is also rasterized into a copy of VRAM with n times the pixels each way (by the same code,
+  // the coordinates multiplied; textures are read from the 1x VRAM), and display() returns that copy, n times as wide and high (24-bit pictures, which the
+  // MDEC decodes at 1x, are repeated). Nothing the program can see or time changes: only display() and save_png(). Call it between two frames.
+  void set_scale(int n);
+  int scale() const;
   // Number of vertical blanks so far (the frame counter), for the front-end's pacing.
   u64 frames() const;
   // Writes the display (or the whole VRAM when `whole_vram`) as a PNG.

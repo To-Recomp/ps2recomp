@@ -262,7 +262,7 @@ struct UnwindTo {
   std::size_t index;
 };
 
-void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn);
+void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn, bool top = false, bool landing0 = true);
 
 inline void call_interpreted(Cpu& c, u32 target) {
   target &= 0x1fffffffu;  // as call(): one view of RAM
@@ -275,9 +275,17 @@ void interpret(Cpu& c, u32 entry) { interpret_until(c, entry, c.r[31], function_
 
 void interpret_until(Cpu& c, u32 entry, u32 ra_entry, u32 host_fn) { run(c, entry, ra_entry, false, host_fn & 0x1fffffffu); }
 
+void interpret_resume(Cpu& c, u32 ra_entry) {
+  const u32 pc = c.pc;
+  c.pc = 0;
+  run(c, pc, ra_entry, false, 0, true, false);
+}
+
 namespace {
 
-void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
+// `top`: no host frame of generated code stands above this run (a thread resumed from a save state): a return into generated code just goes on in the
+// interpreter. `landing0`: `entry` starts a block whose time is not charged yet (false: a save state resumes after the charge).
+void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn, bool top, bool landing0) {
   const FramePush frame(c, ra_entry, direct);
   const std::size_t self = g_frames.size() - 1;
   u32 pc = entry;
@@ -286,7 +294,7 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
   const auto leave = [&](u32 t) {
     if (t == ra_entry) return true;
     // Generated mode: a return into another generated function is a return into a host frame further up: end here, its owner continues it.
-    if (!c.m.opt.interpret)
+    if (!c.m.opt.interpret && !top)
       if (const u32 owner = function_start(t); owner && owner != host_fn) { c.xfer = t; return true; }
     for (std::size_t k = self; k > 0 && g_frames[k].direct && g_frames[k].cpu == &c; --k)
       if (g_frames[k - 1].cpu == &c && g_frames[k - 1].ra_entry == t) throw UnwindTo{k - 1};
@@ -295,12 +303,12 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
   };
   // Control lands at the start of a block (this entry, the target of a branch or jump, the instruction after a branch, a call that returned): the
   // whole block is charged there and the devices and interrupts are served, as the generated code does.
-  bool landing = true;
+  bool landing = landing0;
   try {
   for (;;) {
     if (c.m.quitting) throw GameQuit{};
     if (landing) {
-      tick(c, block_length(c, pc));
+      tick(c, block_length(c, pc), pc);
       landing = false;
     }
     ++g_interpreted_instructions;
@@ -369,7 +377,7 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
         if (taken) {
           call_interpreted(c, target);
           if (PSPRT_UNLIKELY(c.xfer != 0)) {
-            if (const u32 owner = function_start(c.xfer); owner && owner != host_fn) return;
+            if (const u32 owner = function_start(c.xfer); owner && owner != host_fn && !top) return;
             pc = c.xfer; c.xfer = 0;
             break;
           }
@@ -384,7 +392,7 @@ void run(Cpu& c, u32 entry, u32 ra_entry, bool direct, u32 host_fn) {
         c.r[0] = 0;
         call_interpreted(c, t);
         if (PSPRT_UNLIKELY(c.xfer != 0)) {
-          if (const u32 owner = function_start(c.xfer); owner && owner != host_fn) return;
+          if (const u32 owner = function_start(c.xfer); owner && owner != host_fn && !top) return;
           pc = c.xfer; c.xfer = 0;
           break;
         }

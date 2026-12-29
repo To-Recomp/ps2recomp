@@ -316,6 +316,13 @@ struct Mdec::Impl {
   }
 };
 
+void Mdec::sync(Ar& ar) {
+  Impl& d = *impl_;
+  ar.tag(0x4d444331);
+  ar(d.cmd_)(d.cmd_id_)(d.params_left_)(d.remaining_)(d.in_enable_)(d.out_enable_)(d.qt_y_)(d.qt_uv_)(d.scale_)(d.set_color_)(d.table_fill_)(d.table_bytes_);
+  ar(d.halves_)(d.start_)(d.out_)(d.out_head_)(d.out_pos_)(d.out_mb_words_);
+}
+
 Mdec::Mdec(Machine& machine) : impl_(new Impl(machine)) { impl_->reset(); }
 Mdec::~Mdec() { delete impl_; }
 
