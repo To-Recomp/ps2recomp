@@ -240,6 +240,8 @@ u32 Ipu::dma_to_ipu(const u8* data, u32 qwords) {
       std::memcpy(fifo_.data() + static_cast<std::size_t>(tail) * 16, data + static_cast<std::size_t>(done + i) * 16, 16);
       ++fifo_count_;
     }
+    if (trace_es_) std::fwrite(data + static_cast<std::size_t>(done) * 16, 16, n, trace_es_);
+    fed_bytes_ += static_cast<u64>(n) * 16;
     done += n;
     if (pending_) service();  // a command stalled on data consumes what arrived, which makes room for the rest
     else refill();
@@ -266,6 +268,7 @@ u32 Ipu::dma_from_ipu(u8* dst, u32 qwords) {
 // -------------------------------------------------------------------------------------------------------------------- commands
 
 void Ipu::start_command(u32 cmd) {
+  if (trace_) std::fprintf(trace_, "%llu write %08x%s\n", static_cast<unsigned long long>(trace_clock_()), cmd, pending_ ? " (busy)" : "");
   pend_cmd_ = cmd;
   pending_ = true;
   counted_stall_ = false;
@@ -280,9 +283,21 @@ void Ipu::finish_command(Command c) {
   if (irq_) irq_();
 }
 
+void Ipu::set_trace(const std::string& path, std::function<u64()> clock) {
+  trace_clock_ = std::move(clock);
+  trace_ = std::fopen(path.c_str(), "w");
+  trace_es_ = std::fopen((path + ".es").c_str(), "wb");
+}
+
 void Ipu::service() {
   if (!pending_) return;
+  const s64 before = trace_ ? stream_pos() : 0;
   if (run_command()) {
+    if (trace_) {
+      std::fprintf(trace_, "%llu cmd %08x pct %u from %lld to %lld data %08x errors %llu\n", static_cast<unsigned long long>(trace_clock_()), pend_cmd_, (ctrl_ >> 24) & 7, static_cast<long long>(before),
+                   static_cast<long long>(stream_pos()), cmd_data_, static_cast<unsigned long long>(stats_.decode_errors));
+      std::fflush(trace_);
+    }
     finish_command(static_cast<Command>(std::min(pend_cmd_ >> 28, 9u)));
   } else if (!counted_stall_) {
     counted_stall_ = true;

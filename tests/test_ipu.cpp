@@ -1267,6 +1267,71 @@ void test_dma_progress_stop_resume() {
   });
 }
 
+// A chain that ends on a refe tag leaves TADR at the tag after it (the data of a ref tag lies elsewhere, so the tag is 16 bytes): a movie
+// player that fills a ring of blocks and ends the chain on the last valid one starts its next chain from the TADR it reads there. And
+// writing STR again while a transfer is still queued replaces it: the quadwords the old one had not moved never reach the stream.
+void test_dma_refe_tadr_and_restart() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  static s32 main_id;
+  FuncEntry fns[] = {{0x100200, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}};
+  register_functions(fns, 1);
+  kernel.run([&](Cpu& c) {
+    main_id = sys(c, 47);
+    auto wr = [&](u32 a, u32 v) { hw.write(a, 4, v); };
+    auto rd = [&](u32 a) { return static_cast<u32>(hw.read(a, 4)); };
+    auto delay = [&] {
+      sys(c, 24, 200, 0x100200, 0);
+      sys(c, 50);
+    };
+    constexpr u32 kA = kSrc, kB = kSrc + 0x1000;
+    std::vector<u8> stream(128);
+    for (std::size_t i = 0; i < stream.size(); ++i) stream[i] = static_cast<u8>(i * 11 + 1);
+    std::memcpy(mem.ptr(kA, 64), stream.data(), 64);
+    std::memcpy(mem.ptr(kB, 64), stream.data() + 64, 64);
+    mem.wr<u64>(kChain + 0x00, tag(4, 3, kA));  // ref
+    mem.wr<u64>(kChain + 0x10, tag(4, 0, kB));  // refe: four quadwords at kB, then the end
+    wr(kCmd, cmd_bclr(0));
+    wr(kChcr4 + 0x30, kChain);
+    wr(kChcr4, 0x105);
+    delay();
+    CHECK_EQ(rd(kChcr4) & 0x100, 0);
+    CHECK_EQ(rd(kChcr4 + 0x30), kChain + 0x20);  // the tag after the refe, not past its four quadwords
+    for (int i = 0; i < 16; ++i) wr(kCmd, cmd_fdec(32));
+    CHECK_EQ(rd(kCmd), stream_bits(stream, 512, 32));  // the refe tag's four quadwords were delivered too
+
+    // A second start while the first still waits for room: only the new data follows what the IPU already holds.
+    std::vector<u8> big(16 * 16), next(32);
+    for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<u8>(i * 5 + 9);
+    for (std::size_t i = 0; i < next.size(); ++i) next[i] = static_cast<u8>(0xA0 + i);
+    std::memcpy(mem.ptr(kA, big.size()), big.data(), big.size());
+    std::memcpy(mem.ptr(kB, next.size()), next.data(), next.size());
+    wr(kCmd, cmd_bclr(0));
+    wr(kChcr4 + 0x10, kA);
+    wr(kChcr4 + 0x20, 16);
+    wr(kChcr4, 0x101);  // sixteen quadwords: the FIFO and the window take ten, six wait
+    delay();
+    CHECK((rd(kChcr4) & 0x100) != 0);
+    wr(kChcr4 + 0x10, kB);  // the player rewinds: the six quadwords still queued are dropped, the new transfer starts at kB
+    wr(kChcr4 + 0x20, 2);
+    wr(kChcr4, 0x101);
+    wr(kCmd, cmd_bclr(0));  // and what the IPU already holds goes
+    delay();
+    CHECK_EQ(rd(kChcr4) & 0x100, 0);
+    wr(kCmd, cmd_fdec(0));
+    CHECK_EQ(rd(kCmd), (static_cast<u32>(next[0]) << 24) | (static_cast<u32>(next[1]) << 16) | (static_cast<u32>(next[2]) << 8) | next[3]);
+  });
+}
+
 // Channel 3 asked for far more than the IPU delivers, into the scratchpad by its own address: the data that comes lands there (not in
 // low RAM), the registers show the progress, a stop leaves the rest unmoved, and a request that runs past the end of RAM takes what fits.
 void test_dma3_large_requests() {
@@ -1396,6 +1461,7 @@ int main() {
   test_start_code_flags();
   test_dma_and_fifo_windows();
   test_dma_progress_stop_resume();
+  test_dma_refe_tadr_and_restart();
   test_dma3_large_requests();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
