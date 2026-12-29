@@ -51,6 +51,9 @@ u32 function_start(u32 addr);
 // this run stands for (0: none): in generated mode a `jr ra` into the generated code of any other function is a return into a host frame further
 // up the stack; the run ends there with Cpu::xfer set to that address and that frame's owner continues it.
 void interpret_until(Cpu& c, u32 entry, u32 ra_entry, u32 host_fn);
+// Continues a thread from the block entry in c.pc (its time is already charged) in the interpreter, until it returns to `ra_entry`: how a save state
+// resumes a thread, with nothing of the generated code's host stack above it. Calls into generated code go through call() as usual.
+void interpret_resume(Cpu& c, u32 ra_entry);
 // A callee of the generated function `fn` returned with Cpu::xfer set (its `jr ra` went to an address other than the one it was called with: a
 // patch hook that makes its caller's epilogue run twice, or that pops more frames than it pushed). When the address is in `fn` (or in no
 // generated function) the code continues there in the interpreter until `fn` returns to `ra0`; otherwise Cpu::xfer stays set and `fn` returns

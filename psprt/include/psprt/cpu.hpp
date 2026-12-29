@@ -33,6 +33,7 @@ struct Cpu {
   bool vpfx_on[3] = {false, false, false};  // set by vpfxs/vpfxt/vpfxd, consumed by the next prefixable VFPU instruction
   u32 vcc = 0;             // VFPU condition bits 0-5 (cc[0..5]), bit 4: any, bit 5: all
   u32 vrnd[2] = {1, 1};    // vrnd state is not modelled bit-exactly: a simple LCG
+  u32 pc = 0;              // the block entered when the machine was last serviced (tick), 0 = unknown: where a save state resumes this thread
   u32 xfer = 0;            // a callee returned (`jr ra`) to this guest address instead of the one it was called with: its host caller continues there (dispatch.hpp)
   Machine& m;
   Thread* th = nullptr;
@@ -123,7 +124,18 @@ PSPRT_WR(wr32, u32, 4)
 void service(Cpu& c);
 inline void tick(Cpu& c, u32 instructions) {
   *c.clock += instructions;
-  if (PSPRT_UNLIKELY(*c.clock >= *c.next_event)) service(c);
+  if (PSPRT_UNLIKELY(*c.clock >= *c.next_event)) {
+    c.pc = 0;
+    service(c);
+  }
+}
+// The same with the address of the block entered: only remembered for the moments the machine is serviced, where a save state resumes from it.
+inline void tick(Cpu& c, u32 instructions, u32 pc) {
+  *c.clock += instructions;
+  if (PSPRT_UNLIKELY(*c.clock >= *c.next_event)) {
+    c.pc = pc;
+    service(c);
+  }
 }
 
 }  // namespace psprt

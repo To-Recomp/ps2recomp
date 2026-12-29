@@ -366,7 +366,7 @@ private:
       if (is_label && !is_land) body += "  goto " + label_in(pc) + ";\n";
       if (is_label) body += label(pc) + ":;\n";
       if (is_label || is_land) {
-        body += fmt("  tick(c, %u);\n", block_len(r, pc));
+        body += fmt("  tick(c, %u, %s);\n", block_len(r, pc), addr(pc).c_str());
         if (entered_in.count(pc)) body += label_in(pc) + ":;\n";
         if (trace_blocks && is_label) body += fmt("  trace_block(c, %s);\n", addr(pc).c_str());
       }
@@ -398,14 +398,14 @@ private:
         // on into the instruction after the slot without another charge.
         const std::string s = statement(sit->second);
         if (falls) body += "  goto " + label_after(pc + 8) + ";\n";
-        body += label(pc + 4) + ":;\n  " + fmt("tick(c, %u);\n  ", block_len(r, pc + 4)) + s + "\n";
+        body += label(pc + 4) + ":;\n  " + fmt("tick(c, %u, %s);\n  ", block_len(r, pc + 4), addr(pc + 4).c_str()) + s + "\n";
         body += r.insns.count(pc + 8) ? "  goto " + label_in(pc + 8) + ";\n" : "  bad_code(c, " + addr(pc + 8) + ", \"execution runs off the recompiled code\");\n";
         if (falls) body += label_after(pc + 8) + ":;\n";
       }
       if (falls && !r.insns.count(pc + 8)) body += "  bad_code(c, " + addr(pc + 8) + ", \"execution runs off the recompiled code\");\n";
     }
     // The entry is charged here, whatever address the body starts at; the code jumps into the body after the charge of its own block.
-    const std::string head = fmt("  tick(c, %u);\n", block_len(r, entry));
+    const std::string head = fmt("  tick(c, %u, %s);\n", block_len(r, entry), addr(entry).c_str());
     return "void " + func_name(entry) + "(Cpu& c) {\n  [[maybe_unused]] const u32 ra0_ = c.r[31];\n" + head + body + "}\n";
   }
 

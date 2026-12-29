@@ -730,7 +730,35 @@ void test_thread_safety() {
 
 }  // namespace
 
+// Fast-forward: render(out, n, speed) drains the queue `speed` times as fast, each output frame the average of `speed` queued frames, and never generates
+// sound ahead of the emulated time.
+void test_fast_forward() {
+  auto make = [](Rig& t) {
+    const int n[28] = {1, 2, -1, 7, -8, 3, -3, 5, 1, 2, -1, 7, -8, 3, -3, 5};
+    t.upload(0x1000, block(0x00, 0x07, n));
+    start_pinned(t, 0, 0x1000, 0x1000);
+    t.s.tick(768ull * 64);  // 64 frames of sound queued
+  };
+  Rig a, b;
+  make(a);
+  make(b);
+  std::vector<s16> normal(64 * 2), fast(16 * 2);
+  a.s.render(normal.data(), 64);
+  b.s.render(fast.data(), 16, 4);
+  for (int i = 0; i < 16; ++i)
+    for (int ch = 0; ch < 2; ++ch) {
+      s32 sum = 0;
+      for (int k = 0; k < 4; ++k) sum += normal[(4 * i + k) * 2 + ch];
+      CHECK_EQ(fast[i * 2 + ch], sum / 4);
+    }
+  // The queue is empty now: more fast output is silence, not sound the SPU makes up.
+  std::vector<s16> more(4 * 2, 1);
+  b.s.render(more.data(), 4, 4);
+  for (s16 v : more) CHECK_EQ(v, 0);
+}
+
 int main() {
+  test_fast_forward();
   test_adpcm_decode();
   test_adsr();
   test_stepping_and_endx();

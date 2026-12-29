@@ -118,6 +118,8 @@ void Ge::signal_event(bool finish, const List& l, u32 value) { events_.push_back
 
 void Ge::run() {
   prof::Scope stage(prof::kGeList);
+  if (sc_ > 1)
+    for (Hi& h : hi_) hi_reconcile(h);  // what the CPU wrote into a shown buffer since the last list
   u64 budget = 100000000;
   while (!queue_.empty()) {
     List& l = queue_.front();
@@ -244,6 +246,8 @@ void Ge::transfer() {
     if (!s || !d) return;
     std::memmove(d, s, w * bpp);
   }
+  if (sc_ > 1)  // a copy of a buffer inside the destination took none of this: the guest's pixels replace its own there
+    for (Hi& h : hi_) hi_reconcile(h);
 }
 
 // ---- Vertices -------------------------------------------------------------------------------------------------------------------------
@@ -364,7 +368,212 @@ void Ge::prim(u32 data) {
   }
   if (!setup_target()) return;
   if (!setup_tex()) return;
+  Hi* h = nullptr;
+  std::vector<Vtx> hv;
+  if (sc_ > 1) {
+    h = hi_for(t_);
+    if (h) hv = verts;  // draw() turns the vertices into screen space in place
+  }
+  hi_cur_ = h;
   draw(static_cast<int>(type), verts.data(), static_cast<int>(count));
+  if (h) {
+    hi_pass(static_cast<int>(type), hv, static_cast<int>(count));
+    hi_sync_ref(*h);
+  }
+  hi_cur_ = nullptr;
+}
+
+// ---- Internal resolution ----------------------------------------------------------------------------------------------------------------
+namespace {
+constexpr int kShownRows = 272, kShownCols = 480;
+inline int bytes_per_pixel(int fmt) { return fmt == 3 ? 4 : 2; }
+}  // namespace
+
+void Ge::set_scale(int n) {
+  n = std::clamp(n, 1, 4);
+  if (n == sc_) return;
+  sc_ = n;
+  hi_.clear();  // made again, from the guest's buffers, the first time each is drawn
+  hi_cur_ = nullptr;
+}
+
+void Ge::note_display(u32 addr, u32 linesize, u32 format) {
+  addr &= 0x1fffffffu;
+  for (DispBuf& d : displays_)
+    if (d.addr == addr) {
+      d.stride = static_cast<int>(linesize);
+      d.fmt = static_cast<int>(format & 3);
+      return;
+    }
+  if (displays_.size() >= 4) displays_.erase(displays_.begin());
+  displays_.push_back({addr, static_cast<int>(linesize), static_cast<int>(format & 3)});
+}
+
+Ge::Hi* Ge::hi_for(const Target& T) {
+  const u32 addr = T.fb_addr & 0x1fffffffu;
+  const DispBuf* d = nullptr;
+  for (const DispBuf& e : displays_)
+    if (e.addr == addr) d = &e;
+  if (!d || d->fmt != T.fmt || d->stride != T.fb_stride || T.fb_stride < kShownCols) return nullptr;
+  for (Hi& h : hi_)
+    if (h.addr == addr) {
+      if (h.stride == T.fb_stride && h.fmt == T.fmt) return &h;
+      h = Hi{};  // the buffer changed shape: start over
+      h.addr = addr;
+      h.stride = T.fb_stride;
+      h.fmt = T.fmt;
+      const size_t bytes = static_cast<size_t>(h.stride) * sc_ * kShownRows * sc_ * bytes_per_pixel(h.fmt);
+      h.fb.assign(bytes, 0);
+      h.ref.assign(static_cast<size_t>(h.stride) * kShownRows * bytes_per_pixel(h.fmt), 0);
+      hi_replicate(h, 0, 0, h.stride, kShownRows);
+      return &h;
+    }
+  const size_t rows_bytes = static_cast<size_t>(T.fb_stride) * kShownRows * bytes_per_pixel(T.fmt);
+  if (!mem(T.fb_addr, static_cast<u32>(rows_bytes))) return nullptr;
+  Hi h;
+  h.addr = addr;
+  h.stride = T.fb_stride;
+  h.fmt = T.fmt;
+  h.fb.assign(rows_bytes * static_cast<size_t>(sc_) * static_cast<size_t>(sc_), 0);
+  h.ref.assign(rows_bytes, 0);
+  hi_.push_back(std::move(h));
+  hi_replicate(hi_.back(), 0, 0, hi_.back().stride, kShownRows);
+  return &hi_.back();
+}
+
+// The guest's pixels of the box, repeated sc x sc times in the copy; `ref` takes them too.
+void Ge::hi_replicate(Hi& h, int x0, int y0, int x1, int y1) {
+  const int bpp = bytes_per_pixel(h.fmt), S = sc_;
+  const u8* guest = mem(h.addr, static_cast<u32>(static_cast<size_t>(h.stride) * kShownRows * bpp));
+  if (!guest) return;
+  const size_t hw = static_cast<size_t>(h.stride) * S;
+  for (int y = y0; y < y1; ++y)
+    for (int j = 0; j < S; ++j) {
+      u8* row = h.fb.data() + (static_cast<size_t>(y) * S + j) * hw * bpp;
+      for (int x = x0; x < x1; ++x) {
+        const u8* px = guest + (static_cast<size_t>(y) * h.stride + x) * bpp;
+        for (int i = 0; i < S; ++i) std::memcpy(row + (static_cast<size_t>(x) * S + i) * bpp, px, bpp);
+      }
+    }
+  for (int y = y0; y < y1; ++y) std::memcpy(h.ref.data() + (static_cast<size_t>(y) * h.stride + x0) * bpp, guest + (static_cast<size_t>(y) * h.stride + x0) * bpp, static_cast<size_t>(x1 - x0) * bpp);
+}
+
+void Ge::note_dirty(float x0, float y0, float x1, float y1) {
+  Hi& h = *hi_cur_;
+  const int ax = std::max(0, static_cast<int>(std::floor(x0))), ay = std::max(0, static_cast<int>(std::floor(y0)));
+  const int bx = std::min(h.stride, static_cast<int>(std::ceil(x1)) + 1), by = std::min(kShownRows, static_cast<int>(std::ceil(y1)) + 1);
+  if (ax >= bx || ay >= by) return;
+  if (h.dx1 <= h.dx0 || h.dy1 <= h.dy0) {
+    h.dx0 = ax; h.dy0 = ay; h.dx1 = bx; h.dy1 = by;
+  } else {
+    h.dx0 = std::min(h.dx0, ax); h.dy0 = std::min(h.dy0, ay); h.dx1 = std::max(h.dx1, bx); h.dy1 = std::max(h.dy1, by);
+  }
+}
+
+// After a primitive: `ref` takes what the GE left in the guest's buffer where it drew.
+void Ge::hi_sync_ref(Hi& h) {
+  if (h.dx1 <= h.dx0 || h.dy1 <= h.dy0) return;
+  const int bpp = bytes_per_pixel(h.fmt);
+  const u8* guest = mem(h.addr, static_cast<u32>(static_cast<size_t>(h.stride) * kShownRows * bpp));
+  if (guest)
+    for (int y = h.dy0; y < h.dy1; ++y)
+      std::memcpy(h.ref.data() + (static_cast<size_t>(y) * h.stride + h.dx0) * bpp, guest + (static_cast<size_t>(y) * h.stride + h.dx0) * bpp, static_cast<size_t>(h.dx1 - h.dx0) * bpp);
+  h.dx0 = h.dx1 = h.dy0 = h.dy1 = 0;
+}
+
+// Pixels of the guest's buffer that differ from what the GE left there were written by something else: they are copied into the hi-res picture.
+void Ge::hi_reconcile(Hi& h) {
+  const int bpp = bytes_per_pixel(h.fmt), S = sc_;
+  const u8* guest = mem(h.addr, static_cast<u32>(static_cast<size_t>(h.stride) * kShownRows * bpp));
+  if (!guest) return;
+  const size_t hw = static_cast<size_t>(h.stride) * S;
+  for (int y = 0; y < kShownRows; ++y) {
+    const u8* g = guest + static_cast<size_t>(y) * h.stride * bpp;
+    u8* r = h.ref.data() + static_cast<size_t>(y) * h.stride * bpp;
+    if (std::memcmp(g, r, static_cast<size_t>(kShownCols) * bpp) == 0) continue;
+    for (int x = 0; x < kShownCols; ++x) {
+      if (std::memcmp(g + static_cast<size_t>(x) * bpp, r + static_cast<size_t>(x) * bpp, bpp) == 0) continue;
+      for (int j = 0; j < S; ++j)
+        for (int i = 0; i < S; ++i) std::memcpy(h.fb.data() + ((static_cast<size_t>(y) * S + j) * hw + static_cast<size_t>(x) * S + i) * bpp, g + static_cast<size_t>(x) * bpp, bpp);
+      std::memcpy(r + static_cast<size_t>(x) * bpp, g + static_cast<size_t>(x) * bpp, bpp);
+    }
+  }
+}
+
+// The primitive again on the copy of its buffer, its depth buffer included.
+void Ge::hi_pass(int type, std::vector<Vtx>& verts, int n) {
+  Hi* h = hi_cur_;
+  if (!h) return;
+  const Target saved = t_;
+  const int S = sc_;
+  // The depth buffer's copy follows the depth buffer the draw names.
+  if (saved.zb && (saved.ztest || saved.clear_depth)) {
+    if (h->zaddr != saved.zb_addr || h->zstride != saved.z_stride || h->z.empty()) {
+      h->zaddr = saved.zb_addr;
+      h->zstride = saved.z_stride;
+      h->z.assign(static_cast<size_t>(saved.z_stride) * S * kShownRows * S * 2, 0);
+      for (int y = 0; y < kShownRows; ++y)
+        for (int j = 0; j < S; ++j)
+          for (int x = 0; x < saved.z_stride; ++x) {
+            const u8* px = saved.zb + (static_cast<size_t>(y) * saved.z_stride + x) * 2;
+            for (int i = 0; i < S; ++i) std::memcpy(h->z.data() + ((static_cast<size_t>(y) * S + j) * saved.z_stride * S + static_cast<size_t>(x) * S + i) * 2, px, 2);
+          }
+    }
+    t_.zb = h->z.data();
+    t_.z_stride = saved.z_stride * S;
+  } else {
+    t_.zb = nullptr;
+    t_.ztest = t_.zwrite = false;
+    t_.clear_depth = false;
+  }
+  t_.fb = h->fb.data();
+  t_.fb_stride = saved.fb_stride * S;
+  t_.sx1 = saved.sx1 * S;
+  t_.sy1 = saved.sy1 * S;
+  t_.sx2 = std::min(saved.sx2, h->stride) * S;
+  t_.sy2 = std::min(saved.sy2, kShownRows) * S;
+  hs_ = S;
+  hi_cur_ = nullptr;  // the copy's own draw records nothing
+  draw(type, verts.data(), n);
+  hi_cur_ = h;
+  hs_ = 1;
+  t_ = saved;
+}
+
+bool Ge::hires_frame(u32 addr, u32 linesize, u32 format, std::vector<u32>& rgba, int& w, int& h) {
+  addr &= 0x1fffffffu;
+  Hi* hi = nullptr;
+  for (Hi& e : hi_)
+    if (e.addr == addr && e.stride == static_cast<int>(linesize) && e.fmt == static_cast<int>(format & 3)) hi = &e;
+  if (!hi) return false;
+  hi_reconcile(*hi);
+  const int S = sc_;
+  w = kShownCols * S;
+  h = kShownRows * S;
+  rgba.resize(static_cast<size_t>(w) * h);
+  const size_t hw = static_cast<size_t>(hi->stride) * S;
+  const int bpp = bytes_per_pixel(hi->fmt);
+  auto x5 = [](u32 v) { return (v << 3) | (v >> 2); };
+  auto x6 = [](u32 v) { return (v << 2) | (v >> 4); };
+  for (int y = 0; y < h; ++y) {
+    const u8* row = hi->fb.data() + static_cast<size_t>(y) * hw * bpp;
+    u32* out = &rgba[static_cast<size_t>(y) * w];
+    switch (hi->fmt) {
+      case 0:
+        for (int x = 0; x < w; ++x) { const u32 v = detail::load<u16>(row + 2 * x); out[x] = 0xff000000u | (x5(v >> 11) << 16) | (x6((v >> 5) & 63) << 8) | x5(v & 31); }
+        break;
+      case 1:
+        for (int x = 0; x < w; ++x) { const u32 v = detail::load<u16>(row + 2 * x); out[x] = 0xff000000u | (x5((v >> 10) & 31) << 16) | (x5((v >> 5) & 31) << 8) | x5(v & 31); }
+        break;
+      case 2:
+        for (int x = 0; x < w; ++x) { const u32 v = detail::load<u16>(row + 2 * x); out[x] = 0xff000000u | (((v >> 8) & 15) * 17u << 16) | (((v >> 4) & 15) * 17u << 8) | ((v & 15) * 17u); }
+        break;
+      default:
+        for (int x = 0; x < w; ++x) out[x] = 0xff000000u | (detail::load<u32>(row + 4 * x) & 0x00ffffffu);
+        break;
+    }
+  }
+  return true;
 }
 
 void Ge::decode_vertex(const u8* p, Vtx& o) const {

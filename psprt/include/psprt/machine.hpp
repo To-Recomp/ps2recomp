@@ -154,6 +154,7 @@ struct Options {
   std::string shot, shot_prefix, dump_ram;
   u64 shot_every = 0, shot_from = 0;  // --shot-every writes pictures only from frame `shot_from` on
   bool hash_log = false;
+  int resolution = 1;            // internal render scale 1..4 (a window follows [video] resolution of settings.toml)
   bool interpret = false;        // run everything in the interpreter
   // --alias FROM=TO: a disc file named by the guest with a path ending in FROM is served as the disc file TO (a test aid: reaches a file
   // that the game would only ask for much later, e.g. one movie in place of another).

@@ -33,6 +33,7 @@ struct SdlFrontend::Impl {
   bool audio = false;
   std::mutex mu;  // the picture only: the sound device callback never takes it
   std::vector<u32> frame;
+  int fw = 480, fh = 272;
   bool fresh = false;
   PcmQueue queue;
   AudioPacer pacer;
@@ -70,6 +71,7 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen, bool all
   o.allow_restart = allow_restart;
   o.can_speed = true;
   o.can_pause = true;
+  o.can_resolution = true;
   s.frame.assign(480 * 272, 0xff000000u);
   Impl* im = impl_.get();
   s.shell = std::make_unique<ps2rt::sdl3::Shell>(o, [im](std::int16_t* out, std::uint32_t frames) {
@@ -137,11 +139,14 @@ bool SdlFrontend::restart_requested() const { return impl_->shell->restart_reque
 void SdlFrontend::publish_frame(const Frame& f) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->frame = f.rgba;
-  impl_->frame.resize(480 * 272, 0xff000000u);
+  impl_->fw = static_cast<int>(f.width);
+  impl_->fh = static_cast<int>(f.height);
+  impl_->frame.resize(static_cast<size_t>(impl_->fw) * static_cast<size_t>(impl_->fh), 0xff000000u);
   impl_->fresh = true;
   impl_->shell->note_frame();
 }
 
+int SdlFrontend::resolution() const { return impl_->shell->resolution(); }
 int SdlFrontend::speed() const { return impl_->shell->speed(); }
 bool SdlFrontend::paused() const { return impl_->shell->paused(); }
 
@@ -264,6 +269,7 @@ void SdlFrontend::pace() {
 void SdlFrontend::run(const std::function<bool()>& stop, const std::function<void(u32 buttons, u8 lx, u8 ly)>& input) {
   Impl& s = *impl_;
   std::vector<u32> shown;
+  int shown_w = 480, shown_h = 272;
   while (stop() == false) {
     if (!s.shell->poll()) return;
     const ps2rt::sdl3::Shell::Pad& p = s.shell->pad();
@@ -276,12 +282,14 @@ void SdlFrontend::run(const std::function<bool()>& stop, const std::function<voi
       std::lock_guard<std::mutex> lk(s.mu);  // only the swap under the lock: the upload may wait for the display server
       if (s.fresh) {
         std::swap(s.frame, shown);
+        shown_w = s.fw;
+        shown_h = s.fh;
         s.fresh = false;
         upload = true;
       }
     }
     const u64 t_present = now_ns();
-    s.shell->present(upload ? shown.data() : nullptr, 480, 272);  // the upload and the draw; with V-Sync it waits for the display's refresh
+    s.shell->present(upload ? shown.data() : nullptr, shown_w, shown_h);  // the upload and the draw; with V-Sync it waits for the display's refresh
     const u64 present_ns = now_ns() - t_present;
     s.max_present_ns = std::max(s.max_present_ns, present_ns);
     if (prof::g_on) prof::add_external("window: render present", present_ns);

@@ -27,6 +27,7 @@ void sceDisplaySetFrameBuf(Cpu& c) {
   m.display.fb_addr = ARG(0);
   m.display.linesize = ARG(1);
   m.display.format = ARG(2);
+  m.ge->note_display(ARG(0), ARG(1), ARG(2));
   RETV(0);
 }
 void sceDisplayGetFrameBuf(Cpu& c) {

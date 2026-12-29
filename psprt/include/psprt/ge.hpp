@@ -64,6 +64,18 @@ class Ge {
   bool unset_callback(u32 id);
   void on_vblank() {}
 
+  // Internal resolution 1..4. With n > 1 every primitive drawn into a buffer the display has shown is drawn a second time, by the same code with its
+  // screen coordinates multiplied by n, into a copy of that buffer that has n times the pixels each way (the same pixel format, so blending, the alpha
+  // test, the stencil in the alpha channel and the write masks are the hardware's at every size; textures are still read from guest memory, and the level
+  // of detail is the one of the 1x draw). The guest never sees the copy: only the picture of the display is made from it (hires_frame). What other code
+  // writes into the buffer (the CPU, a DMA, the block transfer) is noticed by comparing the guest's buffer with what the GE left there, and copied in.
+  void set_scale(int n);
+  int scale() const { return sc_; }
+  // sceDisplaySetFrameBuf: the buffer is shown from now on, so it gets a copy (the first frames of a buffer are drawn without one).
+  void note_display(u32 addr, u32 linesize, u32 format);
+  // The picture of the display buffer at the internal resolution (RGBA, 480*n x 272*n); false when that buffer has no copy yet.
+  bool hires_frame(u32 addr, u32 linesize, u32 format, std::vector<u32>& rgba, int& w, int& h);
+
   // Statistics: how often each command number was executed, and the primitives drawn.
   std::map<u32, u64> command_counts;
   u64 prims = 0, triangles = 0, sprites = 0;
@@ -107,6 +119,28 @@ class Ge {
   };
 
   struct Target;
+  // ---- internal resolution ----
+  struct Hi {
+    u32 addr = 0, zaddr = 0;
+    int stride = 0, fmt = 0, zstride = 0;
+    std::vector<u8> fb, ref, z;  // the copy, the guest's buffer as the GE left it, the copy of the depth buffer
+    int dx0 = 0, dy0 = 0, dx1 = 0, dy1 = 0;  // what the GE drew since `ref` was brought up to date (1x pixels, x1/y1 exclusive)
+  };
+  struct DispBuf {
+    u32 addr;
+    int stride, fmt;
+  };
+  Hi* hi_for(const Target& T);
+  void hi_pass(int type, std::vector<Vtx>& verts, int n);
+  void hi_reconcile(Hi& h);
+  void hi_sync_ref(Hi& h);
+  void hi_replicate(Hi& h, int x0, int y0, int x1, int y1);
+  void note_dirty(float x0, float y0, float x1, float y1);
+  int sc_ = 1;  // [video] resolution
+  int hs_ = 1;  // scale of the primitive being drawn: 1 on the guest's buffers, sc_ on a copy
+  std::vector<Hi> hi_;
+  std::vector<DispBuf> displays_;
+  Hi* hi_cur_ = nullptr;  // the copy the primitive being drawn updates (the 1x draw records what it touches in its dirty box)
   void run();
   void deliver_events();
   u8* mem(u32 addr, u32 len) const;
@@ -172,6 +206,7 @@ class Ge {
   // Per-draw snapshot.
   struct Target {
     u8 *fb = nullptr, *zb = nullptr;
+    u32 fb_addr = 0, zb_addr = 0;
     int fb_stride = 0, z_stride = 0, fmt = 3;
     int sx1 = 0, sy1 = 0, sx2 = 0, sy2 = 0;  // scissor, x2/y2 exclusive
     bool through = false;

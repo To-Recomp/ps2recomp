@@ -30,6 +30,7 @@ public:
   void pace();
   // The player's own controls (sdl3/shell.hpp): the speed the game runs at now (1, 2 or 4) and whether the overlay holds the game still. Any thread.
   int speed() const;
+  int resolution() const;  // [video] resolution 1..4
   bool paused() const;
   // Shows pictures and handles input until the window is closed or `stop` returns true. `input` receives the PSP button bits and the left
   // stick (0..255, 128 centred) every iteration. Main thread only.

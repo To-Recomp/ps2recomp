@@ -46,6 +46,20 @@ int main() {
   CHECK(parse_settings("[video]\r\nscale = 2\r\n").scale == 2);
   CHECK(load_settings("/nonexistent/settings.toml") == d);
 
+  // The emulation keys (absent = the defaults the manifest gives), their ranges, and the player's own controls.
+  CHECK(d.speed == 1 && d.pause_in_menu && d.state_slot == 1 && d.resolution == 1 && !d.wide);
+  CHECK(d.hot_keys[kFastForward] == "Tab" && d.hot_keys[kStateSave] == "F5" && d.hot_keys[kStateLoad] == "F7" && d.hot_pad[kFastForward].empty());
+  const Settings e = parse_settings(
+      "[emulation]\nspeed = 4\npause_in_menu = false\nstate_slot = 3\n[video]\nresolution = 2\naspect = \"wide\"\n[keys]\nfast_forward = \"Shift|Space\"\nstate_load = \"F8\"\n[pad]\nstate_save = [\"LB\"]\n",
+      &problems);
+  CHECK(problems.empty());
+  CHECK(e.speed == 4 && !e.pause_in_menu && e.state_slot == 3 && e.resolution == 2 && e.wide);
+  CHECK(e.hot_keys[kFastForward] == "Shift|Space" && e.hot_keys[kStateSave] == "F5" && e.hot_keys[kStateLoad] == "F8" && e.hot_pad[kStateSave] == "LB");
+  const Settings eb = parse_settings("[emulation]\nspeed = 3\nstate_slot = 5\n[video]\nresolution = 0\naspect = \"stretch\"\n", &problems);
+  CHECK(eb.speed == 1 && eb.state_slot == 1 && eb.resolution == 1 && !eb.wide);
+  CHECK(problems.find("emulation/speed") != std::string::npos && problems.find("emulation/state_slot") != std::string::npos &&
+        problems.find("video/resolution") != std::string::npos && problems.find("video/aspect") != std::string::npos);
+
   if (g_failures) return 1;
   std::puts("settings tests passed");
   return 0;

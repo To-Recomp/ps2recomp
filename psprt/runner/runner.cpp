@@ -102,6 +102,7 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
       if (eq == std::string::npos || eq == 0 || eq + 1 == s.size()) { std::fprintf(stderr, "bad --alias %s\n", v); return 2; }
       o.aliases.emplace_back(s.substr(0, eq), s.substr(eq + 1));
     } else if (a == "--hash-log") o.hash_log = true;
+    else if (a == "--resolution" && (v = next())) o.resolution = std::max(1, std::min(4, std::atoi(v)));
     else if (a == "--interpret") o.interpret = true;
     else if (a == "--control") control = true;
     else if (a == "--realtime") o.realtime = true;
@@ -207,6 +208,7 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
 #ifdef PSPRT_SDL
   if (ui) {
     machine.present = [&](const Frame& f) {
+      machine.ge->set_scale(ui->resolution());  // between two frames (this runs on the machine's thread at the vertical blank)
       ui->publish_frame(f);
       {
         prof::Scope stage(prof::kAudio);

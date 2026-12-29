@@ -758,6 +758,70 @@ u32 crc32(const unsigned char* p, size_t n) {
 // The system's temporary directory (there is no /tmp on Windows).
 std::string tmp_path(const char* name) { return (std::filesystem::temp_directory_path() / name).string(); }
 
+// Internal resolution: the 1x VRAM (all the program can see) is the same at any scale, and the picture is sc times larger with the same content.
+void test_scale() {
+  Fixture a, b;
+  b.g.set_scale(2);
+  for (Fixture* f : {&a, &b}) {
+    f->setup();
+    f->gp1(0x03000000);
+    f->gp1(0x08000001);  // 320 wide
+    f->upload(0, 0, 4, 1, {c555(31, 0, 0), c555(0, 31, 0), c555(0, 0, 31), c555(31, 31, 31)});
+    f->gp0(0x20ff8040);  // a flat triangle, a right edge on the hypotenuse
+    f->gp0(Fixture::xy(100, 100));
+    f->gp0(Fixture::xy(108, 100));
+    f->gp0(Fixture::xy(100, 108));
+    f->gp0(0x60204060);  // a 16x8 rectangle
+    f->gp0(Fixture::xy(200, 50));
+    f->gp0(16 | 8 << 16);
+    f->clear(0, 200, 32, 16, 0x0000ff);
+  }
+  CHECK(std::equal(a.g.vram(), a.g.vram() + 1024 * 512, b.g.vram()));  // nothing the program can read depends on the scale
+  CHECK_EQ(a.g.scale(), 1);
+  CHECK_EQ(b.g.scale(), 2);
+  std::vector<u32> p1, p2;
+  int w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+  CHECK(a.g.display(p1, w1, h1) && b.g.display(p2, w2, h2));
+  CHECK_EQ(w2, 2 * w1);
+  CHECK_EQ(h2, 2 * h1);
+  // Upload, rectangle and fill are the 1x picture with every pixel repeated 2x2.
+  for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 8; ++x) CHECK_EQ(p2[y * w2 + x], p1[(y / 2) * w1 + x / 2]);
+  for (int y = 50; y < 58; ++y)
+    for (int x = 200; x < 216; ++x)
+      for (int k = 0; k < 4; ++k) CHECK_EQ(p2[(2 * y + k / 2) * w2 + 2 * x + k % 2], p1[y * w1 + x]);
+  for (int y = 200; y < 216; ++y)
+    for (int x = 0; x < 32; ++x) CHECK_EQ(p2[(2 * y) * w2 + 2 * x], p1[y * w1 + x]);
+  // The triangle's hypotenuse is a finer staircase.
+  int n1 = 0, n2 = 0;
+  for (int y = 100; y < 108; ++y)
+    for (int x = 100; x < 108; ++x) n1 += p1[y * w1 + x] != 0xff000000u;
+  for (int y = 200; y < 216; ++y)
+    for (int x = 200; x < 216; ++x) n2 += p2[y * w2 + x] != 0xff000000u;
+  CHECK_EQ(n1, 36);   // the 1x staircase of the half square
+  CHECK_EQ(n2, 136);  // the same rule on the finer grid: the staircase of a 16x16 half square
+  // Back to 1x: the same picture as the program's own.
+  b.g.set_scale(1);
+  std::vector<u32> p3;
+  int w3 = 0, h3 = 0;
+  CHECK(b.g.display(p3, w3, h3));
+  CHECK(p3 == p1 && w3 == w1);
+  // A scale set after drawing starts from the 1x picture.
+  Fixture c;
+  c.setup();
+  c.gp1(0x03000000);
+  c.gp1(0x08000001);
+  c.upload(0, 0, 2, 1, {c555(31, 0, 0), c555(0, 31, 0)});
+  c.g.set_scale(3);
+  std::vector<u32> p4;
+  int w4 = 0, h4 = 0;
+  CHECK(c.g.display(p4, w4, h4));
+  CHECK_EQ(w4, 960);
+  CHECK_EQ(p4[0], 0xff0000ffu);
+  CHECK_EQ(p4[3], 0xff00ff00u);
+  CHECK_EQ(p4[2 * w4 + 2], 0xff0000ffu);
+}
+
 void test_png(Fixture& f) {
   f.setup();
   f.gp1(0x03000000);
@@ -853,6 +917,7 @@ int main() {
   { std::fputs("test_lines\n", stderr); Fixture f; test_lines(f); }
   { std::fputs("test_timing\n", stderr); Fixture f; test_timing(f); }
   { std::fputs("test_display\n", stderr); Fixture f; test_display(f); }
+  { std::fputs("test_scale\n", stderr); test_scale(); }
   { std::fputs("test_png\n", stderr); Fixture f; test_png(f); }
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
