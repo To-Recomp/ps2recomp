@@ -381,6 +381,11 @@ void EeHardware::write128(u32 addr, const Reg128& v) {
   Hardware::write128(addr, v);
 }
 
+void EeHardware::trace_ipu(const std::string& path) {
+  std::lock_guard<std::mutex> g(ipu_mu_);
+  ipu_.set_trace(path, [this] { return kernel_.now_ns(); });
+}
+
 void EeHardware::ipu_pump() {
   bool progress = true;
   bool receiving = false;  // which queue a bus error belongs to
@@ -463,6 +468,25 @@ void EeHardware::ipu_stop() {
   for (const IpuSegment& s : ipu_to_) left += s.qwords;
   ipu_to_.clear();
   ipu_final_.set = false;  // the registers keep the position the transfer stopped at
+  ipu_in_queued_.fetch_sub(left);
+  std::lock_guard<std::mutex> g(mu_);
+  for (std::size_t i = 0; i < dma_done_.size();) {
+    if (dma_done_[i].channel == 4) dma_done_.erase(dma_done_.begin() + static_cast<std::ptrdiff_t>(i));
+    else ++i;
+  }
+}
+
+// Writing CHCR of channel 4 with STR set while a transfer is still running starts a new one in its place: what the old one had not yet
+// moved is dropped, not delivered ahead of the new data (a movie player that has seen all it wanted of a frame it sent for colour
+// conversion rewinds the stream this way, and the rest of the frame must not reach the bitstream parser). The registers are the new
+// transfer's, so they are left alone.
+void EeHardware::ipu_abandon() {
+  std::lock_guard<std::mutex> ig(ipu_mu_);
+  if (ipu_to_.empty()) return;
+  std::uint64_t left = 0;
+  for (const IpuSegment& s : ipu_to_) left += s.qwords;
+  ipu_to_.clear();
+  ipu_final_.set = false;
   ipu_in_queued_.fetch_sub(left);
   std::lock_guard<std::mutex> g(mu_);
   for (std::size_t i = 0; i < dma_done_.size();) {
@@ -574,6 +598,7 @@ void EeHardware::dma_feed(unsigned channel, u32 addr, u32 qwords, u32 tadr_after
         ipu_out_final_.set = true;
         ipu_out_final_.madr = addr + qwords * 16;
       }
+      if (channel == 4) ipu_.trace_segment(addr, qwords);
       (channel == 3 ? ipu_from_ : ipu_to_).push_back({p, qwords, addr, tadr_after, chained, tag_hi});
       (channel == 3 ? ipu_out_requested_ : ipu_in_queued_).fetch_add(qwords);
       ipu_pump();
@@ -637,7 +662,7 @@ u32 EeHardware::chain(unsigned channel, u32 base) {
     u32 data = tadr + 16, next = tadr + 16 + qwc * 16;
     bool end = false;
     switch (id) {
-      case 0: data = addr; end = true; break;                // refe
+      case 0: data = addr; next = tadr + 16; end = true; break;  // refe: the data lies at ADDR, TADR moves to the tag after this one
       case 1: break;                                         // cnt
       case 2: next = addr; break;                            // next
       case 3: case 4: data = addr; next = tadr + 16; break;  // ref, refs
@@ -707,6 +732,7 @@ void EeHardware::dma_start(unsigned channel, u32 base) {
     std::fprintf(stderr, "[hw] dma %u start chcr 0x%08x madr 0x%08x qwc 0x%x tadr 0x%08x\n", channel, chcr, madr, qwc, tadr);
   }
   u32 moved_qwords = 0;
+  if (channel == 4) ipu_abandon();
   if (channel != 5 && channel != 6) {  // the SIF channels are the IOP layer's business
     if (((chcr >> 2) & 3) == 1) {
       moved_qwords = chain(channel, base);

@@ -32,6 +32,7 @@ public:
   void write128(u32 addr, const Reg128& value) override;
   // Counts of what the program did, for diagnostics: DMA starts per channel and quadwords they moved.
   std::string stats();
+  void trace_ipu(const std::string& path);  // --ipu-trace
   bool log = false;  // print accesses to registers nothing emulates (they only hold what was written)
 
 private:
@@ -79,6 +80,7 @@ private:
   // stream buffers from them. Once everything moved they hold the values a finished transfer leaves.
   void ipu_sync_regs();
   void ipu_stop();  // STR of channel 4 cleared
+  void ipu_abandon();  // STR of channel 4 set again while a transfer runs: the old one is dropped
   struct { bool set = false, chained = false; u32 madr = 0, tadr = 0; } ipu_final_;
   // Channel 3 (from the IPU) shows its progress the same way: D3_MADR and D3_QWC follow the quadwords that arrived, and once all of them
   // did, MADR is the end of the buffer and QWC 0. `madr` is the end of the last transfer started.
