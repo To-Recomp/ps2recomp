@@ -34,6 +34,7 @@ struct SdlFrontend::Impl {
   std::mutex mu;  // the picture only: the sound device callback never takes it
   std::vector<u32> frame;
   int fw = 480, fh = 272;
+  std::function<bool()> job_pending;
   bool fresh = false;
   PcmQueue queue;
   AudioPacer pacer;
@@ -59,7 +60,7 @@ constexpr int kDeviceSamples = 1024;  // frames per device callback (23 ms)
 
 static u64 now_ns() { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
 
-SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen, bool allow_restart) : impl_(new Impl) {
+SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen, bool allow_restart, bool can_states) : impl_(new Impl) {
   Impl& s = *impl_;
   ps2rt::sdl3::ShellOptions o;
   o.title = std::move(title);
@@ -72,6 +73,7 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen, bool all
   o.can_speed = true;
   o.can_pause = true;
   o.can_resolution = true;
+  o.can_states = can_states;
   s.frame.assign(480 * 272, 0xff000000u);
   Impl* im = impl_.get();
   s.shell = std::make_unique<ps2rt::sdl3::Shell>(o, [im](std::int16_t* out, std::uint32_t frames) {
@@ -146,6 +148,18 @@ void SdlFrontend::publish_frame(const Frame& f) {
   impl_->shell->note_frame();
 }
 
+void SdlFrontend::set_job_pending(std::function<bool()> pending) { impl_->job_pending = std::move(pending); }
+void SdlFrontend::set_state_hooks(StateAct act, StateInfo info) {
+  impl_->shell->set_state_handlers(
+      [act = std::move(act)](bool save, int slot, bool french) {
+        const auto r = act(save, slot, french);
+        return ps2rt::sdl3::StateReply{r.first, r.second};
+      },
+      [info = std::move(info)](int slot, bool french) {
+        const auto r = info(slot, french);
+        return ps2rt::sdl3::StateSlotInfo{r.first, r.second};
+      });
+}
 int SdlFrontend::resolution() const { return impl_->shell->resolution(); }
 int SdlFrontend::speed() const { return impl_->shell->speed(); }
 bool SdlFrontend::paused() const { return impl_->shell->paused(); }
@@ -229,7 +243,7 @@ void SdlFrontend::pace() {
   }
   // Paused (the overlay is open): the game thread waits here, between two frames; the pace starts over when it goes on.
   if (s.shell->paused()) {
-    while (s.shell->paused()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    while (s.shell->paused() && !(s.job_pending && s.job_pending())) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     s.next_frame = {};
     s.last_pace_exit_ns = 0;
     return;

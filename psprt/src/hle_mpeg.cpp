@@ -442,4 +442,7 @@ const HleEntry kTable[] = {
 
 void hle_init_mpeg() { hle_register_table(kTable, sizeof kTable / sizeof kTable[0]); }
 
+
+bool mpeg_in_use() { return g.inited || g.created; }
+
 }  // namespace psprt

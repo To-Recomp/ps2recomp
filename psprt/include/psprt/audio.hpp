@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "psprt/at3.hpp"
+#include "psprt/state.hpp"
 #include "psprt/types.hpp"
 
 namespace psprt {
@@ -38,6 +39,13 @@ class AudioMixer {
   u64 rendered() const { return rendered_; }
   // End of the last queued buffer.
   u64 end_frame() const { return end_; }
+  void sync(Ar& ar) {  // save state: the buffers still to be played
+    ar(rendered_)(end_);
+    u32 n = static_cast<u32>(segments_.size());
+    ar(n);
+    if (!ar.saving()) segments_.assign(n, Segment{});
+    for (Segment& s : segments_) ar(s.channel)(s.start)(s.pcm)(s.vol_l)(s.vol_r);
+  }
 
  private:
   struct Segment {
@@ -66,6 +74,10 @@ class AudioStream {
   // Delivers everything up to the current virtual time.
   void update() { mixer_.render_until(frame_now(), out_); }
   AudioMixer& mixer() { return mixer_; }
+  void sync(Ar& ar) {
+    mixer_.sync(ar);
+    ar(channel_end_);
+  }
 
  private:
   u64 frame_now() const { return now_us_() * kAudioRate / 1000000u; }
@@ -141,6 +153,8 @@ class AtracPlayer {
   // Seeks to `sample` of the signal (the codec delay is not counted); the overlap is rebuilt by the next decode(). False when it lies past the end.
   bool reset_position(u32 sample);
   const AtracTrack& track() const { return t_; }
+  // The position and loop count of a saved player; the overlap with the previous frames is rebuilt by the next decode() as after a jump.
+  void restore(u32 pos, s32 loop_num) { pos_ = pos; loop_num_ = loop_num; next_frame_ = ~0u; }
 
  private:
   AtracTrack t_;
@@ -246,6 +260,7 @@ class SasEngine {
   u32 output_mode() const { return output_mode_; }
   SasVoice& voice(u32 i) { return voices_[i]; }
   u32 end_flags() const;  // bit n set when voice n is not playing
+  void sync(Ar& ar) { ar(grain_)(output_mode_)(voices_)(acc_); }  // save state
 
   u32 set_voice(u32 v, u32 addr, s32 size, s32 loop);
   u32 set_voice_pcm(u32 v, u32 addr, s32 size, s32 loop_pos);

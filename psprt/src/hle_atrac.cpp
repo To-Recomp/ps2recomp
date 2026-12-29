@@ -143,8 +143,8 @@ void AtracSetDataAndGetID(Cpu& c) {
   if (!dec->ok()) { RETV(kAtracErrBadCodecParams); return; }
   g_atrac[id] = std::make_unique<AtracPlayer>(AtracTrack::from_file(f), std::move(dec));
   g_buf[id] = {addr, size, static_cast<u32>(f.data_offset), f.block_align};
-  c.m.block(WaitKind::Delay, 0, kSetDataUs, false);
   RETV(id);
+  c.m.block(WaitKind::Delay, 0, kSetDataUs, false, Cont::Keep);
 }
 
 void AtracReleaseAtracID(Cpu& c) {
@@ -168,8 +168,8 @@ void AtracDecodeData(Cpu& c) {
   if (ARG(2)) c.m.wr32g(ARG(2), samples);
   if (ARG(3)) c.m.wr32g(ARG(3), finish);
   if (rc == 0 && ARG(4)) c.m.wr32g(ARG(4), kRemainAllInMemory);
-  if (rc == 0 || rc == kAtracErrApiFail) c.m.block(WaitKind::Delay, 0, kDecodeUs, false);
   RETV(rc);
+  if (rc == 0 || rc == kAtracErrApiFail) c.m.block(WaitKind::Delay, 0, kDecodeUs, false, Cont::Keep);
 }
 
 void AtracGetRemainFrame(Cpu& c) {
@@ -282,5 +282,36 @@ const HleEntry kTable[] = {
 }  // namespace
 
 void hle_init_atrac() { hle_register_table(kTable, sizeof kTable / sizeof kTable[0]); }
+
+
+// ---- Save state ---------------------------------------------------------------------------------------------------------------------------
+void hle_atrac_sync(Machine& m, Ar& ar) {
+  for (u32 id = 0; id < kMaxIds; ++id) {
+    u8 live = g_atrac[id] ? 1 : 0;
+    ar(live);
+    if (!live) {
+      if (!ar.saving()) g_atrac[id].reset();
+      continue;
+    }
+    u32 pos = 0;
+    s32 loop = 0;
+    if (ar.saving()) {
+      pos = g_atrac[id]->position();
+      loop = g_atrac[id]->loop_num();
+    }
+    ar(g_buf[id])(pos)(loop);
+    if (ar.saving()) continue;
+    // The player is made again from the file in guest memory (RAM is loaded before this runs), as sceAtracSetDataAndGetID made it.
+    const AtracBuf& b = g_buf[id];
+    const u8* buf = m.host_ptr(b.addr, b.size);
+    At3File f;
+    g_atrac[id].reset();
+    if (!buf || !f.parse(buf, b.size) || f.frame_count == 0) continue;
+    auto dec = std::make_unique<GuestFrames>(buf + f.data_offset, f.block_align, f.channels);
+    if (!dec->ok()) continue;
+    g_atrac[id] = std::make_unique<AtracPlayer>(AtracTrack::from_file(f), std::move(dec));
+    g_atrac[id]->restore(pos, loop);
+  }
+}
 
 }  // namespace psprt

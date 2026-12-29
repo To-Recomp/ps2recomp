@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "psprt/state.hpp"
 #include "psprt/types.hpp"
 
 namespace psprt {
@@ -63,6 +64,7 @@ class Ge {
   u32 set_callback(u32 signal_func, u32 signal_arg, u32 finish_func, u32 finish_arg);  // returns its id (>= 0)
   bool unset_callback(u32 id);
   void on_vblank() {}
+  void sync(Ar& ar);  // save state: registers, matrices, the lists a stall holds back; the hi-res copies are made again
 
   // Internal resolution 1..4. With n > 1 every primitive drawn into a buffer the display has shown is drawn a second time, by the same code with its
   // screen coordinates multiplied by n, into a copy of that buffer that has n times the pixels each way (the same pixel format, so blending, the alpha

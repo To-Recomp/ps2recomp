@@ -67,7 +67,7 @@ void sceKernelTerminateThread(Cpu& c) {
 void delay(Cpu& c, bool cb) {
   Machine& m = M(c);
   if (cb && !m.pending_callbacks.empty()) m.run_callbacks(m.cur);
-  m.block(WaitKind::Delay, 0, static_cast<s64>(ARG(0)), cb);
+  m.block(WaitKind::Delay, 0, static_cast<s64>(ARG(0)), cb, Cont::RetZero);
   RETV(0);
 }
 void sceKernelDelayThread(Cpu& c) { delay(c, false); }
@@ -301,7 +301,11 @@ void sceKernelRotateThreadReadyQueue(Cpu& c) {
   m.cur->ready_seq = ++m.seq;
   m.cur->state = Thread::State::Ready;
   Thread* next = m.pick_next();
+  Thread* self = m.cur;
+  self->park = Park::Hle;
+  self->cont = Cont::RetZero;
   m.yield_to(next ? next : m.cur);
+  self->park = Park::None;
   RETV(0);
 }
 

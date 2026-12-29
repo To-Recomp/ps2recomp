@@ -81,6 +81,8 @@ void Machine::thread_main(Thread* t) {
   }
   try {
     if (quitting) throw GameQuit{};
+    if (resetting) throw StateReset{};
+    t->started = true;
     Cpu& c = *t->cpu;
     // The arguments sit at the top of the stack; the stack pointer is below them.
     // k0 points to the thread's kernel-side record (libc keeps its per-thread pointer at 4(k0)): 256 bytes at the top of the stack.
@@ -117,12 +119,14 @@ void Machine::thread_main(Thread* t) {
   } catch (const GameQuit&) {
     if (!quitting) quitting = true;
     return;
+  } catch (const StateReset&) {
+    return;
   }
   finish_thread(t, status);
 }
 
 void Machine::finish_thread(Thread* t, s32 status) {
-  if (quitting) return;
+  if (quitting || resetting) return;
   t->state = Thread::State::Dormant;
   t->exit_status = status;
   for (auto& [id, w] : threads) {
@@ -164,6 +168,7 @@ void Machine::yield_to(Thread* next) {
   self->go = false;
   lk.unlock();
   if (quitting) throw GameQuit{};
+  if (resetting) throw StateReset{};
   if (self->kill) {
     self->kill = false;
     throw ThreadExit{0};
@@ -185,6 +190,7 @@ Thread* Machine::idle_until_ready(Thread* waiting) {
   u64 idle_vblanks = 0;
   for (;;) {
     if (quitting) return nullptr;
+    if (state_hook && !resetting) state_hook(true);  // a round of the idle loop: every thread is parked, this one is the scheduler
     if (Thread* next = pick_next()) return next;
     bool any_alive = false;
     for (auto& [id, th] : threads)
@@ -206,7 +212,7 @@ Thread* Machine::idle_until_ready(Thread* waiting) {
   }
 }
 
-s32 Machine::block(WaitKind kind, u32 object, s64 timeout_us, bool callbacks) {
+s32 Machine::block(WaitKind kind, u32 object, s64 timeout_us, bool callbacks, Cont cont, u32 cont_a, u64 cont_b) {
   Thread* t = cur;
   t->state = Thread::State::Waiting;
   t->wait = kind;
@@ -214,6 +220,10 @@ s32 Machine::block(WaitKind kind, u32 object, s64 timeout_us, bool callbacks) {
   t->wait_cb = callbacks;
   t->wait_result = 0;
   t->wake_time = timeout_us >= 0 ? clock + std::max<u64>(1, us_to_clock(static_cast<u64>(timeout_us))) : 0;
+  t->park = Park::Hle;
+  t->cont = cont;
+  t->cont_a = cont_a;
+  t->cont_b = cont_b;
   recompute_next_event();
   Thread* next = idle_until_ready(t);
   if (!next) {
@@ -222,6 +232,7 @@ s32 Machine::block(WaitKind kind, u32 object, s64 timeout_us, bool callbacks) {
     throw GameQuit{};
   }
   yield_to(next);
+  t->park = Park::None;
   if (t->kill) {
     t->kill = false;
     throw ThreadExit{0};
@@ -249,9 +260,13 @@ void Machine::preempt_check() {
   need_resched = false;
   Thread* best = pick_next();
   if (best && best->prio < cur->prio) {
-    cur->state = Thread::State::Ready;
-    cur->ready_seq = 0;  // a preempted thread stays at the head of its priority
+    Thread* self = cur;
+    self->state = Thread::State::Ready;
+    self->ready_seq = 0;  // a preempted thread stays at the head of its priority
+    self->park = self->in_hle ? Park::Hle : Park::Block;
+    if (self->in_hle) self->cont = Cont::Keep;
     yield_to(best);
+    self->park = Park::None;
   }
 }
 
@@ -386,6 +401,7 @@ void service(Cpu& c) {
     return;
   }
   if (m.quitting) throw GameQuit{};
+  if (m.state_hook) m.state_hook(false);
   m.process_events();
   if (m.quitting) throw GameQuit{};
   m.preempt_check();

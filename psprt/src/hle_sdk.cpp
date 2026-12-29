@@ -34,7 +34,7 @@ struct Mutex {
 std::map<u32, Mutex> g_mutex;     // id -> mutex
 std::map<u32, Mutex> g_lwmutex;   // work area address -> mutex
 
-s32 mutex_lock(Machine& m, Mutex& mu, u32 key, s32 count, s64 timeout, bool cb, bool try_only) {
+s32 mutex_lock(Machine& m, Mutex& mu, u32 key, s32 count, s64 timeout, bool cb, bool try_only, bool lw) {
   Thread* me = m.cur;
   if (cb && !m.pending_callbacks.empty()) m.run_callbacks(me);
   if (!mu.owner) { mu.owner = me; mu.depth = count; return 0; }
@@ -46,7 +46,7 @@ s32 mutex_lock(Machine& m, Mutex& mu, u32 key, s32 count, s64 timeout, bool cb, 
   if (try_only) return kErrMutexFailedToOwn;
   me->need = static_cast<u32>(count);
   mu.waiters.push_back(me);
-  const s32 r = m.block(WaitKind::Mutex, key, timeout, cb);
+  const s32 r = m.block(WaitKind::Mutex, key, timeout, cb, Cont::Mutex, key, lw ? 1 : 0);
   if (r != 0) mu.waiters.erase(std::remove(mu.waiters.begin(), mu.waiters.end(), me), mu.waiters.end());  // timeout, deletion
   return r;
 }
@@ -94,7 +94,7 @@ void mutex_lock_call(Cpu& c, bool cb, bool try_only) {  // (id, count, timeout*)
   if (it == g_mutex.end()) { RETV(kErrMutexNotFound); return; }
   const s32 count = static_cast<s32>(ARG(1));
   if (count <= 0) { RETV(kErrInvalidArg); return; }
-  RETV(mutex_lock(m, it->second, ARG(0), count, timeout_of(m, ARG(2)), cb, try_only));
+  RETV(mutex_lock(m, it->second, ARG(0), count, timeout_of(m, ARG(2)), cb, try_only, false));
 }
 void sceKernelLockMutex(Cpu& c) { mutex_lock_call(c, false, false); }
 void sceKernelLockMutexCB(Cpu& c) { mutex_lock_call(c, true, false); }
@@ -128,7 +128,7 @@ void lwmutex_lock_call(Cpu& c, bool try_only) {  // (work area, count, timeout*)
   if (it == g_lwmutex.end()) { RETV(kErrMutexNotFound); return; }
   const s32 count = static_cast<s32>(ARG(1));
   if (count <= 0) { RETV(kErrInvalidArg); return; }
-  RETV(mutex_lock(m, it->second, ARG(0), count, timeout_of(m, ARG(2)), false, try_only));
+  RETV(mutex_lock(m, it->second, ARG(0), count, timeout_of(m, ARG(2)), false, try_only, true));
 }
 void sceKernelLockLwMutex(Cpu& c) { lwmutex_lock_call(c, false); }
 void sceKernelTryLockLwMutex(Cpu& c) { lwmutex_lock_call(c, true); }
@@ -298,5 +298,66 @@ const HleEntry kTable[] = {
 }  // namespace
 
 void hle_init_sdk() { hle_register_table(kTable, sizeof kTable / sizeof kTable[0]); }
+
+
+// The rest of a blocked mutex lock after its wait ended with `result` (Cont::Mutex): a wait that did not end by the mutex being handed over leaves the queue.
+void mutex_wait_ended(Machine& m, u32 key, bool lw, Thread* t, s32 result) {
+  (void)m;
+  if (result == 0) return;
+  auto& mu = lw ? g_lwmutex : g_mutex;
+  const auto it = mu.find(key);
+  if (it == mu.end()) return;
+  auto& w = it->second.waiters;
+  w.erase(std::remove(w.begin(), w.end(), t), w.end());
+}
+
+// ---- Save state: mutexes and virtual timers ----------------------------------------------------------------------------------------------
+void hle_sdk_sync(Machine& m, Ar& ar) {
+  auto id_of = [](Thread* t) -> u32 { return t ? t->id : 0; };
+  auto thread_of = [&](u32 id) -> Thread* {
+    const auto it = m.threads.find(id);
+    return it == m.threads.end() ? nullptr : it->second.get();
+  };
+  for (std::map<u32, Mutex>* table : {&g_mutex, &g_lwmutex}) {
+    u32 n = static_cast<u32>(table->size());
+    ar(n);
+    if (ar.saving()) {
+      for (auto& [key, mu] : *table) {
+        u32 k = key, owner = id_of(mu.owner);
+        std::vector<u32> waiters;
+        for (Thread* t : mu.waiters) waiters.push_back(t->id);
+        ar(k)(mu.attr)(owner)(mu.depth)(waiters);
+      }
+    } else {
+      table->clear();
+      for (u32 i = 0; i < n; ++i) {
+        u32 k = 0, owner = 0;
+        Mutex mu;
+        std::vector<u32> waiters;
+        ar(k)(mu.attr)(owner)(mu.depth)(waiters);
+        mu.owner = thread_of(owner);
+        for (u32 w : waiters)
+          if (Thread* t = thread_of(w)) mu.waiters.push_back(t);
+        (*table)[k] = std::move(mu);
+      }
+    }
+  }
+  u32 n = static_cast<u32>(g_vtimer.size());
+  ar(n);
+  if (ar.saving()) {
+    for (auto& [id, v] : g_vtimer) {
+      u32 k = id;
+      ar(k)(v);
+    }
+  } else {
+    g_vtimer.clear();
+    for (u32 i = 0; i < n; ++i) {
+      u32 k = 0;
+      VTimer v;
+      ar(k)(v);
+      g_vtimer[k] = v;
+    }
+  }
+}
 
 }  // namespace psprt

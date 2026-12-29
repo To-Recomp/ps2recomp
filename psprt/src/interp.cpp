@@ -275,11 +275,7 @@ void interpret(Cpu& c, u32 entry) { interpret_until(c, entry, c.r[31], function_
 
 void interpret_until(Cpu& c, u32 entry, u32 ra_entry, u32 host_fn) { run(c, entry, ra_entry, false, host_fn & 0x1fffffffu); }
 
-void interpret_resume(Cpu& c, u32 ra_entry) {
-  const u32 pc = c.pc;
-  c.pc = 0;
-  run(c, pc, ra_entry, false, 0, true, false);
-}
+void interpret_resume(Cpu& c, u32 pc, u32 ra_entry, bool landing) { run(c, pc, ra_entry, false, 0, true, landing); }
 
 namespace {
 

@@ -46,8 +46,8 @@ void SasCoreImpl(Cpu& c, bool with_mix) {
     }
   }
   std::memcpy(out, buf.data(), buf.size() * 2);
-  c.m.block(WaitKind::Delay, 0, static_cast<s64>(kMixBaseUs + kMixVoiceUs * playing), false);
   RETV(0);
+  c.m.block(WaitKind::Delay, 0, static_cast<s64>(kMixBaseUs + kMixVoiceUs * playing), false, Cont::Keep);
 }
 void SasCore(Cpu& c) { SasCoreImpl(c, false); }
 void SasCoreWithMix(Cpu& c) { SasCoreImpl(c, true); }
@@ -207,5 +207,8 @@ const HleEntry kTable[] = {
 }  // namespace
 
 void hle_init_sas() { hle_register_table(kTable, sizeof kTable / sizeof kTable[0]); }
+
+
+void hle_sas_sync(Ar& ar) { g_sas.sync(ar); }
 
 }  // namespace psprt

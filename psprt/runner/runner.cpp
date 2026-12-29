@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
+#include <condition_variable>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <thread>
@@ -17,6 +19,7 @@
 #include "psprt/control.hpp"
 #include "psprt/ge.hpp"
 #include "psprt/machine.hpp"
+#include "ps2rt/state_file.hpp"
 #ifdef PSPRT_SDL
 #include "sdl_frontend.hpp"
 #include "shell.hpp"
@@ -25,6 +28,8 @@
 namespace psprt {
 
 namespace {
+
+constexpr u32 kStateVersion = 1;  // the layout Machine::sync writes: bump with every change to it
 
 bool parse_poke(const std::string& s, Poke& out) {
   const auto a = s.find(':'), b = s.rfind(':');
@@ -68,6 +73,9 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
   std::string window_title = title ? title : "PlayStation Portable";
   std::string wav_path;
   bool control = false;
+  std::string data_dir;
+  int load_slot = 0;
+  std::vector<std::pair<u64, int>> save_states;  // --save-state FRAME:SLOT
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -104,6 +112,14 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
     } else if (a == "--hash-log") o.hash_log = true;
     else if (a == "--resolution" && (v = next())) o.resolution = std::max(1, std::min(4, std::atoi(v)));
     else if (a == "--interpret") o.interpret = true;
+    else if (a == "--data" && (v = next())) data_dir = v;
+    else if (a == "--load-state" && (v = next())) load_slot = std::atoi(v);
+    else if (a == "--save-state" && (v = next())) {
+      const std::string s = v;
+      const auto c = s.find(':');
+      if (c == std::string::npos) { std::fprintf(stderr, "bad --save-state (FRAME:SLOT)\n"); return 2; }
+      save_states.emplace_back(std::strtoull(s.substr(0, c).c_str(), nullptr, 10), std::atoi(s.c_str() + c + 1));
+    }
     else if (a == "--control") control = true;
     else if (a == "--realtime") o.realtime = true;
     else if (a == "--no-window") window = false;
@@ -124,6 +140,21 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
   const auto t0 = std::chrono::steady_clock::now();
   hle_init_all();
   register_game();
+  // Save states: <data>/states/psp-slot<N>.state, written and loaded at the machine's service points (see docs/adr/0013).
+  if (data_dir.empty())
+    if (const char* d = std::getenv("RECOMPLAUNCHER_DATA")) data_dir = d;
+  const ModuleDesc* module = registered_module();
+  const ps2rt::StateFiles states(data_dir, "psp", module ? module->text_hash : 0, kStateVersion);
+  if (load_slot) {
+    std::vector<u8> payload;
+    const ps2rt::StateRead r = states.read(load_slot, payload);
+    if (r != ps2rt::StateRead::Ok) {
+      std::fprintf(stderr, "--load-state %d: %s\n", load_slot,
+                   ps2rt::state_message_text(r == ps2rt::StateRead::Missing ? ps2rt::StateMessage::Empty : r == ps2rt::StateRead::OtherGame ? ps2rt::StateMessage::OtherGame : r == ps2rt::StateRead::OtherVersion ? ps2rt::StateMessage::OtherVersion : ps2rt::StateMessage::Corrupt, load_slot, false).c_str());
+      return 1;
+    }
+    o.load_state = std::move(payload);
+  }
   // --wav: everything the game plays, mixed to 44.1 kHz stereo in virtual time, up to the machine's final clock.
   WavWriter wav;
   bool use_window = false, window_paced = false;
@@ -131,7 +162,7 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
   std::unique_ptr<SdlFrontend> ui;
   if (window && (!o.frames || force_window)) {  // a run with a frame limit is a test run: no window unless --window
     try {
-      ui = std::make_unique<SdlFrontend>(window_title, scale, fullscreen, o.frames == 0);
+      ui = std::make_unique<SdlFrontend>(window_title, scale, fullscreen, o.frames == 0, states.available());
       use_window = true;
       window_paced = true;
     } catch (const std::exception& e) {
@@ -203,8 +234,104 @@ static int run_once(int argc, char** argv, void (*register_game)(), const char* 
     }
     void quit() override { m.quitting = true; m.stop_flag = true; }
   } host(machine);
+  // State jobs: the menu's and the controls' (main thread, which waits), --save-state (the frame hook). The machine's thread takes one at its next service
+  // point where the state is safe (Machine::state_safe) and answers.
+  struct Job {
+    bool pending = false, done = false, save = false, scripted = false, ok = false;
+    int slot = 1;
+    ps2rt::StateMessage msg = ps2rt::StateMessage::NotNow;
+  } job;
+  std::mutex job_mu;
+  std::condition_variable job_cv;
+  machine.sync_extra = [&](Ar& ar) { audio.sync(ar); };
+  machine.state_hook = [&](bool idle) {
+    {
+      std::lock_guard<std::mutex> g(job_mu);
+      if (!job.pending) return;
+    }
+    if (!machine.state_safe(idle)) return;
+    Job j;
+    {
+      std::lock_guard<std::mutex> g(job_mu);
+      j = job;
+      job.pending = false;
+    }
+    ps2rt::StateMessage msg = ps2rt::StateMessage::NotNow;
+    bool ok = false;
+    std::vector<u8> payload;
+    bool loaded = false;
+    if (j.save) {
+      std::string err;
+      if (machine.save_state(payload, idle)) {
+        ok = states.write(j.slot, payload, err);
+        msg = ok ? ps2rt::StateMessage::Saved : ps2rt::StateMessage::WriteFailed;
+        if (!ok) std::fprintf(stderr, "save state: %s\n", err.c_str());
+      }
+    } else {
+      switch (states.read(j.slot, payload)) {
+        case ps2rt::StateRead::Ok: ok = loaded = true; msg = ps2rt::StateMessage::Loaded; break;
+        case ps2rt::StateRead::Missing: msg = ps2rt::StateMessage::Empty; break;
+        case ps2rt::StateRead::OtherGame: msg = ps2rt::StateMessage::OtherGame; break;
+        case ps2rt::StateRead::OtherVersion: msg = ps2rt::StateMessage::OtherVersion; break;
+        case ps2rt::StateRead::Corrupt: msg = ps2rt::StateMessage::Corrupt; break;
+      }
+    }
+    if (j.scripted) std::fprintf(stderr, "[frame %llu] %s\n", static_cast<unsigned long long>(machine.frames_shown), ps2rt::state_message_text(msg, j.slot, false).c_str());
+    {
+      std::lock_guard<std::mutex> g(job_mu);
+      job.done = true;
+      job.ok = ok;
+      job.msg = msg;
+    }
+    job_cv.notify_all();
+    if (loaded) machine.request_load(std::move(payload));  // does not return
+  };
+  auto post_scripted = [&](int slot) {
+    std::lock_guard<std::mutex> g(job_mu);
+    job = Job{};
+    job.pending = job.save = job.scripted = true;
+    job.slot = slot;
+  };
+  auto prev_frame_hook = machine.frame_hook;
+  machine.frame_hook = [&, prev_frame_hook] {
+    for (const auto& s : save_states)
+      if (s.first == machine.frames_shown) post_scripted(s.second);
+    if (prev_frame_hook) prev_frame_hook();
+  };
+#ifdef PSPRT_SDL
+  if (ui) {
+    ui->set_job_pending([&] {
+      std::lock_guard<std::mutex> g(job_mu);
+      return job.pending;
+    });
+    ui->set_state_hooks(
+        [&](bool save, int slot, bool french) -> std::pair<bool, std::string> {
+          std::unique_lock<std::mutex> lk(job_mu);
+          job = Job{};
+          job.pending = true;
+          job.save = save;
+          job.slot = slot;
+          // The machine's thread takes it at its next service point where the state is safe; a machine that never gets there answers "not now".
+          if (!job_cv.wait_for(lk, std::chrono::seconds(3), [&] { return job.done; })) {
+            job.pending = false;
+            return {false, ps2rt::state_message_text(ps2rt::StateMessage::NotNow, slot, french)};
+          }
+          return {job.ok, ps2rt::state_message_text(job.msg, slot, french)};
+        },
+        [&](int slot, bool french) -> std::pair<bool, std::string> {
+          const ps2rt::StateSlotStat st = states.stat(slot);
+          return {st.used, st.used ? ps2rt::state_time_text(st.when, french) : std::string()};
+        });
+  }
+#endif
   ControlSession session(std::cin, std::cout, host);
-  if (control) machine.frame_hook = [&] { session.on_frame(); };
+  if (control) {
+    auto base = machine.frame_hook;
+    machine.frame_hook = [&, base] {
+      if (base) base();
+      session.on_frame();
+    };
+  }
 #ifdef PSPRT_SDL
   if (ui) {
     machine.present = [&](const Frame& f) {
