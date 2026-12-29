@@ -74,6 +74,11 @@ void Kernel::raise_dmac(unsigned channel) {
   cv_.notify_all();
 }
 
+void Kernel::dmac_acknowledge(u32 channels) {
+  std::lock_guard<std::mutex> g(mu_);
+  dmac_deferred_ &= ~channels;
+}
+
 u32 Kernel::thread_pc(s32 id) {
   std::lock_guard<std::mutex> g(mu_);
   Thread* t = find(id);
@@ -403,12 +408,17 @@ void Kernel::run_handler(Cpu& base, const Pending& p) {
   h.r[5].d[0] = p.a1;
   h.r[6].d[0] = p.a2;
   h.r[7].d[0] = p.a3;
-  h.budget = 1 << 30;  // handlers are not preempted
+  h.budget = 4096;  // a handler runs in slices like a thread: at the end of one the kernel advances the devices (a handler that waits for a DMA channel needs that), it never switches threads or nests interrupts
   struct Charge {  // the handler's own instructions take guest time too
     Kernel* k;
     Cpu& h;
-    ~Charge() { k->charge(static_cast<u64>((1 << 30) - h.budget)); }
-  } charge{this, h};
+    int* saved;  // device reads spend the budget of what runs: the handler's, not the interrupted thread's (which nothing checks until the handler ends)
+    ~Charge() {
+      running_budget = saved;
+      k->charge(static_cast<u64>(4096 - h.budget));
+    }
+  } charge{this, h, running_budget};
+  running_budget = &h.budget;
   call(h, p.func);
 }
 

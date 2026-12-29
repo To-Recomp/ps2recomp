@@ -522,7 +522,7 @@ std::uint64_t fnv(std::uint64_t h, const std::uint8_t* p, std::size_t n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO|FILE] [--log-times] [--hash-at SECONDS] [--stop-at SECONDS] [--pause-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--vu-engine jit|fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
+    std::fputs("usage: @NS@_run <executable.elf> [--iso FILE] [--timeout SECONDS] [--trace] [--iop-log] [--screenshot SECONDS FILE.png] [--dump-mem SECONDS ADDR BYTES FILE] [--dump-iop SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO|FILE] [--log-times] [--hash-at SECONDS] [--stop-at SECONDS] [--pause-at SECONDS] [--watch-store LO HI [bulk]] [--realtime] [--gs-sync] [--gs software|gl] [--vu-engine jit|fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE] [--ns-per-poll NS] [--headless] [--wav FILE] [--memcard FILE] [--scale N] [--fullscreen] [--profile] [--speed] [--peek ADDR WORDS]\n", stderr);
     return 2;
   }
   ps2rt::KernelConfig cfg;
@@ -553,10 +553,11 @@ int main(int argc, char** argv) {
   std::uint32_t wlo = 0, whi = 0;                      // --watch-store LO HI: report every write to these physical addresses (see Memory::watch_lo)
   double pause_at = 0;                                 // --pause-at SECONDS: hold the program still there until a control `run` lets it go
   double stop_at = 0;                                  // --stop-at SECONDS: end the run there and print the state of the machine
-  struct MemDump {  // --dump-mem SECONDS ADDR BYTES FILE, repeatable: a raw copy of guest memory at a moment of the run
+  struct MemDump {  // --dump-mem SECONDS ADDR BYTES FILE, repeatable: a raw copy of guest memory at a moment of the run (--dump-iop: IOP memory)
     double at;
     std::uint32_t addr, bytes;
     std::string path;
+    bool iop = false;
   };
   std::vector<MemDump> dumps;
   struct VramDump {  // --dump-vram SECONDS PSM BP BW X Y W H FILE.png: a rectangle of the GS local memory as a picture
@@ -580,6 +581,7 @@ int main(int argc, char** argv) {
   std::string iso;
   std::string memcard = "memcard0.ps2";  // --memcard FILE: the image of the memory card in slot 1 (created when missing), "" for none
   std::string wav_path;  // headless: the sound the machine produces, 48 kHz 16-bit stereo, kept valid while it grows
+  std::string ipu_trace;
   bool iop_log = false, iop_cpu_log = false, hw_log = false, profile = false, headless = false, fullscreen = false, gs_sync = false, vu_sync = false;
   std::string gs_kind = "software";                    // --gs software|gl|auto: what draws (the software rasterizer is the reference; auto: the OpenGL backend in a window that can have a context, software otherwise)
   bool gs_compare = false;                             // --gs-compare: the OpenGL backend draws beside the software one and the two are compared
@@ -629,6 +631,7 @@ int main(int argc, char** argv) {
     else if (a == "--scale" && i + 1 < argc) scale = std::max(1, std::atoi(argv[++i]));
     else if (a == "--sys-log") cfg.trace_syscalls = true;
     else if (a == "--hw-log") hw_log = true;
+    else if (a == "--ipu-trace" && i + 1 < argc) ipu_trace = argv[++i];
     else if (a == "--profile") profile = true;
     else if (a == "--watch" && i + 1 < argc) {
       ps2rt::trace_watch(static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0)));
@@ -663,8 +666,9 @@ int main(int argc, char** argv) {
       d.path = argv[++i];
       vram_dumps.push_back(d);
     }
-    else if (a == "--dump-mem" && i + 4 < argc) {
+    else if ((a == "--dump-mem" || a == "--dump-iop") && i + 4 < argc) {
       MemDump d;
+      d.iop = a == "--dump-iop";
       d.at = parse_time(argv[++i]);
       d.addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       d.bytes = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
@@ -843,6 +847,7 @@ int main(int argc, char** argv) {
     gif_stats = [&gif] { return gif.stats(); };
     ps2rt::EeHardware hardware(*mem, kernel, iop, gs, gif, vif1);
     hardware.log = hw_log;
+    if (!ipu_trace.empty()) hardware.trace_ipu(ipu_trace);
     mem->hardware = &hardware;
     struct StoreWatch {
       ps2rt::Kernel* kernel;
@@ -1242,7 +1247,9 @@ int main(int argc, char** argv) {
           return;
         }
         try {
-          std::fwrite(mem->ptr(dump.addr, dump.bytes), 1, dump.bytes, f);
+          const std::uint8_t* src = dump.iop ? iop.ram(dump.addr, dump.bytes) : mem->ptr(dump.addr, dump.bytes);
+          if (!src) throw std::runtime_error("outside IOP memory");
+          std::fwrite(src, 1, dump.bytes, f);
           std::fprintf(stderr, "%u bytes at 0x%08x written to %s\n", dump.bytes, dump.addr, dump.path.c_str());
         } catch (const std::exception& e) {
           std::fprintf(stderr, "cannot read 0x%08x+%u: %s\n", dump.addr, dump.bytes, e.what());

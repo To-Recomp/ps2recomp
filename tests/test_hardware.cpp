@@ -304,6 +304,47 @@ void test_timer_compare_survives_count_read() {
   });
 }
 
+// A DMA channel's interrupt is its D_STAT status bit together with its mask: the completion of an earlier transfer that came while the
+// channel was masked is gone once the program writes its status bit back, and enabling the channel afterwards does not fire the handler.
+// Tales of Destiny 2's colour-conversion code does exactly this (acknowledge, then enable) and counted the stale completion as one of its
+// own chunks, so the second half of every frame stayed unconverted.
+void test_acknowledged_dma_completion_does_not_fire_later() {
+  Memory mem;
+  VirtualClock clock;
+  KernelConfig cfg;
+  cfg.clock = &clock;
+  Kernel kernel(mem, cfg);
+  Iop iop(mem, nullptr);
+  Gs gs;
+  Gif gif(gs);
+  Vif1 vif1(mem, gif);
+  EeHardware hw(mem, kernel, iop, gs, gif, vif1);
+  mem.hardware = &hw;
+  static s32 main_id;
+  static int runs;
+  runs = 0;
+  FuncEntry fns[] = {{0x100220, [](Cpu& c) { sys(c, -52, static_cast<u32>(main_id)); }}, {0x100240, [](Cpu&) { ++runs; }}};
+  register_functions(fns, 2);
+  kernel.run([&](Cpu& c) {
+    main_id = sys(c, 47);
+    auto delay = [&] {
+      sys(c, 24, 200, 0x100220, 0);
+      sys(c, 50);
+    };
+    const s32 id = sys(c, 18, 3, 0x100240, 0, 0);  // AddDmacHandler(cause 3, func)
+    sys(c, 92, 3, static_cast<u32>(id));            // EnableDmacHandler
+    kernel.raise_dmac(3);                           // a completion while DMAC channel 3 is masked
+    delay();
+    hw.write(0x1000E010, 4, 8);                     // status bit 3 written back
+    sys(c, 22, 3);                                  // EnableDmac(3)
+    delay();
+    CHECK_EQ(runs, 0);
+    kernel.raise_dmac(3);                           // a completion that comes after the enable still runs it
+    delay();
+    CHECK_EQ(runs, 1);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +356,7 @@ int main() {
   test_spr_dma_does_not_wait_for_gs();
   test_timer_compare_survives_mode_write();
   test_timer_compare_survives_count_read();
+  test_acknowledged_dma_completion_does_not_fire_later();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

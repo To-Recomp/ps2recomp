@@ -99,6 +99,9 @@ public:
   // Raised by device emulation. INTC causes: 0 GS, 1 SBUS, 2 VBLANK start, 3 VBLANK end, 4 VIF0, 5 VIF1, 8 IPU, 9 TIMER0 ...
   void raise_intc(unsigned cause);
   void raise_dmac(unsigned channel);
+  // D_STAT status bits written back (one clears): a completion that waited for its channel to be enabled is gone with its status, as on the
+  // hardware where the interrupt is the status bit and the mask, not a message: enabling the channel afterwards does not fire it.
+  void dmac_acknowledge(u32 channels);
   // A device that lives on the kernel's timeline (the IOP). `tick` runs whenever the kernel looks at time, with the kernel's lock
   // held: it must not call back into the Kernel; it appends the interrupts it raises (same pairs as raise_intc/raise_dmac: kind 0
   // INTC, 1 DMAC) to `raised` and returns the time of its next event in ns (or UINT64_MAX for none).
