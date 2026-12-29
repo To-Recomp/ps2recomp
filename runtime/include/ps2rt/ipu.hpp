@@ -70,7 +70,7 @@ public:
 
   // Debug trace: PATH gets one line per command that ended (command word, stream position in bits before and after, result of
   // VDEC/FDEC, errors so far) and PATH.es every byte the input FIFO took, so a parser of the same stream can be compared command by command.
-  void set_trace(const std::string& path, std::function<u64()> clock);  // `clock` stamps every line (nanoseconds)
+  void set_trace(const std::string& path, std::function<u64()> clock, std::function<u32()> pc);  // `clock` stamps every line (nanoseconds), `pc` is the code that wrote a command
   // A segment of channel 4 was queued: `addr` is its first byte in memory, `qwords` its length (written to the trace with the bytes fed so far).
   void trace_segment(u32 addr, u32 qwords) {
     if (trace_) std::fprintf(trace_, "%llu dma4 addr %08x qwords %u fed %llu\n", static_cast<unsigned long long>(trace_clock_()), addr, qwords, static_cast<unsigned long long>(fed_bytes_));
@@ -154,6 +154,7 @@ private:
   u64 bits_total_ = 0;
   s64 stream_pos() const { return static_cast<s64>(fed_bytes_) * 8 - available(); }  // bit offset in everything the FIFO took
   std::function<u64()> trace_clock_;
+  std::function<u32()> trace_pc_;
   std::FILE* trace_ = nullptr;
   std::FILE* trace_es_ = nullptr;
   u64 fed_bytes_ = 0;

@@ -268,7 +268,7 @@ u32 Ipu::dma_from_ipu(u8* dst, u32 qwords) {
 // -------------------------------------------------------------------------------------------------------------------- commands
 
 void Ipu::start_command(u32 cmd) {
-  if (trace_) std::fprintf(trace_, "%llu write %08x%s\n", static_cast<unsigned long long>(trace_clock_()), cmd, pending_ ? " (busy)" : "");
+  if (trace_) std::fprintf(trace_, "%llu write %08x pc %08x%s\n", static_cast<unsigned long long>(trace_clock_()), cmd, trace_pc_(), pending_ ? " (busy)" : "");
   pend_cmd_ = cmd;
   pending_ = true;
   counted_stall_ = false;
@@ -283,8 +283,9 @@ void Ipu::finish_command(Command c) {
   if (irq_) irq_();
 }
 
-void Ipu::set_trace(const std::string& path, std::function<u64()> clock) {
+void Ipu::set_trace(const std::string& path, std::function<u64()> clock, std::function<u32()> pc) {
   trace_clock_ = std::move(clock);
+  trace_pc_ = std::move(pc);
   trace_ = std::fopen(path.c_str(), "w");
   trace_es_ = std::fopen((path + ".es").c_str(), "wb");
 }

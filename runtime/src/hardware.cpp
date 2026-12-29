@@ -174,6 +174,7 @@ u64 EeHardware::timers_tick(u64 now, std::vector<std::pair<int, u32>>& raised) {
         ipu_out_delivered_.load() >= dma_done_[i].ipu_out_mark) {
       regs_[dma_done_[i].base] &= ~0x100u;
       dma_stat_ |= 1u << dma_done_[i].channel;
+      if (log) std::fprintf(stderr, "[hw] dma %u done at %llu ns\n", dma_done_[i].channel, static_cast<unsigned long long>(now));
       raised.push_back({1, dma_done_[i].channel});
       dma_done_.erase(dma_done_.begin() + static_cast<std::ptrdiff_t>(i));
     } else {
@@ -245,6 +246,7 @@ u64 EeHardware::read(u32 addr, unsigned bytes) {
   }
   std::lock_guard<std::mutex> g(mu_);
   if (log && !(addr >= 0x10008000 && addr < 0x1000F000)) std::fprintf(stderr, "[hw] read  0x%08x\n", addr);
+  if (log && addr >= 0x1000B000 && addr < 0x1000B100) std::fprintf(stderr, "[hw] ipu channel read 0x%08x -> 0x%x\n", addr, regs_.count(addr) ? static_cast<u32>(regs_[addr]) : 0u);
   if (addr == kDStat) return dma_stat_;
   if (addr == kDEnabler) return regs_.count(kDEnablew) ? regs_[kDEnablew] : 0x1201;
   const auto it = regs_.find(addr);
@@ -327,12 +329,16 @@ void EeHardware::write(u32 addr, unsigned bytes, u64 value) {
     std::memcpy(vif1_.vu1_data() + (addr - kVu1Data), &value, bytes);
     return;
   }
+  if (addr == kDStat) {  // the low half is status (write one to clear), the high half the mask (write one to toggle)
+    {
+      std::lock_guard<std::mutex> g(mu_);
+      dma_stat_ = (dma_stat_ & ~(v & 0xFFFF)) ^ (v & 0xFFFF0000u);
+    }
+    kernel_.dmac_acknowledge(v & 0xFFFF);  // outside mu_: the kernel's lock comes first
+    return;
+  }
   {
     std::lock_guard<std::mutex> g(mu_);
-    if (addr == kDStat) {  // the low half is status (write one to clear), the high half the mask (write one to toggle)
-      dma_stat_ = (dma_stat_ & ~(v & 0xFFFF)) ^ (v & 0xFFFF0000u);
-      return;
-    }
     if (log && !(addr >= 0x10008000 && addr < 0x1000F000)) std::fprintf(stderr, "[hw] write 0x%08x = 0x%08x\n", addr, v);
     regs_[addr] = v;
   }
@@ -383,7 +389,7 @@ void EeHardware::write128(u32 addr, const Reg128& v) {
 
 void EeHardware::trace_ipu(const std::string& path) {
   std::lock_guard<std::mutex> g(ipu_mu_);
-  ipu_.set_trace(path, [this] { return kernel_.now_ns(); });
+  ipu_.set_trace(path, [this] { return kernel_.now_ns(); }, [this] { return kernel_.sample_pc(); });
 }
 
 void EeHardware::ipu_pump() {

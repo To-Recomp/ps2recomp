@@ -74,6 +74,11 @@ void Kernel::raise_dmac(unsigned channel) {
   cv_.notify_all();
 }
 
+void Kernel::dmac_acknowledge(u32 channels) {
+  std::lock_guard<std::mutex> g(mu_);
+  dmac_deferred_ &= ~channels;
+}
+
 u32 Kernel::thread_pc(s32 id) {
   std::lock_guard<std::mutex> g(mu_);
   Thread* t = find(id);
