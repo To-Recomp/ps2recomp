@@ -33,8 +33,7 @@ bool Machine::load_state(const u8* data, std::size_t size) {
   Ar ar(data, size);
   sync(ar);
   if (!ar.ok() || ar.left() != 0) return false;
-  delivering = false;
-  hle_depth = 0;
+  delivering = false;  // (hle_depth is not touched: the HLE scopes the load unwinds give it back)
   reset_overlay_state(cpu);
   return true;
 }

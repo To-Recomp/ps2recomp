@@ -32,6 +32,9 @@ public:
   // Mixes `frames` stereo frames at 44100 Hz into `out` (interleaved signed 16-bit L,R). Thread-safe against register writes (the audio
   // device calls it from its own thread). The mix is also driven from tick() so that voices end and IRQs fire when nothing is listening.
   void render(s16* out, u32 frames, u32 speed = 1);
+  // The frames queued (made by the emulation, not yet played), and dropping the newest ones down to `frames`: sound a paused game made while it ran on is not heard later.
+  u32 queued();
+  void trim_queue(u32 frames);
   // CD audio (CDDA and XA-ADPCM): called once per 44100 Hz frame while the CD controller is playing; returns false when there is none.
   std::function<bool(s16& left, s16& right)> cd_audio;
   // External audio (expansion port, I2SB): same contract as cd_audio, mixed with the BVOL registers when ATTR.bit1 is set.

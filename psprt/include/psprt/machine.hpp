@@ -315,6 +315,8 @@ public:
   std::vector<u8> pending_load;
   std::atomic<bool> load_pending{false};
   bool state_safe(bool idle) const;
+  bool load_possible() const { return cur && !resetting && !quitting; }  // a load replaces everything: any service point will do
+  bool mpeg_active() const;  // a movie decoder is set up: a save is refused (a load replaces the decoder)
   bool save_state(std::vector<u8>& out, bool idle);  // false (nothing written) when not safe
   // Replaces the machine by a state: arranges that every guest thread unwinds, then run() rebuilds the threads. Throws StateReset on the calling thread.
   [[noreturn]] void request_load(std::vector<u8> payload);
@@ -348,6 +350,7 @@ void hle_sas_sync(Ar& ar);
 void hle_misc_sync(Ar& ar);
 void mutex_wait_ended(Machine& m, u32 key, bool lw, Thread* t, s32 result);
 bool mpeg_in_use();  // a movie decoder is set up: a state cannot be taken
+void mpeg_reset();   // a loaded state has no movie decoder
 
 #define ARG(n) (c.r[4 + (n)])
 #define RETV(v) (c.r[2] = static_cast<u32>(v))

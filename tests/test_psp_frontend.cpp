@@ -71,7 +71,7 @@ int main() {
   std::atomic<int> lx{128}, ly{128};
   std::atomic<bool> stop{false};
   try {
-    psprt::SdlFrontend fe("test", 1, false, false);  // opened after the controller exists
+    psprt::SdlFrontend fe("test", 1, false, false, false);  // opened after the controller exists
     std::thread driver([&] {
       const auto press = [&](int b, bool down) { SDL_SetJoystickVirtualButton(js, b, down); };
       CHECK(wait_for([&] { return buttons.load() == 0 && lx.load() == 128 && ly.load() == 128; }));
