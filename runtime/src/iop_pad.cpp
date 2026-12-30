@@ -115,7 +115,7 @@ private:
       std::memcpy(rec + kOffFrame, &port.frame, 4);
       const u16 modes[4] = {4, 7, 0, 0};
       std::memcpy(rec + kOffModeTable, modes, 8);
-      rec[kOffModeConfig] = 1;
+      rec[kOffModeConfig] = port.dualshock ? 2 : 1;  // libpad: scePadInfoAct answers 0 below 2 (no actuators), and a value equal to currentTask (1) means "no config mode"
       rec[kOffModeCurId] = port.dualshock ? 0x70 : 0x40;
       rec[kOffModel] = 2;
       rec[kOffReady] = 1;
