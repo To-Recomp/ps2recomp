@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The GE: display lists written into guest RAM, run by Ge::enqueue, and the pixels they leave in VRAM, checked against values worked out by hand.
+#include <algorithm>
 #include <vector>
 
 #include "psprt/ge.hpp"
@@ -296,8 +297,56 @@ static void test_internal_resolution_budget() {
   }
 }
 
+// Triangles (long thin ones included) cover exactly the pixels the top-left rule gives for their corners: the rasteriser finds the span of each row from
+// the edge equations instead of testing the whole bounding box, and a span that is a pixel too narrow would lose pixels of a sliver.
+static void test_triangle_coverage() {
+  struct P { int x, y; };
+  u32 seed = 12345;
+  auto rnd = [&](int n) { seed = seed * 1664525u + 1013904223u; return static_cast<int>((seed >> 8) % static_cast<u32>(n)); };
+  for (int iter = 0; iter < 400; ++iter) {
+    Env e;
+    P v[3];
+    const bool sliver = iter % 2 == 0;
+    for (int i = 0; i < 3; ++i) v[i] = {rnd(480), rnd(272)};
+    if (sliver) {  // the third corner close to the line between the others
+      v[2].x = std::min(479, std::max(0, (v[0].x + v[1].x) / 2 + rnd(5) - 2));
+      v[2].y = std::min(271, std::max(0, (v[0].y + v[1].y) / 2 + rnd(5) - 2));
+    }
+    SpriteVertex vs[3];
+    for (int i = 0; i < 3; ++i) vs[i] = {0xff0000ffu, static_cast<s16>(v[i].x), static_cast<s16>(v[i].y), 0, 0};
+    upload(e, kVerts, vs, sizeof vs);
+    ListBuilder l;
+    setup(l);
+    l.cmd(0x12, 0x80011c);
+    l.cmd(0x01, kVerts & 0xffffff);
+    l.prim(3, 3);
+    run_list(e, l);
+    // 2x coordinates keep every number an integer: the pixel centre of (x, y) is (2x + 1, 2y + 1)
+    auto edge = [](P a, P b, int px, int py) { return (2 * b.x - 2 * a.x) * (py - 2 * a.y) - (px - 2 * a.x) * (2 * b.y - 2 * a.y); };
+    P a = v[0], b = v[1], c = v[2];
+    if (edge(a, b, 2 * c.x, 2 * c.y) == 0) continue;  // degenerate: nothing is drawn
+    if (edge(a, b, 2 * c.x, 2 * c.y) < 0) std::swap(b, c);
+    // (the exact area is the edge function at the third corner, whose sign orders the corners the way the rasteriser does)
+    auto tl = [](P p, P q) { return (p.y == q.y && q.x > p.x) || q.y < p.y; };
+    const bool t0 = tl(b, c), t1 = tl(c, a), t2 = tl(a, b);
+    int wrong = 0;
+    const int x0 = std::max(0, std::min({a.x, b.x, c.x}) - 2), x1 = std::min(479, std::max({a.x, b.x, c.x}) + 2);
+    const int y0 = std::max(0, std::min({a.y, b.y, c.y}) - 2), y1 = std::min(271, std::max({a.y, b.y, c.y}) + 2);
+    for (int y = y0; y <= y1; ++y)
+      for (int x = x0; x <= x1; ++x) {
+        const int px = 2 * x + 1, py = 2 * y + 1;
+        const int e0 = edge(b, c, px, py), e1 = edge(c, a, px, py), e2 = edge(a, b, px, py);
+        const bool inside = (e0 > 0 || (e0 == 0 && t0)) && (e1 > 0 || (e1 == 0 && t1)) && (e2 > 0 || (e2 == 0 && t2));
+        const bool drawn = (pixel(e, x, y) & 0xffffffu) == 0x0000ffu;
+        wrong += inside != drawn;
+      }
+    CHECK(wrong == 0);
+  }
+}
+
 int main() {
   test_internal_resolution_budget();
+  test_triangle_coverage();
   test_clear_and_sprite();
   test_textured_sprite();
   test_clut_texture();
