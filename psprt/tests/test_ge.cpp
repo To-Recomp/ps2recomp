@@ -265,7 +265,39 @@ static void test_list_control() {
   CHECK(e.m.ge->list_status(id) == 0);
 }
 
+// A picture of thousands of overlapping primitives would cost sc x sc times more on the copy of the internal resolution than it does at 1x: once the copy's
+// time budget for the picture is spent, the primitives are drawn at 1x only and still show on the copy (enlarged), instead of vanishing from it.
+static void test_internal_resolution_budget() {
+  const SpriteVertex a[2] = {{0xff0000ffu, 0, 0, 0, 0}, {0xff0000ffu, 40, 40, 0, 0}};
+  const SpriteVertex b[2] = {{0xff00ff00u, 100, 100, 0, 0}, {0xff00ff00u, 140, 140, 0, 0}};
+  for (long long budget : {0ll, 1ll}) {  // unlimited; spent by the first primitive
+    Env e;
+    e.m.ge->set_scale(2);
+    e.m.ge->note_display(0x04000000, 512, 3);
+    e.m.ge->set_hi_budget_ns(budget);
+    upload(e, kVerts, a, sizeof a);
+    upload(e, kVerts + 0x100, b, sizeof b);
+    ListBuilder l;
+    setup(l);
+    l.cmd(0x12, 0x80011c);
+    l.cmd(0x01, kVerts & 0xffffff);
+    l.prim(6, 2);
+    l.cmd(0x01, (kVerts + 0x100) & 0xffffff);
+    l.prim(6, 2);
+    run_list(e, l);
+    CHECK(e.m.ge->hi_skipped() == (budget ? 1u : 0u));
+    std::vector<u32> rgba;
+    int w = 0, h = 0;
+    CHECK(e.m.ge->hires_frame(0x04000000, 512, 3, rgba, w, h));
+    CHECK(w == 960 && h == 544);
+    auto px = [&](int x, int y) { return rgba[static_cast<size_t>(y) * w + x] & 0xffffffu; };
+    CHECK(px(41, 41) == 0x0000ffu && px(40, 40) == 0x0000ffu);
+    CHECK(px(201, 201) == 0x00ff00u && px(200, 200) == 0x00ff00u && px(279, 279) == 0x00ff00u && px(280, 280) != 0x00ff00u && px(199, 199) != 0x00ff00u);
+  }
+}
+
 int main() {
+  test_internal_resolution_budget();
   test_clear_and_sprite();
   test_textured_sprite();
   test_clut_texture();

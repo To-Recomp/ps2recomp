@@ -3,6 +3,7 @@
 #include "psprt/ge.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -377,8 +378,23 @@ void Ge::prim(u32 data) {
   hi_cur_ = h;
   draw(static_cast<int>(type), verts.data(), static_cast<int>(count));
   if (h) {
-    hi_pass(static_cast<int>(type), hv, static_cast<int>(count));
-    hi_sync_ref(*h);
+    if (hi_budget_ns_ < 0) {
+      const char* e = std::getenv("PSPRT_HI_BUDGET_MS");
+      hi_budget_ns_ = (e ? std::atoll(e) : 8) * 1000000ll;
+    }
+    if (hi_picture_ != m_.frames_shown) {
+      hi_picture_ = m_.frames_shown;
+      hi_spent_ns_ = 0;
+    }
+    if (hi_budget_ns_ == 0 || hi_spent_ns_ < hi_budget_ns_) {
+      const auto t0 = std::chrono::steady_clock::now();
+      hi_pass(static_cast<int>(type), hv, static_cast<int>(count));
+      hi_sync_ref(*h);
+      hi_spent_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    } else {
+      ++hi_skipped_;
+      h->dx0 = h->dx1 = h->dy0 = h->dy1 = 0;  // not brought up to date on purpose: the reconcile sees the difference and copies the 1x pixels
+    }
   }
   hi_cur_ = nullptr;
 }

@@ -72,6 +72,11 @@ class Ge {
   // of detail is the one of the 1x draw). The guest never sees the copy: only the picture of the display is made from it (hires_frame). What other code
   // writes into the buffer (the CPU, a DMA, the block transfer) is noticed by comparing the guest's buffer with what the GE left there, and copied in.
   void set_scale(int n);
+  // How long the copies may be drawn on in one picture (wall clock, nanoseconds; 0: without limit; the default is 8 ms, PSPRT_HI_BUDGET_MS changes it). A
+  // picture of thousands of overlapping primitives (the swirl into a battle) costs sc x sc times more on a copy and would hold the game back to a few
+  // pictures a second: the primitives after the budget is spent are drawn at 1x only and the reconcile copies their pixels into the copy, enlarged.
+  void set_hi_budget_ns(long long ns) { hi_budget_ns_ = ns; }
+  u64 hi_skipped() const { return hi_skipped_; }  // primitives drawn at 1x only because the budget was spent
   int scale() const { return sc_; }
   // sceDisplaySetFrameBuf: the buffer is shown from now on, so it gets a copy (the first frames of a buffer are drawn without one).
   void note_display(u32 addr, u32 linesize, u32 format);
@@ -142,6 +147,8 @@ class Ge {
   int hs_ = 1;  // scale of the primitive being drawn: 1 on the guest's buffers, sc_ on a copy
   std::vector<Hi> hi_;
   std::vector<DispBuf> displays_;
+  long long hi_budget_ns_ = -1, hi_spent_ns_ = 0;  // -1: not read yet
+  u64 hi_picture_ = ~0ull, hi_skipped_ = 0;
   Hi* hi_cur_ = nullptr;  // the copy the primitive being drawn updates (the 1x draw records what it touches in its dirty box)
   void run();
   void deliver_events();

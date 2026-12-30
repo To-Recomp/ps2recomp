@@ -72,11 +72,12 @@ inline float edge(float ax, float ay, float bx, float by, float px, float py) { 
 
 inline int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-// Draws the rows [ya, yb) of a primitive of about `pixels` pixels: in bands on the pool's threads when it is worth waking them.
+// Draws the rows [ya, yb) of a primitive of about `pixels` pixels: in bands on the pool's threads when it is worth waking them (1500 pixels and up: the
+// swirl of a battle entry is thousands of small quads, and waking the workers for each is still cheaper than drawing it on one thread).
 u64 parallel_pixels() {  // PSPRT_GE_PAR_MIN=n: the least size (tests use 1)
   static const u64 n = [] {
     const char* e = std::getenv("PSPRT_GE_PAR_MIN");
-    return e ? static_cast<u64>(std::strtoull(e, nullptr, 10)) : 12000ull;
+    return e ? static_cast<u64>(std::strtoull(e, nullptr, 10)) : 1500ull;
   }();
   return n;
 }
