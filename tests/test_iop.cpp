@@ -601,6 +601,56 @@ void test_cdvdman_hle() {
   std::remove(path);
 }
 
+// padman (0x80000100): libpad reads the buffer the server keeps up to date. A DualShock must report modeConfig >= 2: scePadInfoAct
+// answers 0 below that, and a game whose pad setup asks for the actuators (Tales of Destiny 2) then never leaves its setup state.
+void test_pad_record() {
+  Env e;
+  install_pad_services(*e.iop);
+  e.kernel->run([&e](Cpu& c) {
+    Memory& m = *c.mem;
+    g_main = sys(c, 47);
+    sys(c, 18, 5, 0x100100, 0, 0);
+    sys(c, 22, 5);
+    send_cmd(c, 0x80000002, {kPktBuf});
+    send_cmd(c, 0x80000002, {}, 0, 0, 0, 1);
+    wait_for_packet(c);
+    g_cids.clear();
+    send_cmd(c, 0x80000009, {0x5, kScratch + 0x1000, 1, 0x330000, 0x80000100});
+    wait_for_packet(c);
+    const u32 sd = m.rd<u32>(kScratch + 0x8000 + 36), buf = m.rd<u32>(kScratch + 0x8000 + 40);
+    CHECK(sd != 0);
+    m.wr<u32>(0x330000 + 36, sd);
+    m.wr<u32>(0x330000 + 20, buf);
+    const u32 send = kScratch + 0x3000, recv = kScratch + 0x4000, area = 0x360000;
+    std::memset(m.ptr(send, 128), 0, 128);
+    m.wr<u32>(send, 0x01);  // open(port 0, slot 0, area)
+    m.wr<u32>(send + 16, area);
+    g_cids.clear();
+    send_cmd(c, 0x8000000A, {0x5, kScratch + 0x1000, 2, 0x330000, 1, 128, recv, 128, 1, sd}, send, buf, 128);
+    for (int i = 0; i < 20 && g_cids.empty(); ++i) {
+      sys(c, 24, 100, 0x100200, 0);
+      sys(c, 50);
+    }
+    CHECK(!g_cids.empty());
+    auto wait_frames = [&](u32 frames) {
+      const u32 start = m.rd<u32>(area + 88);
+      for (int i = 0; i < 2000 && m.rd<u32>(area + 88) < start + frames; ++i) {
+        sys(c, 24, 100, 0x100200, 0);
+        sys(c, 50);
+      }
+      CHECK(m.rd<u32>(area + 88) >= start + frames);
+    };
+    wait_frames(2);
+    CHECK(m.rd<u8>(area + 100) >= 2);  // modeConfig
+    CHECK(m.rd<u8>(area + 112) == 6);  // stable
+    CHECK(m.rd<u16>(area + 2) == 0xFFFF);
+    e.iop->pad_input().buttons = static_cast<u16>(~0x4000);  // cross
+    wait_frames(2);
+    CHECK(m.rd<u16>(area + 2) == 0xBFFF);
+    CHECK(m.rd<u16>(area + 128 + 2) == 0xBFFF);  // both records of the double buffer
+  });
+}
+
 int main() {
   test_iop_heap();
   test_sif_protocol();
@@ -611,6 +661,7 @@ int main() {
   test_cd_read();
   test_library_version();
   test_cdvdman_hle();
+  test_pad_record();
   if (g_failures) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;
