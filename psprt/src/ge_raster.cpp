@@ -635,18 +635,25 @@ void Ge::plan_simple(SimplePlan& P, const Target& T, int r, int g, int b, int a)
     if (T.sop_pass == 1 || T.sop_pass == 2) {
       P.amode = SimplePlan::kConst;
       P.aconst = static_cast<u32>(T.sop_pass == 1 ? 0 : T.sref);
+    } else if (T.fmt == 1 && (T.sop_pass == 4 || T.sop_pass == 5)) {
+      // A 5551 buffer has one stencil bit: increment sets it and decrement clears it, whatever it was (stencil_op), so these are constants like replace.
+      P.amode = SimplePlan::kConst;
+      P.aconst = T.sop_pass == 4 ? 255u : 0u;
     } else if (T.sop_pass >= 3 && T.sop_pass <= 5) {
       P.amode = SimplePlan::kOp;
     }
   }
-  P.plain = !T.tex || (T.tfunc == 3 && !T.tdouble);
+  // The texel as it is: the replace function, or modulate with a white vertex colour (mul255(t, 255) is t for every texel).
+  const bool texel_only = T.tex && (T.tfunc == 3 || (T.tfunc == 0 && r == 255 && g == 255 && b == 255 && a == 255));
+  P.plain = !T.tex || (!T.tdouble && texel_only);
   P.sgen = T.stest && T.sfunc != 1;
-  P.kernel = P.plain && !T.blend && !P.sgen && P.amode != SimplePlan::kOp && pix::simd_enabled();
+  P.kernel = (P.plain || (texel_only && T.tdouble)) && !T.blend && !P.sgen && P.amode != SimplePlan::kOp && pix::simd_enabled();
   if (!P.kernel) return;
   pix::PlainOp& o = P.op;
   o.fmt = T.fmt;
   o.tex = T.tex;
   o.alpha_from_texel = T.tex && T.talpha;
+  o.dbl = T.tex && T.tdouble;
   o.flat = static_cast<u32>(r) | static_cast<u32>(g) << 8 | static_cast<u32>(b) << 16;
   o.a = a;
   o.atest = T.atest;
@@ -963,6 +970,24 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
   const bool span_rows = !T.clear && !T.ztest && !T.fog && !T.logic && !has_sc;
   SimplePlan plan;
   if (span_rows) plan_simple(plan, T, cr, cg, cb, ca);
+  // The pixels of row y that can be inside: from where the three edge functions (linear in x) cross zero, widened by one pixel on each side against rounding;
+  // the exact test below decides. A long thin triangle has a bounding box far bigger than itself: scanning that box pixel by pixel was most of the cost of the
+  // swirl into a battle (73 million tests for half a million pixels per picture).
+  // (the slope of each edge's crossing, dx / dy, is worked out once for the triangle: a row then costs a multiply-add per edge)
+  const double rx[3] = {b.x, c.x, a.x}, ry[3] = {b.y, c.y, a.y}, rdx[3] = {d0x, d1x, d2x}, rdy[3] = {d0y, d1y, d2y};
+  const double rs[3] = {rdy[0] != 0 ? rdx[0] / rdy[0] : 0.0, rdy[1] != 0 ? rdx[1] / rdy[1] : 0.0, rdy[2] != 0 ? rdx[2] / rdy[2] : 0.0};
+  const auto row_range = [&](float py, int& lo, int& hi) {
+    double lower = -1e30, upper = 1e30;
+    for (int i = 0; i < 3; i++) {
+      const double dyp = static_cast<double>(py) - ry[i];
+      if (rdy[i] > 0) upper = std::min(upper, rx[i] + rs[i] * dyp);
+      else if (rdy[i] < 0) lower = std::max(lower, rx[i] + rs[i] * dyp);
+      else if (rdx[i] * dyp < 0) { lo = 1; hi = 0; return; }
+    }
+    if (!(lower < 1e29 && upper > -1e29) || std::isnan(lower) || std::isnan(upper)) { lo = minx; hi = maxx; return; }
+    lo = lower <= -1e29 ? minx : static_cast<int>(std::max(static_cast<double>(minx), std::floor(lower - 0.5) - 1.0));
+    hi = upper >= 1e29 ? maxx : static_cast<int>(std::min(static_cast<double>(maxx), std::ceil(upper - 0.5) + 1.0));
+  };
   static constexpr int kSpan = 256;
   const auto rows_span = [&](int ya, int yb) {
     u64 inside = 0;
@@ -978,12 +1003,14 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
         return (e0 > 0 || (e0 == 0 && t0)) && (e1 > 0 || (e1 == 0 && t1)) && (e2 > 0 || (e2 == 0 && t2));
       };
       float e0, e1, e2;
-      int x = minx;
-      while (x <= maxx && !edges(x, e0, e1, e2)) ++x;
-      for (; x <= maxx && edges(x, e0, e1, e2);) {
+      int xlo, xhi;
+      row_range(py, xlo, xhi);
+      int x = xlo;
+      while (x <= xhi && !edges(x, e0, e1, e2)) ++x;
+      for (; x <= xhi && edges(x, e0, e1, e2);) {
         const int xs = x;
         int n = 0;
-        for (; x <= maxx && n < kSpan && edges(x, e0, e1, e2); ++x, ++n) {
+        for (; x <= xhi && n < kSpan && edges(x, e0, e1, e2); ++x, ++n) {
           const float l0 = e0 * inv, l1 = e1 * inv, l2 = e2 * inv;
           if (!flat_colour) {
             const int r = c8(l0 * a.c[0] + l1 * b.c[0] + l2 * c.c[0]);
@@ -1013,7 +1040,9 @@ void Ge::tri(const Vtx& a0, const Vtx& b0, const Vtx& c0) {
   for (int y = ya; y < yb; y++) {
     const float py = static_cast<float>(y) + 0.5f;
     const float r0 = d0x * (py - b.y), r1 = d1x * (py - c.y), r2 = d2x * (py - a.y);
-    for (int x = minx; x <= maxx; x++) {
+    int xlo, xhi;
+    row_range(py, xlo, xhi);
+    for (int x = xlo; x <= xhi; x++) {
       const float px = static_cast<float>(x) + 0.5f;
       const float e0 = r0 - (px - b.x) * d0y, e1 = r1 - (px - c.x) * d1y, e2 = r2 - (px - a.x) * d2y;
       if (!(e0 > 0 || (e0 == 0 && t0)) || !(e1 > 0 || (e1 == 0 && t1)) || !(e2 > 0 || (e2 == 0 && t2))) continue;

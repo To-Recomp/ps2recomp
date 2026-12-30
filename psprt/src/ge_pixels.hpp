@@ -3,6 +3,7 @@
 // the plain composite (the colour is the texel or the vertex colour, no blending): same result as the scalar code in ge_raster.cpp, eight (16-bit
 // buffers) or four (8888) pixels at a time. Without SSE2 (or with PSPRT_GE_SCALAR set) the kernel does nothing and the scalar code draws everything.
 #pragma once
+#include <cstring>
 
 #include <cstdlib>
 
@@ -37,6 +38,7 @@ template <int F> inline u32 alpha_bits(u32 st) { return F == 1 ? (st >> 7) << 15
 struct PlainOp {
   int fmt = 3;  // 0 565, 1 5551, 2 4444, 3 8888
   bool tex = false, alpha_from_texel = false;
+  bool dbl = false;  // the texture function doubles the colour of the texel (saturating): the texel is read as min(2 c, 255) per colour channel
   u32 flat = 0;
   int a = 0;
   bool atest = false, ctest = false;
@@ -85,6 +87,9 @@ inline __m128i tests4(const PlainOp& o, __m128i t) {
   return keep;
 }
 
+// The colour channels doubled and clamped to 255, the alpha byte as it was.
+inline __m128i double_rgb(__m128i t) { return _mm_or_si128(_mm_and_si128(_mm_adds_epu8(t, t), _mm_set1_epi32(0x00ffffff)), _mm_andnot_si128(_mm_set1_epi32(0x00ffffff), t)); }
+
 template <int F> inline __m128i pack_rgb4(__m128i c) {
   auto m = [](int v) { return _mm_set1_epi32(v); };
   if (F == 0) return _mm_or_si128(_mm_or_si128(_mm_and_si128(_mm_srli_epi32(c, 3), m(0x1f)), _mm_and_si128(_mm_srli_epi32(c, 5), m(0x7e0))), _mm_and_si128(_mm_srli_epi32(c, 8), m(0xf800)));
@@ -106,7 +111,8 @@ template <int F> inline int plain_row_sse2(const PlainOp& o, u8* fp, const u32* 
     const __m128i keepa = _mm_set1_epi32(static_cast<int>(o.keep_alpha)), seta = _mm_set1_epi32(static_cast<int>(o.alpha_set)), wm = _mm_set1_epi32(static_cast<int>(o.wmask));
     const __m128i rgbm = _mm_set1_epi32(0x00ffffff);
     for (; i + 4 <= n; i += 4, fp += 16) {
-      const __m128i t = o.tex ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(texels + i)) : vflat;
+      __m128i t = o.tex ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(texels + i)) : vflat;
+      if (o.dbl) t = double_rgb(t);
       const __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i*>(fp));
       const __m128i nw = _mm_or_si128(_mm_or_si128(_mm_and_si128(t, rgbm), seta), _mm_and_si128(old, keepa));
       __m128i res = _mm_or_si128(_mm_and_si128(old, wm), _mm_andnot_si128(wm, nw));
@@ -125,6 +131,10 @@ template <int F> inline int plain_row_sse2(const PlainOp& o, u8* fp, const u32* 
     if (o.tex) {
       t0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(texels + i));
       t1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(texels + i + 4));
+      if (o.dbl) {
+        t0 = double_rgb(t0);
+        t1 = double_rgb(t1);
+      }
       p = pack16(pack_rgb4<F>(t0), pack_rgb4<F>(t1));
     }
     const __m128i old = _mm_loadu_si128(reinterpret_cast<const __m128i*>(fp));
@@ -140,16 +150,30 @@ template <int F> inline int plain_row_sse2(const PlainOp& o, u8* fp, const u32* 
 }
 #endif
 
-// Draws the leading pixels of a row that the SIMD kernel handles; returns how many (0: none, the scalar code does the row).
+// Draws a row with the SIMD kernel, the last few pixels (less than a vector) through a small buffer of its own: a short row costs no scalar loop.
+// Returns how many pixels it drew (all of them, or 0 when SIMD is off).
 inline int plain_row(const PlainOp& o, u8* fp, const u32* texels, int n) {
 #ifdef PSPRT_GE_SSE2
   if (!simd_enabled()) return 0;
-  switch (o.fmt) {
-    case 0: return plain_row_sse2<0>(o, fp, texels, n);
-    case 1: return plain_row_sse2<1>(o, fp, texels, n);
-    case 2: return plain_row_sse2<2>(o, fp, texels, n);
-    default: return plain_row_sse2<3>(o, fp, texels, n);
-  }
+  auto kernel = [&](u8* p, const u32* t, int cnt) {
+    switch (o.fmt) {
+      case 0: return plain_row_sse2<0>(o, p, t, cnt);
+      case 1: return plain_row_sse2<1>(o, p, t, cnt);
+      case 2: return plain_row_sse2<2>(o, p, t, cnt);
+      default: return plain_row_sse2<3>(o, p, t, cnt);
+    }
+  };
+  const int bpp = o.fmt == 3 ? 4 : 2, vec = o.fmt == 3 ? 4 : 8;
+  const int done = kernel(fp, texels, n);
+  const int rem = n - done;
+  if (rem <= 0) return done;
+  alignas(16) u8 buf[8 * 4] = {};
+  u32 tex[8] = {};
+  std::memcpy(buf, fp + done * bpp, static_cast<size_t>(rem) * static_cast<size_t>(bpp));
+  if (o.tex) std::memcpy(tex, texels + done, static_cast<size_t>(rem) * 4);
+  kernel(buf, tex, vec);
+  std::memcpy(fp + done * bpp, buf, static_cast<size_t>(rem) * static_cast<size_t>(bpp));
+  return n;
 #else
   (void)o; (void)fp; (void)texels; (void)n;
   return 0;
