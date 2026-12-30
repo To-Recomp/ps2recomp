@@ -23,6 +23,11 @@ class PcmQueue {
 
   u32 fill() const;  // frames queued (producer side view)
   void set_prebuffer(u32 frames) { prebuffer_.store(frames, std::memory_order_relaxed); }
+  // A host that cannot make the sound as fast as the device plays it (the game runs in slow motion) gets continuous sound in slow motion too, instead of
+  // bursts and silence: below half the prebuffer the queue is played at the speed the game makes sound (measured over the last callbacks, 0.2 to 1 times,
+  // interpolated), slower still when little is left. At or above that the samples go out untouched. Off by default (the rules above stay exact).
+  void set_slowdown(bool on) { slowdown_.store(on, std::memory_order_relaxed); }
+  u64 slowed_frames() const { return slowed_.load(std::memory_order_relaxed); }  // output frames played slower than the game made them
   bool started() const { return started_.load(std::memory_order_relaxed); }  // the first prebuffer was reached: silence from now on is a dropout
   u64 underruns() const { return underruns_.load(std::memory_order_relaxed); }       // times the device found the queue empty while playing
   u64 silent_frames() const { return silent_.load(std::memory_order_relaxed); }       // frames of silence after the start (underruns and refills)
@@ -34,6 +39,11 @@ class PcmQueue {
   std::atomic<u64> head_{0}, tail_{0};  // consumer / producer positions in frames
   std::atomic<u32> prebuffer_{0};
   bool playing_ = false;                // consumer only
+  double frac_ = 0.0;                   // consumer only: position between two queued frames while playing slowed down
+  u64 last_tail_ = 0;                   // consumer only: the producer's position at the last callback
+  double made_ = 1.0;                   // consumer only: sound made per sound played, averaged over the last callbacks
+  std::atomic<bool> slowdown_{false};
+  std::atomic<u64> slowed_{0};
   std::atomic<bool> started_{false};
   std::atomic<u64> underruns_{0}, silent_{0}, dropped_{0};
 };

@@ -108,8 +108,9 @@ struct Result { u64 underruns, silent_ms, dropped; u32 target_ms; };
 // of sound (the exact count for 59.94 Hz), spends `cost_us` on it, then waits: by the wall clock (the former behaviour) or, once the device plays,
 // by the pacer (what SdlFrontend::pace does, including the growing target after an underrun). Every `stall_every_us` the host takes the game thread
 // away for `stall_us` (other work on the machine).
-Result simulate(bool device_paced, int device_ppm, u64 seconds, u32 cost_us, u64 stall_every_us, u64 stall_us) {
+Result simulate(bool device_paced, int device_ppm, u64 seconds, u32 cost_us, u64 stall_every_us, u64 stall_us, bool slowdown = false) {
   PcmQueue q(1u << 14);
+  q.set_slowdown(slowdown);
   AudioPacer pacer;
   q.set_prebuffer(pacer.target());
   const double dev_period = 1024.0 * 1e6 / (44100.0 * (1.0 + device_ppm * 1e-6));
@@ -177,6 +178,44 @@ void test_model() {
   CHECK(ideal.underruns == 0 && ideal.dropped == 0 && ideal.target_ms == 60);
 }
 
+// The slow-motion playback: untouched samples while the queue is fed, slower (interpolated, continuous) playback when it is not.
+void test_slowdown() {
+  PcmQueue q(4096);
+  q.set_slowdown(true);
+  q.set_prebuffer(400);
+  std::vector<s16> in, out(2 * 100);
+  ramp(in, 1, 1000);
+  q.push(in.data(), 1000);
+  q.pull(out.data(), 100);  // 1000 queued, well above half the prebuffer: exact
+  CHECK(out[0] == 1 && out[198] == 100 && q.fill() == 900 && q.slowed_frames() == 0);
+  while (q.fill() >= 200) q.pull(out.data(), 100);  // down to 100..199 queued: below 200 (half of 400)
+  const u32 f0 = q.fill();
+  q.pull(out.data(), 100);  // slowed: fewer queued frames used than frames played, the ramp is still a ramp (no silence, no jump)
+  CHECK(q.slowed_frames() > 0 && q.underruns() == 0);
+  CHECK(f0 - q.fill() < 100);
+  bool smooth = true;
+  for (u32 i = 1; i < 100; ++i) smooth = smooth && out[i * 2] >= out[(i - 1) * 2] && out[i * 2] - out[(i - 1) * 2] <= 1;
+  CHECK(smooth);
+  // Without it the same queue runs dry in the same situation (the rules stay exact when the option is off).
+  PcmQueue p(4096);
+  p.set_prebuffer(400);
+  p.push(in.data(), 1000);
+  while (p.fill() >= 100) p.pull(out.data(), 100);
+  p.pull(out.data(), 100);
+  CHECK(p.underruns() == 1);
+}
+
+void test_slow_host() {
+  // A host that needs 33 ms for a 16.7 ms frame (half speed): the game thread never waits, the queue is always short.
+  const Result chopped = simulate(true, 0, 60, 33000, 0, 0, false);
+  const Result smooth = simulate(true, 0, 60, 33000, 0, 0, true);
+  CHECK(chopped.underruns >= 20 && chopped.silent_ms > 5000);  // bursts of sound and silence
+  CHECK(smooth.underruns <= 3 && smooth.silent_ms < 500);       // one continuous slowed stream (a few at the start while the target grows)
+  // Fast enough: no difference at all.
+  const Result a = simulate(true, 0, 60, 3000, 0, 0, false), b = simulate(true, 0, 60, 3000, 0, 0, true);
+  CHECK(a.underruns == b.underruns && a.silent_ms == b.silent_ms && b.underruns == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -184,5 +223,7 @@ int main() {
   test_overflow();
   test_threads();
   test_model();
+  test_slowdown();
+  test_slow_host();
   return g_failures ? 1 : 0;
 }

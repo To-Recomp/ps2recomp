@@ -16,6 +16,7 @@
 
 #include "psprt/machine.hpp"
 #include "psprt/pcm_queue.hpp"
+#include "psprt/resolution_governor.hpp"
 #include "shell.hpp"
 
 namespace psprt {
@@ -52,6 +53,8 @@ struct SdlFrontend::Impl {
   u64 last_pace_exit_ns = 0, max_compute_ns = 0, slow_frames = 0, very_slow_frames = 0;  // game thread: time from one pace() to the next, minus the wait
   u64 max_present_ns = 0, slow_presents = 0;  // window thread: how long the display server kept it
   // Which video frames (counted from the start) saw a sound underrun, and the first ones that took longer than a video frame to run.
+  ResolutionGovernor governor;
+  int res_cap = 4;  // what the governor allows: the resolution drawn is the lower of this and the setting
   std::vector<u64> underrun_frames, slow_frame_list;
   std::vector<u64> slow_per_1000;  // how many frames of each block of 1000 video frames ran longer than a video frame
 };
@@ -95,6 +98,7 @@ SdlFrontend::SdlFrontend(std::string title, int scale, bool fullscreen, bool all
   if (s.audio) {
     s.callback_period_ns = static_cast<u64>(kDeviceSamples) * 1000000000ull / 44100;
     s.queue.set_prebuffer(s.pacer.target());
+    s.queue.set_slowdown(std::getenv("PSPRT_NO_SOUND_SLOWDOWN") == nullptr);  // a host below real time gets slow continuous sound, not bursts of it
   }
   s.shell->set_stats([im](std::vector<ps2rt::sdl3::StatRow>& rows, bool french) {
     if (!im->audio) return;
@@ -160,7 +164,7 @@ void SdlFrontend::set_state_hooks(StateAct act, StateInfo info) {
         return ps2rt::sdl3::StateSlotInfo{r.first, r.second};
       });
 }
-int SdlFrontend::resolution() const { return impl_->shell->resolution(); }
+int SdlFrontend::resolution() const { return std::min(impl_->shell->resolution(), impl_->res_cap); }
 int SdlFrontend::speed() const { return impl_->shell->speed(); }
 bool SdlFrontend::paused() const { return impl_->shell->paused(); }
 
@@ -232,6 +236,10 @@ void SdlFrontend::pace() {
   const u64 now = now_ns(), last = s.last_callback_ns.load(std::memory_order_relaxed);
   if (s.last_pace_exit_ns) {
     const u64 compute = now - s.last_pace_exit_ns;
+    const int before = s.res_cap;
+    static const bool governed = std::getenv("PSPRT_NO_RESOLUTION_GOVERNOR") == nullptr;  // (for comparing: the resolution asked for is always drawn)
+    if (governed) s.res_cap = s.governor.update(static_cast<double>(compute) / 1e6, s.shell->resolution());
+    if (s.res_cap != before && s.res_cap < s.shell->resolution()) std::fprintf(stderr, "internal resolution %dx -> %dx (the host needs %.1f ms per frame)\n", before, s.res_cap, static_cast<double>(compute) / 1e6);
     s.max_compute_ns = std::max(s.max_compute_ns, compute);
     if (compute > 16683000ull) {
       ++s.slow_frames;

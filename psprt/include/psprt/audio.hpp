@@ -4,6 +4,7 @@
 // the ATRAC3plus player behind sceAtrac3plus (positions, loops and partial frames over a frame decoder) and the software synthesizer
 // behind sceSasCore (VAG ADPCM / PCM / noise voices with envelopes). All of it is independent of the guest CPU so it can be tested alone;
 // hle_audio.cpp, hle_atrac.cpp and hle_sas.cpp are the thin sceXxx layers.
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <functional>
@@ -37,6 +38,12 @@ class AudioMixer {
   // Mixes and delivers the frames [rendered(), frame) to the sink (a null sink discards them).
   void render_until(u64 frame, const AudioSink& sink);
   u64 rendered() const { return rendered_; }
+  // Moves the delivered position forward to `frame` without delivering anything (what was queued before it is dropped).
+  void skip_to(u64 frame) {
+    if (rendered_ >= frame) return;
+    rendered_ = frame;
+    segments_.erase(std::remove_if(segments_.begin(), segments_.end(), [&](const Segment& s) { return s.start + s.frames() <= rendered_; }), segments_.end());
+  }
   // End of the last queued buffer.
   u64 end_frame() const { return end_; }
   void sync(Ar& ar) {  // save state: the buffers still to be played
@@ -77,6 +84,8 @@ class AudioStream {
   void sync(Ar& ar) {
     mixer_.sync(ar);
     ar(channel_end_);
+    // A state saved by a run without a sound sink never delivered anything: its position is 0, and delivering "up to now" would play minutes of silence.
+    if (!ar.saving()) mixer_.skip_to(frame_now());
   }
 
  private:
