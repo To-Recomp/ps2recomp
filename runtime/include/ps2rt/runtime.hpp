@@ -42,8 +42,8 @@ Func find_function(u32 addr);
 
 // Code that is loaded after start-up (overlays): its functions are registered with the contents of the file they were generated from
 // (size and 64-bit FNV-1a hash). A call to an address inside an overlay's range runs the overlay's function once the memory there holds
-// exactly that file; loading something else over it (a disc read, a transfer from the IOP) makes it unknown until the memory matches
-// again. Several overlays may share one address range, only the one that matches is active.
+// exactly that file; loading something else over it (a disc read, a transfer from the IOP) or flushing the instruction cache (after a
+// load by the program's own copy) makes it unknown until the memory matches again. Several overlays may share one address range, only the one that matches is active.
 struct OverlayInfo {
   const char* name;
   u32 base;
@@ -51,7 +51,7 @@ struct OverlayInfo {
   u64 hash;
 };
 void register_overlay(const OverlayInfo& info, const FuncEntry* table, std::size_t count);
-// Memory in [lo, hi) was overwritten by something other than the program's own stores.
+// Memory in [lo, hi) may have been overwritten (by a device, or by a program that then flushed the instruction cache).
 void invalidate_overlays(u32 lo, u32 hi);
 // FNV-1a over `size` bytes: what the generator stores in OverlayInfo::hash.
 u64 overlay_hash(const u8* data, std::size_t size);

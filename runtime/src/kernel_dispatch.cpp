@@ -175,7 +175,12 @@ void Kernel::dispatch(Cpu& c, int nr) {
     case 111: mem_.wr<u32>(arg(0), osd_config2_); ret(0); return;
     case 76: case 77: case 78: case 79: case 128: ret(0); return;   // Get/SetGs{H,V}Param, GetGsDxDyOffset
     case 85: case 86: case 87: case 88: case 130: ret(0); return;    // TLB calls: no address translation here
-    case 89: case 90: case 91: case 96: case 97: case 98: case 100: case 102: case 104: case 106: ret(0); return;  // scratchpad, cache, config: no effect here
+    case 89: case 90: case 91: case 96: case 97: case 98: case 102: case 106: ret(0); return;  // scratchpad, cache, config: no effect here
+    case 100: case 104:  // (i)FlushCache(op): 2 and 3 flush the instruction cache, as a program does after it has written code
+      // The loader may have copied or unpacked an overlay by its own stores: no overlay is taken for granted until memory is looked at again.
+      if (arg(0) >= 2) invalidate_overlays(0, 0xFFFFFFFFu);
+      ret(0);
+      return;
     case 99: case 103: ret(static_cast<s32>(c.cop0[arg(0) & 31])); return;  // GetCop0
     case 108: case 109: case 114: ret(0); return;                     // SetCPUTimerHandler, SetCPUTimer, SetPgifHandler
     case 112: ret(static_cast<s32>(gs_imr_)); return;                 // GsGetIMR
