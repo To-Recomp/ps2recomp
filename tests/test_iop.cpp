@@ -267,6 +267,12 @@ void test_disc_raw_cue() {
     CHECK(d.find("/DATA/A.BIN", e) && e.lsn == 24 && e.size == 10);
     std::vector<std::uint8_t> file;
     CHECK(d.read_file("README.TXT", file) && file.size() == 5000 && std::memcmp(file.data(), "hello", 5) == 0 && file[5] == 0 && file[4999] == 0);
+    std::vector<std::uint8_t> part;
+    CHECK(d.read_range("README.TXT", 3, 4, part) && part.size() == 4 && part[0] == 'l' && part[1] == 'o' && part[2] == 0 && part[3] == 0);
+    CHECK(d.read_range("README.TXT", 2040, 16, part) && part.size() == 16 && std::memcmp(part.data(), file.data() + 2040, 16) == 0);  // across a sector
+    CHECK(d.read_range("README.TXT", 4996, 4, part) && part.size() == 4);
+    CHECK(!d.read_range("README.TXT", 4997, 4, part));  // past the end of the file
+    CHECK(!d.read_range("NOPE.TXT", 0, 1, part));
   }
   std::remove("ps2rt_test_disc (Track 1).bin");
   std::remove("ps2rt_test_disc.cue");

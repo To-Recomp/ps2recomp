@@ -39,7 +39,7 @@ writes `game.hpp`, `game_table.cpp`, `game_NNN.cpp` and a `CMakeLists.txt` defin
 
 With `--iso` and `--config` the executable and the overlays are read from the player's disc image (the config names them; a `|` enters a CRI `.CVM` archive) and written next to the output; no tool outside this repository is needed.
 
-**Overlays.** Some games load code from the disc while they run. `--overlay` translates such an image into its own namespace (`ov_NAME`) and registers it with `ps2rt::register_overlay` together with the size and hash of the file. A call into the overlay's address range runs its functions once the memory holds exactly that file; a disc read or an IOP transfer over the range deactivates it until the memory matches again, so overlays that share an address range (as Tales of Symphonia's battle, map and movie overlays do) coexist. Files starting with `MWo3` carry their own load address and the size of their code.
+**Overlays.** Some games load code from the disc while they run. `--overlay` translates such an image into its own namespace (`ov_NAME`) and registers it with `ps2rt::register_overlay` together with the size and hash of the file. A call into the overlay's address range runs its functions once the memory holds exactly that file; a disc read or an IOP transfer over the range deactivates it until the memory matches again, so overlays that share an address range (as Tales of Symphonia's battle, map and movie overlays do) coexist. Files starting with `MWo3` carry their own load address and the size of their code. In a config an overlay line is `overlay NAME PATH [offset=N size=N] [base=ADDRESS]`: `offset` and `size` take the overlay out of an archive file that holds many (the part of PATH from byte `offset`, `size` bytes long, read without reading the archive), `base` is the load address of a file without a header. `game_run --dump-mem stop ADDR BYTES FILE` writes main memory when the run ends or fails, to see what the game had loaded when it called into an overlay that is not registered.
 
 A program loads the segments into `ps2rt::Memory`, calls `game::register_game()`, and runs its entry point either directly or, for a game, as the first thread of a `ps2rt::Kernel`:
 
@@ -86,7 +86,7 @@ game_run <executable.elf> --iso GAME.ISO [--headless] [--wav FILE] [--memcard FI
          [--timeout SECONDS] [--screenshot SECONDS FILE.png] [--press BUTTON SECONDS HOLD] [--script FILE] [--control FIFO]
          [--hash-at SECONDS] [--stop-at SECONDS] [--realtime] [--gs-sync] [--ns-per-poll NS]
          [--gs software|gl|auto] [--vu-sync] [--vu-engine jit|fast|interp] [--gs-compare] [--gs-compare-at SECONDS] [--capture-gs SECONDS OPS FILE] [--capture-vu1 SECONDS RUNS FILE]
-         [--dump-mem SECONDS ADDR BYTES FILE] [--dump-iop SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png]
+         [--dump-mem SECONDS|stop ADDR BYTES FILE] [--dump-iop SECONDS ADDR BYTES FILE] [--dump-vram SECONDS PSM BP BW X Y W H FILE.png]
          [--trace] [--trace-depth N] [--trace-first N] [--watch ADDR] [--watch-mem ADDR] [--profile] [--profile-thread N] [--speed]
          [--iop-log] [--iop-cpu-log] [--sys-log] [--hw-log] [--ipu-trace PREFIX] [--peek ADDR WORDS]
 ```

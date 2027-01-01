@@ -203,6 +203,17 @@ bool Disc::read_file(const std::string& path, std::vector<std::uint8_t>& out) {
   return true;
 }
 
+bool Disc::read_range(const std::string& path, std::uint64_t offset, std::uint32_t size, std::vector<std::uint8_t>& out) {
+  Entry e;
+  if (!find(path, e) || e.directory || offset > e.size || size > e.size - offset) return false;
+  const std::uint64_t first = offset / kSector, last = (offset + size + kSector - 1) / kSector;
+  std::vector<std::uint8_t> sectors(static_cast<std::size_t>(last - first) * kSector);
+  read(e.lsn + static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(last - first), sectors.data());
+  const auto begin = sectors.begin() + static_cast<std::ptrdiff_t>(offset - first * kSector);
+  out.assign(begin, begin + size);
+  return true;
+}
+
 void Disc::walk(const Entry& dir, std::uint32_t base, const std::string& prefix, std::vector<std::pair<std::string, Entry>>& out) {
   std::vector<std::pair<std::string, Entry>> entries;
   list(dir, base, entries);

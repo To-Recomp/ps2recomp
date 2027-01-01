@@ -78,6 +78,7 @@ const HleEntry kTable[] = {
     {"sifcmd", 9, "sceSifSetSysCmdBuffer", HLE { c.set(0); }},
     {"sifcmd", 10, "sceSifAddCmdHandler", HLE {
        c.rt.cmd_handlers_[c.arg(0)] = {c.arg(1), c.arg(2), c.cpu.r[28]};
+       c.rt.iop().log("module registered SIF command handler 0x%08x (function 0x%08x, data 0x%08x, from 0x%08x)", c.arg(0), c.arg(1), c.arg(2), c.cpu.r[31]);
        c.set(0);
      }},
     {"sifcmd", 11, "sceSifRemoveCmdHandler", HLE {

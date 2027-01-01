@@ -2,8 +2,10 @@
 // ps2-gen: turns a PlayStation 2 executable into C++ that runs on the ps2rt library.
 //   ps2-gen <executable.elf> <out-dir> [--namespace NAME] [--per-file N] [--stats] [--store-pc] [--overlay NAME=FILE[@ADDRESS]]... [--patch NAME=ADDRESS:WORD]... [--entry ADDRESS]...
 //   ps2-gen - <out-dir> --iso GAME.ISO --config GAME.cfg
-// reads the executable and the overlays named in the config (lines `exe NAME` and `overlay NAME PATH`, `|` enters a CVM archive,
-// `#` starts a comment) from the player's disc image; the executable is also written to <out-dir>/NAME for the runner.
+// reads the executable and the overlays named in the config (lines `exe NAME` and `overlay NAME PATH [offset=N] [size=N] [base=ADDRESS]`,
+// `|` enters a CVM archive, `#` starts a comment) from the player's disc image; the executable is also written to <out-dir>/NAME for
+// the runner. `offset` and `size` take an overlay out of an archive file that holds many (the part of PATH from byte `offset`, `size`
+// bytes long); `base` is its load address when the file has no header that says it.
 // Two more config lines: `patch exe ADDRESS WORD`, and `entry ADDRESS` (same as --entry): a function of the executable that nothing
 // calls and no prologue gives away, such as an interrupt handler registered by address.
 // An overlay is a code image the program loads at run time (see ps2rt::register_overlay). A file that starts with the "MWo3" header
@@ -90,6 +92,10 @@ int main(int argc, char** argv) {
     // The executable and overlays come from files, or from the disc image when --iso and --config are given.
     struct OverlaySource {
       std::string name, file, disc_path;
+      std::uint64_t offset = 0;
+      std::uint32_t size = 0;  // 0: the whole file
+      bool have_base = false;
+      std::uint32_t base = 0;
     };
     std::vector<OverlaySource> sources;
     std::vector<std::uint8_t> exe_bytes;
@@ -121,6 +127,17 @@ int main(int argc, char** argv) {
           OverlaySource o;
           ls >> o.name >> o.disc_path;
           if (o.name.empty() || o.disc_path.empty()) throw Error("bad overlay line in " + config_path + ": " + line);
+          for (std::string kv; ls >> kv;) {
+            const std::size_t eq = kv.find('=');
+            const std::string key = kv.substr(0, eq), value = eq == std::string::npos ? "" : kv.substr(eq + 1);
+            if (value.empty()) throw Error("bad overlay option in " + config_path + ": " + kv);
+            const std::uint64_t v = std::strtoull(value.c_str(), nullptr, 0);
+            if (key == "offset") o.offset = v;
+            else if (key == "size") o.size = static_cast<std::uint32_t>(v);
+            else if (key == "base") { o.base = static_cast<std::uint32_t>(v); o.have_base = true; }
+            else throw Error("unknown overlay option in " + config_path + ": " + kv);
+          }
+          if (o.offset && !o.size) throw Error("overlay " + o.name + ": offset needs a size");
           sources.push_back(o);
         } else {
           throw Error("unknown line in " + config_path + ": " + line);
@@ -131,10 +148,16 @@ int main(int argc, char** argv) {
       std::ofstream(std::filesystem::path(argv[2]) / exe_name, std::ios::binary).write(reinterpret_cast<const char*>(exe_bytes.data()), static_cast<std::streamsize>(exe_bytes.size()));
       for (const auto& o : sources) {
         std::vector<std::uint8_t> b;
-        if (!disc.read_file(o.disc_path, b)) throw Error("the disc has no " + o.disc_path);
+        if (o.size) {
+          if (!disc.read_range(o.disc_path, o.offset, o.size, b)) throw Error("overlay " + o.name + ": " + o.disc_path + " has no such range");
+        } else if (!disc.read_file(o.disc_path, b)) {
+          throw Error("the disc has no " + o.disc_path);
+        }
         const std::filesystem::path f = std::filesystem::path(argv[2]) / ("overlay_" + o.name + ".bin");
         std::ofstream(f, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
-        overlay_args.push_back(o.name + "=" + f.string());
+        char at[16] = "";
+        if (o.have_base) std::snprintf(at, sizeof at, "@0x%x", o.base);
+        overlay_args.push_back(o.name + "=" + f.string() + at);
       }
     }
     Elf elf = exe_bytes.empty() ? Elf::load(argv[1]) : Elf::parse(exe_bytes);
