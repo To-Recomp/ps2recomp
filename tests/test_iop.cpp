@@ -478,7 +478,7 @@ void test_cd_read() {
     CHECK(sd != 0);
     m.wr<u32>(0x330000 + 36, sd);
     m.wr<u32>(0x330000 + 20, buf);
-    const u32 send = kScratch + 0x3000, recv = kScratch + 0x4000, data = 0x350000, pos = kScratch + 0x6000;
+    const u32 send = kScratch + 0x3000, recv = kScratch + 0x4000, data = 0x800000, pos = kScratch + 0x6000;
     // A read of `n` sectors at `lbn`: returns the time the completion took, the buffer checked before and after.
     auto read = [&](u32 lbn, u32 n, bool* before_untouched, bool* pos_at_call) {
       std::memset(m.ptr(data, 2048), 0xAA, 2048);
@@ -490,7 +490,7 @@ void test_cd_read() {
       send_cmd(c, 0x8000000A, {0x5, kScratch + 0x1000, 2, 0x330000, 1, 32, recv, 4, 1, sd}, send, buf, 32);
       *before_untouched = m.rd<u8>(data) == 0xAA;
       *pos_at_call = m.rd<u32>(pos) == n;  // the read position word is the request's, as the programs of this SDK expect
-      for (int i = 0; i < 100 && g_cids.empty(); ++i) {
+      for (int i = 0; i < 1000 && g_cids.empty(); ++i) {
         sys(c, 24, 100, 0x100200, 0);
         sys(c, 50);
       }
@@ -506,6 +506,10 @@ void test_cd_read() {
     CHECK(first < 30000000);
     // the next sector of the same file: sequential
     CHECK(read(23, 1, &untouched, &pos_at_call) < 30000000);
+    // a long sequential read takes no less than the drive's fastest transfer (4x DVD, 5.5 MB/s: 63 ms for 170 sectors). Tales of the
+    // Abyss reads that much over a sound bank whose upload to the SPU2 still has some 50 ms to go.
+    CHECK(read(24, 170, &untouched, &pos_at_call) >= 62000000);
+    CHECK(untouched);
     // across the disc: a seek of the order of 100 ms
     const u64 far = read(5000, 1, &untouched, &pos_at_call);
     CHECK(untouched);
