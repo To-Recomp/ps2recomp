@@ -397,6 +397,19 @@ if(BUILD_TESTING)
   target_link_libraries(ps2_e2e PRIVATE ps2rt ps2recomp)
   add_test(NAME ps2_e2e COMMAND ps2_e2e ${E2E_DIR}/e2e.elf)
 
+  # The generated runner on a program that faults while --control is blocked in `run`: it must print why and end, not hang.
+  add_custom_command(OUTPUT ${E2E_DIR}/fault.elf
+    COMMAND e2e_program --fault ${E2E_DIR}/fault.elf
+    DEPENDS e2e_program)
+  add_custom_command(OUTPUT ${E2E_DIR}/fault/game.hpp ${E2E_DIR}/fault/game_000.cpp ${E2E_DIR}/fault/game_table.cpp ${E2E_DIR}/fault/game_main.cpp
+    COMMAND ps2-gen ${E2E_DIR}/fault.elf ${E2E_DIR}/fault
+    DEPENDS ps2-gen ${E2E_DIR}/fault.elf)
+  add_executable(ps2_fault_run ${E2E_DIR}/fault/game_main.cpp ${E2E_DIR}/fault/game_000.cpp ${E2E_DIR}/fault/game_table.cpp)
+  target_include_directories(ps2_fault_run PRIVATE ${E2E_DIR}/fault)
+  target_link_libraries(ps2_fault_run PRIVATE ps2rt ps2recomp)
+  add_test(NAME ps2_runner_fault_control COMMAND ps2_fault_run ${E2E_DIR}/fault.elf --headless --control ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/run.flow)
+  set_tests_properties(ps2_runner_fault_control PROPERTIES PASS_REGULAR_EXPRESSION "stopped: " TIMEOUT 60)
+
   # ps2-gen --store-pc: every store records its own address in Cpu::pc_hint (the store watch's report).
   set(E2ESP_DIR ${CMAKE_CURRENT_BINARY_DIR}/e2e_storepc)
   add_executable(e2e_storepc_program tests/e2e_storepc_program.cpp)

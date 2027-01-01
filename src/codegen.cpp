@@ -1315,6 +1315,18 @@ int main(int argc, char** argv) {
     }
     const std::uint32_t entry = elf.entry();
     const auto program = [entry](ps2rt::Cpu& c) { ps2rt::call(c, entry); };
+    // A fault of the program must not unwind this scope while the detached --control thread waits in it: destroying the condition variable
+    // it is blocked on never returns, and the run hangs without ever printing why. Report here and end the process instead.
+    const auto faulted = [&](const std::exception& e) {
+      std::fprintf(stderr, "stopped: %s\n", e.what());
+      dump_trace();
+      dump_peeks();
+      stats();
+      std::fflush(stdout);
+      std::fflush(stderr);
+      std::_Exit(1);
+    };
+    try {
 #ifdef PS2RT_SDL
     if (window) {  // the machine runs on its own thread, the main thread shows the picture and reads the controller
       std::atomic<bool> stop{false};
@@ -1343,6 +1355,10 @@ int main(int argc, char** argv) {
     (void)scale;
     kernel.run(program);
 #endif
+    } catch (const std::exception& e) {
+      if (control_path.empty()) throw;
+      faulted(e);
+    }
     speed_summary();
     std::printf("program ended, exit code %d\n", kernel.exit_code());
     dump_peeks();

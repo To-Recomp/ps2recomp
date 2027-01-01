@@ -2,18 +2,41 @@
 // Writes the synthetic PlayStation 2 executable of the end-to-end test: small routines that exercise delay slots, likely
 // branches, calls, a jump table, recursion, tail calls and a few MMI, FPU and VU0 instructions. ps2-gen translates it,
 // the result is compiled and run by e2e_run.cpp.
-//   e2e_program <out.elf>
+//   e2e_program [--fault] <out.elf>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 
 #include "mips_asm.hpp"
 
 using namespace mips;
 
+// --fault writes a program that runs for a moment and then calls an address with no code: the runner must end with the reason.
+static int write_fault_program(const std::filesystem::path& out) {
+  Asm a(0x100000);
+  a.label("_start");
+  a.lui(t0, 0x100);
+  a.label("spin");
+  a.bne(t0, zero, "spin");
+  a.addiu(t0, t0, -1);
+  a.lui(t0, 0x30);
+  a.jalr(ra, t0);
+  a.nop();
+  const auto text = words_to_bytes(a.words());
+  std::vector<Segment> segs;
+  segs.push_back({0x100000, static_cast<u32>(text.size()), static_cast<u32>(text.size()), 5, text});
+  const auto elf = make_elf(a.addr("_start"), segs);
+  if (out.has_parent_path()) std::filesystem::create_directories(out.parent_path());
+  std::ofstream o(out, std::ios::binary);
+  o.write(reinterpret_cast<const char*>(elf.data()), static_cast<std::streamsize>(elf.size()));
+  return o ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--fault") return write_fault_program(argv[2]);
   if (argc != 2) {
-    std::fputs("usage: e2e_program <out.elf>\n", stderr);
+    std::fputs("usage: e2e_program [--fault] <out.elf>\n", stderr);
     return 2;
   }
   Asm a(0x100000);
