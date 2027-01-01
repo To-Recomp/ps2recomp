@@ -1,0 +1,2 @@
+# holds the control thread in `run` while the program faults (ps2_runner_fault_control)
+run 30

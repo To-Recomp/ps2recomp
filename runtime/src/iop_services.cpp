@@ -339,10 +339,10 @@ void cd_scmd(Iop&, RpcCall& c) {
 }
 
 // The drive's N commands. A read takes what the mechanism takes: a seek that grows with the distance from where the last read ended
-// (none for the next sectors of the same file), then the transfer. The data reaches the buffer when the read completes, not before:
-// the program may still be sending the previous contents of that buffer somewhere (Tales of the Abyss reads the next field's file
-// into the buffer of a sound bank whose upload to the SPU2 is still running, which only works because a seek across the disc takes
-// longer than the upload).
+// (none for the next sectors of the same file), then the transfer at the drive's fastest rate (4x DVD). The data reaches the buffer
+// when the read completes, not before: the program may still be sending the previous contents of that buffer somewhere (Tales of
+// the Abyss reads the next file into the buffer of a sound bank whose upload to the SPU2 is still running, which only works because
+// the seek and the transfer take longer than the upload).
 class CdNcmd {
 public:
   void operator()(Iop& iop, RpcCall& c) {
@@ -383,7 +383,7 @@ private:
   static constexpr u32 kSequential = 64;                  // sectors from the end of the last read that need no seek
   static constexpr u64 kSettleNs = 10000000;              // any other seek, plus
   static constexpr u64 kFullStrokeNs = 150000000;         // the share of this that the distance is of the disc
-  static constexpr u64 kCommandNs = 300000, kSectorNs = 150000;
+  static constexpr u64 kCommandNs = 300000, kSectorNs = 370000;  // 2048 bytes at 5.5 MB/s
   u64 access_ns(Iop& iop, u32 lbn, u32 n) {
     const u32 total = iop.disc() ? std::max<u32>(iop.disc()->sectors(), 1) : 1;
     const u32 dist = lbn >= head_ ? lbn - head_ : head_ - lbn;
