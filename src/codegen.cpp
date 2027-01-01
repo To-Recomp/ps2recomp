@@ -669,7 +669,12 @@ int main(int argc, char** argv) {
     else if ((a == "--dump-mem" || a == "--dump-iop") && i + 4 < argc) {
       MemDump d;
       d.iop = a == "--dump-iop";
-      d.at = parse_time(argv[++i]);
+      ++i;
+      d.at = std::strcmp(argv[i], "stop") == 0 ? -1.0 : parse_time(argv[i]);  // "stop": when the run ends, normally or on a failure (main memory only)
+      if (d.iop && d.at < 0) {
+        std::fprintf(stderr, "--dump-iop: \"stop\" is not supported (the IOP is gone when the run has ended)\n");
+        return 2;
+      }
       d.addr = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       d.bytes = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 0));
       d.path = argv[++i];
@@ -732,6 +737,7 @@ int main(int argc, char** argv) {
       if (pk.second) std::fputc('\n', stderr);
     }
   };
+  std::function<void()> dump_at_stop;  // the --dump-mem "stop" dumps, set once the machine exists
   int status = 0;
   try {
     const ps2recomp::Elf elf = ps2recomp::Elf::load(argv[1]);
@@ -1223,24 +1229,38 @@ int main(int argc, char** argv) {
         if (ps2rt::write_png(d.path, static_cast<int>(d.w), static_cast<int>(d.h), px)) std::fprintf(stderr, "%ux%u of the GS memory written to %s\n", d.w, d.h, d.path.c_str());
       });
     }
+    const auto write_dump = [&](const MemDump& dump) {  // at a moment of the run
+      std::FILE* f = std::fopen(dump.path.c_str(), "wb");
+      if (!f) {
+        std::fprintf(stderr, "cannot write %s\n", dump.path.c_str());
+        return;
+      }
+      try {
+        const std::uint8_t* src = dump.iop ? iop.ram(dump.addr, dump.bytes) : mem->ptr(dump.addr, dump.bytes);
+        if (!src) throw std::runtime_error("outside IOP memory");
+        std::fwrite(src, 1, dump.bytes, f);
+        std::fprintf(stderr, "%u bytes at 0x%08x written to %s\n", dump.bytes, dump.addr, dump.path.c_str());
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "cannot read 0x%08x+%u: %s\n", dump.addr, dump.bytes, e.what());
+      }
+      std::fclose(f);
+    };
     for (const auto& dump : dumps) {
-      kernel.at(to_ns(dump.at), [&, dump] {
-        std::FILE* f = std::fopen(dump.path.c_str(), "wb");
-        if (!f) {
-          std::fprintf(stderr, "cannot write %s\n", dump.path.c_str());
-          return;
-        }
-        try {
-          const std::uint8_t* src = dump.iop ? iop.ram(dump.addr, dump.bytes) : mem->ptr(dump.addr, dump.bytes);
-          if (!src) throw std::runtime_error("outside IOP memory");
-          std::fwrite(src, 1, dump.bytes, f);
-          std::fprintf(stderr, "%u bytes at 0x%08x written to %s\n", dump.bytes, dump.addr, dump.path.c_str());
-        } catch (const std::exception& e) {
-          std::fprintf(stderr, "cannot read 0x%08x+%u: %s\n", dump.addr, dump.bytes, e.what());
-        }
-        std::fclose(f);
-      });
+      if (dump.at < 0) continue;
+      kernel.at(to_ns(dump.at), [write_dump, dump] { write_dump(dump); });
     }
+    dump_at_stop = [m = mem.get(), &dumps] {  // main memory outlives the machine; the IOP does not
+      for (const auto& dump : dumps) {
+        if (dump.at >= 0) continue;
+        if (std::FILE* f = std::fopen(dump.path.c_str(), "wb")) {
+          std::fwrite(m->ptr(dump.addr, dump.bytes), 1, dump.bytes, f);
+          std::fclose(f);
+          std::fprintf(stderr, "%u bytes at 0x%08x written to %s\n", dump.bytes, dump.addr, dump.path.c_str());
+        } else {
+          std::fprintf(stderr, "cannot write %s\n", dump.path.c_str());
+        }
+      }
+    };
     for (const auto& shot : shots) {
       const double shot_at = shot.first;
       const std::string shot_path = shot.second;
@@ -1336,10 +1356,12 @@ int main(int argc, char** argv) {
 #endif
     speed_summary();
     std::printf("program ended, exit code %d\n", kernel.exit_code());
+    if (dump_at_stop) dump_at_stop();
     dump_peeks();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "stopped: %s\n", e.what());
     dump_trace();
+    if (dump_at_stop) dump_at_stop();
     dump_peeks();
     status = 1;
   }

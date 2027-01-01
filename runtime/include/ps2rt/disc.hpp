@@ -34,6 +34,9 @@ public:
   bool find(const std::string& path, Entry& out);
   // The whole file at `path` (see find).
   bool read_file(const std::string& path, std::vector<std::uint8_t>& out);
+  // `size` bytes of the file at `path` from byte `offset` (an archive of many files: the part is read, not the archive). False when
+  // the file is missing or the range is not inside it.
+  bool read_range(const std::string& path, std::uint64_t offset, std::uint32_t size, std::vector<std::uint8_t>& out);
   // Every file below the root as "NAME" / "DIR/NAME" paths with their entries, directories first-level only when `archive` is empty;
   // with a CVM archive path (see find) the files inside it.
   bool list_tree(const std::string& archive, std::vector<std::pair<std::string, Entry>>& out);
