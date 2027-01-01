@@ -48,7 +48,7 @@ enum : int {
   START_THREAD = 34, EXIT_THREAD = 35, EXIT_DELETE_THREAD = 36, TERMINATE_THREAD = 37, DISABLE_DISPATCH = 39, ENABLE_DISPATCH = 40,
   CHANGE_PRIORITY = 41, ROTATE_QUEUE = 43, GET_THREAD_ID = 47, REFER_THREAD = 48, SLEEP_THREAD = 50, WAKEUP_THREAD = 51,
   CANCEL_WAKEUP = 53, SUSPEND_THREAD = 55, RESUME_THREAD = 57, SETUP_THREAD = 60, SETUP_HEAP = 61, END_OF_HEAP = 62, CREATE_SEMA = 64,
-  DELETE_SEMA = 65, SIGNAL_SEMA = 66, WAIT_SEMA = 68, POLL_SEMA = 69, REFER_SEMA = 71, SET_SYSCALL = 116, GET_MEMORY_SIZE = 127,
+  DELETE_SEMA = 65, SIGNAL_SEMA = 66, WAIT_SEMA = 68, POLL_SEMA = 69, REFER_SEMA = 71, FLUSH_CACHE = 100, SET_SYSCALL = 116, GET_MEMORY_SIZE = 127,
   DECI2_CALL = 124, I_WAKEUP = -52, I_SIGNAL = -67
 };
 
@@ -501,6 +501,34 @@ void test_user_syscall() {
   });
 }
 
+void t_old_code(Cpu&) { note("old"); }
+void t_new_code(Cpu&) { note("new"); }
+
+// A program that unpacks an overlay over another one with its own stores flushes the instruction cache before it calls into it.
+void test_flush_cache_forgets_overlays() {
+  Env e;
+  constexpr u32 kAt = 0x400000;
+  u8* code = e.mem->ptr(kAt, 16);
+  std::memset(code, 0x11, 16);
+  const u64 old_hash = overlay_hash(code, 16);
+  std::memset(code, 0x22, 16);
+  const u64 new_hash = overlay_hash(code, 16);
+  const FuncEntry old_table[] = {{kAt, t_old_code}}, new_table[] = {{kAt, t_new_code}};
+  register_overlay({"old", kAt, 16, old_hash}, old_table, 1);
+  register_overlay({"new", kAt, 16, new_hash}, new_table, 1);
+  e.kernel->run([](Cpu& c) {
+    u8* p = c.mem->ptr(0x400000, 16);
+    std::memset(p, 0x11, 16);
+    call(c, 0x400000);
+    std::memset(p, 0x22, 16);
+    sys(c, FLUSH_CACHE, 0);  // data cache only: nothing is known to have changed
+    call(c, 0x400000);
+    sys(c, FLUSH_CACHE, 2);
+    call(c, 0x400000);
+  });
+  CHECK_LOG("old old new");
+}
+
 void t_priority_boost(Cpu&) { note("boosted"); }
 
 void test_dispatch_lock() {
@@ -716,6 +744,7 @@ int main() {
   test_faults_and_deadlock();
   test_exit_and_info();
   test_user_syscall();
+  test_flush_cache_forgets_overlays();
   test_dispatch_lock();
   test_deci2_send_completes();
   test_handler_stack_is_not_the_thread_stack();
